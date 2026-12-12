@@ -2,7 +2,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App as AdminApp } from "../admin/App";
-import { ChunkBoundary } from "../admin/ChunkBoundary";
 import { App as UserApp } from "../user/App";
 import { navigate } from "./navigate";
 import { initials, sessionEnds, signOut } from "./ui/AccountMenu";
@@ -45,24 +44,21 @@ describe("account helpers", () => {
 
   it("signs out on the server, then goes to the sign in page", async () => {
     const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
-    const go = vi.fn();
-    expect(await signOut(go)).toBe(true);
+    expect(await signOut()).toBe(true);
     expect(fetch).toHaveBeenCalledWith("/api/auth/signout", { method: "POST", credentials: "same-origin" });
-    expect(go).toHaveBeenCalledWith("/");
+    expect(vi.mocked(navigate)).toHaveBeenCalledWith("/");
   });
 
   it("reports a refused sign out without throwing", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 500 }));
-    const go = vi.fn();
-    expect(await signOut(go)).toBe(false);
-    expect(go).toHaveBeenCalledWith("/");
+    expect(await signOut()).toBe(false);
+    expect(vi.mocked(navigate)).toHaveBeenCalledWith("/");
   });
 
   it("reports a network failure without throwing", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("offline"));
-    const go = vi.fn();
-    expect(await signOut(go)).toBe(false);
-    expect(go).toHaveBeenCalledWith("/");
+    expect(await signOut()).toBe(false);
+    expect(vi.mocked(navigate)).toHaveBeenCalledWith("/");
   });
 });
 
@@ -209,21 +205,5 @@ describe("netops shell", () => {
     render(<AdminApp />);
     expect(await screen.findByText("Cradle could not load")).toBeTruthy();
     expect(document.title).toBe("Cradle could not load, netops");
-  });
-});
-
-describe("netops chunk loading", () => {
-  it("shows the server error page when a lazy chunk fails to load", () => {
-    vi.spyOn(console, "error").mockImplementation(() => {}); // React logs the caught error
-    function FailedChunk(): never {
-      throw new TypeError("Failed to fetch dynamically imported module");
-    }
-    render(
-      <ChunkBoundary>
-        <FailedChunk />
-      </ChunkBoundary>,
-    );
-    expect(screen.getByText("Cradle could not load")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   });
 });

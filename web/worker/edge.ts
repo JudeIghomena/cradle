@@ -44,6 +44,8 @@ export function apiAllowed(scope: Scope, path: string): boolean {
   // The API decodes the path before routing, so /api/%61dmin would reach /api/admin past these rules.
   // No API path needs percent encoding (ids are UUIDs, user text goes in the query or the body).
   if (path.includes("%")) return false;
+  // Same for empty segments: /api//admin is not /api/admin to these rules. No API path has one.
+  if (path.includes("//")) return false;
   if (scope === "user") return !ADMIN_API.test(path);
   return ADMIN_HOST_API.some((rule) => rule.test(path));
 }

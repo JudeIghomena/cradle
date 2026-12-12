@@ -212,3 +212,37 @@ describe("security headers", () => {
     expect(CSP).toContain("frame-ancestors 'none'");
   });
 });
+
+describe("phase 1 gate", () => {
+  it("redirects plain HTTP to HTTPS, keeping the path and query, without calling the API", async () => {
+    const calls = mockApi();
+    const response = await call("http://app.test/api/auth/google/start?x=1");
+    expect(response.status).toBe(301);
+    expect(response.headers.get("Location")).toBe("https://app.test/api/auth/google/start?x=1");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("leaves plain HTTP alone on localhost for wrangler dev", async () => {
+    const { env } = makeEnv();
+    const local = { ...env, APP_HOST: "localhost:8787" } as Env;
+    const response = await call("http://localhost:8787/", { headers: { Accept: "text/html" } }, local);
+    expect(response.status).toBe(200);
+  });
+
+  it("serves the app at / whatever the client accepts", async () => {
+    for (const accept of ["*/*", "application/json", ""]) {
+      const response = await call("https://app.test/", { headers: { Accept: accept } });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("user");
+    }
+  });
+
+  it("never lets an admin API path from the user host reach the API, whatever the spelling", async () => {
+    const calls = mockApi();
+    for (const path of ["/API/admin/users", "/api//admin/users", "/api/x/../admin/users", "/api/./admin/users", "/api/admin/../admin/users"]) {
+      await call(`https://app.test${path}`, { headers: { Accept: "application/json" } });
+    }
+    const reached = calls.map((c) => new URL(c.url).pathname);
+    expect(reached.filter((p) => p.toLowerCase().replace(/\/+/g, "/").startsWith("/api/admin"))).toEqual([]);
+  });
+});

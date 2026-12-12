@@ -7,6 +7,7 @@
 import { apiAllowed, NOT_FORWARDED, type Scope, scopeFor, SECURITY_HEADERS } from "./edge";
 
 const SIGN_IN_FLOW = /^\/api\/auth\/google\/(start|callback)$/;
+const LOCAL_HOSTS = /^(localhost|127\.0\.0\.1|(.+\.)?localhost)$/;
 
 function json(status: number, error: string, requestId: string): Response {
   return new Response(JSON.stringify({ error, request_id: requestId }), {
@@ -53,7 +54,8 @@ async function asset(request: Request, url: URL, env: Env, scope: Scope): Promis
   if (found.status !== 404) return found;
   // Client side routes (/library, /history ...) get the app shell; missing files stay 404.
   const isNavigation = request.method === "GET" && (request.headers.get("Accept") ?? "").includes("text/html");
-  if (!isNavigation || /\.[a-z0-9]+$/i.test(url.pathname)) return found;
+  // "/" is always the app, whatever the client asks for (uptime checks and curl send no text/html).
+  if ((!isNavigation && url.pathname !== "/") || /\.[a-z0-9]+$/i.test(url.pathname)) return found;
   const shell = await env.ASSETS.fetch(new Request(new URL(`${dir}/index.html`, url), request));
   const out = new Response(shell.body, shell);
   out.headers.set("Cache-Control", "no-cache");
@@ -63,6 +65,11 @@ async function asset(request: Request, url: URL, env: Env, scope: Scope): Promis
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    // Plain HTTP never reaches the app or the API (wrangler dev on localhost is the only exception).
+    if (url.protocol === "http:" && !LOCAL_HOSTS.test(url.hostname)) {
+      url.protocol = "https:";
+      return Response.redirect(url.toString(), 301);
+    }
     const requestId = crypto.randomUUID();
     const scope = scopeFor(url.host, env);
     if (scope === null) return withSecurityHeaders(json(404, "Not found", requestId), null, requestId);

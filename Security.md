@@ -40,7 +40,7 @@ Top risks and the control for each
 |---|---|---|
 | Worker static assets on `cradlenest.app` and `netops.cradlenest.app` | Public | Security headers, immutable hashed assets; the admin bundle is served only on the admin host |
 | `/api/auth/google/start`, `/api/auth/google/callback` | Public | State, nonce and PKCE checks, 10 starts per 15 minutes per IP, failures redirect to the sign in page with a fixed code |
-| `/api/auth/signout` | Public, same origin only | Clears the cookie; needs no session so an expired cookie can still be cleared; Origin check blocks cross site sign out |
+| `/api/auth/signout` | Public, same origin only | Clears the cookie and, with a current token, bumps the session epoch so every session of the account ends; needs no session so an expired cookie can still be cleared; Origin check blocks cross site sign out |
 | `/healthz` | Railway origin only (not routed by the Worker) | Returns status only, no versions or internals |
 | All other `/api/*` | Signed in users | Session cookie, owner scoping, rate limits |
 | `/api/admin/*` | Admins, `netops.cradlenest.app` only | Blocked by the Worker on the app host (percent encoded paths refused, since the API decodes them); a router level `require_admin` dependency checks admin kind and admin host on every admin route, tested; admin scope cookie, allowlist and active flag re-checked on every request, audit log |
@@ -128,6 +128,7 @@ Supply chain and CI
 | Emails | Personal | Stored for sign in; not written to application logs. Refused sign ins store the email in the audit log details so admins can see who was refused |
 | Shared library (public FDA labels) | Public | Visible to all signed in users |
 | Metrics (latency, tokens, cost) | Internal | Admin only |
+| Browser localStorage | Public | UI preferences only (theme, collapsed panes); never tokens or personal data |
 
 Cradle is a demo and is not designed to hold protected health information. Users are told not to enter personal health details.
 

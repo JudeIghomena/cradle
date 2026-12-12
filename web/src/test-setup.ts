@@ -22,6 +22,16 @@ class MemoryStorage implements Storage {
   }
 }
 
+// jsdom has no modal dialogs; enough of showModal and close for the phone account sheet.
+if (typeof HTMLDialogElement !== "undefined" && !HTMLDialogElement.prototype.showModal) {
+  HTMLDialogElement.prototype.showModal = function showModal(this: HTMLDialogElement) {
+    this.setAttribute("open", "");
+  };
+  HTMLDialogElement.prototype.close = function close(this: HTMLDialogElement) {
+    this.removeAttribute("open");
+  };
+}
+
 if (typeof globalThis.localStorage?.clear !== "function") {
   Object.defineProperty(globalThis, "localStorage", { value: new MemoryStorage(), configurable: true });
 }

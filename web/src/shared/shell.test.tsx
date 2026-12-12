@@ -33,21 +33,30 @@ describe("account helpers", () => {
   });
 
   it("shows the session end as a 24 hour local time", () => {
-    expect(sessionEnds({ session_expires_at: ENDS })).toMatch(/^\d{2}:\d{2}$/);
+    const end = new Date(ENDS);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    expect(sessionEnds({ session_expires_at: ENDS })).toBe(`${pad(end.getHours())}:${pad(end.getMinutes())}`);
   });
 
   it("signs out on the server, then goes to the sign in page", async () => {
     const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 204 }));
     const go = vi.fn();
-    await signOut(go);
+    expect(await signOut(go)).toBe(true);
     expect(fetch).toHaveBeenCalledWith("/api/auth/signout", { method: "POST", credentials: "same-origin" });
     expect(go).toHaveBeenCalledWith("/");
   });
 
-  it("still leaves the page when the sign out request fails", async () => {
+  it("reports a refused sign out without throwing", async () => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("{}", { status: 500 }));
+    const go = vi.fn();
+    expect(await signOut(go)).toBe(false);
+    expect(go).toHaveBeenCalledWith("/");
+  });
+
+  it("reports a network failure without throwing", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("offline"));
     const go = vi.fn();
-    await signOut(go).catch(() => {});
+    expect(await signOut(go)).toBe(false);
     expect(go).toHaveBeenCalledWith("/");
   });
 });
@@ -75,6 +84,46 @@ describe("user shell", () => {
     expect(document.body.classList.contains("side-collapsed")).toBe(true);
     expect(localStorage.getItem("cradle-panes:user")).toBe('["side-collapsed"]');
     expect(screen.getByRole("button", { name: "Collapse sidebar" }).getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("opens the collapsed rail already collapsed, keeping other saved panes", async () => {
+    localStorage.setItem("cradle-panes:user", '["work-collapsed","side-collapsed"]');
+    signedIn();
+    render(<UserApp />);
+    const toggle = await screen.findByRole("button", { name: "Collapse sidebar" });
+    expect(document.body.classList.contains("side-collapsed")).toBe(true);
+    fireEvent.click(toggle);
+    expect(localStorage.getItem("cradle-panes:user")).toBe('["work-collapsed"]');
+  });
+
+  it("ignores a tampered pane setting", async () => {
+    localStorage.setItem("cradle-panes:user", '"side-collapsed-ish"');
+    signedIn();
+    render(<UserApp />);
+    await screen.findByRole("button", { name: "Collapse sidebar" });
+    expect(document.body.classList.contains("side-collapsed")).toBe(false);
+  });
+
+  it("marks the account button expanded and focuses Sign out when the card opens", async () => {
+    signedIn();
+    render(<UserApp />);
+    const account = await screen.findByRole("button", { name: /Ada Obi/, expanded: false });
+    const card = document.getElementById("account")!;
+    card.dispatchEvent(Object.assign(new Event("toggle"), { newState: "open" }));
+    expect(account.getAttribute("aria-expanded")).toBe("true");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Sign out", hidden: true }));
+    card.dispatchEvent(Object.assign(new Event("toggle"), { newState: "closed" }));
+    expect(account.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("opens the account sheet from the phone app bar and closes it on the backdrop", async () => {
+    signedIn();
+    render(<UserApp />);
+    fireEvent.click(await screen.findByRole("button", { name: "Account" }));
+    const sheet = document.getElementById("account-sheet") as HTMLDialogElement;
+    expect(sheet.hasAttribute("open")).toBe(true);
+    fireEvent.click(sheet);
+    expect(sheet.hasAttribute("open")).toBe(false);
   });
 
   it("keeps both theme switches in step", async () => {

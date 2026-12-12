@@ -1,6 +1,6 @@
 // React versions of the mockup helpers in design/mockups/ui.js. Each renders the same markup the mockup
 // produced, so the approved CSS applies unchanged.
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { ICONS, type PandaMood, pandaSvg } from "./assets";
 
 /** <i data-lucide="name" data-size="18"> in the mockups. */
@@ -168,19 +168,26 @@ export function SignInNotice({
  * A collapsible pane (data-toggle in the mockups): toggles a class such as "side-collapsed" on <body>
  * and remembers the choice on this device.
  */
+/** The collapsed panes saved for one app; anything unexpected in storage counts as none. */
+function savedPanes(storageKey: string): string[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
+    return Array.isArray(value) ? value.filter((c): c is string => typeof c === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 export function useCollapsed(cls: string, key: string): [boolean, () => void] {
   const storageKey = `cradle-panes:${key}`;
-  const [collapsed, setCollapsed] = useState(() => {
-    try {
-      return (JSON.parse(localStorage.getItem(storageKey) ?? "[]") as string[]).includes(cls);
-    } catch {
-      return false;
-    }
-  });
-  useEffect(() => {
+  const [collapsed, setCollapsed] = useState(() => savedPanes(storageKey).includes(cls));
+  // Before the first paint, so a remembered collapsed rail does not open wide and animate shut.
+  useLayoutEffect(() => {
     document.body.classList.toggle(cls, collapsed);
+    // Other panes of the same app share this key: change only this one.
+    const others = savedPanes(storageKey).filter((c) => c !== cls);
     try {
-      localStorage.setItem(storageKey, JSON.stringify(collapsed ? [cls] : []));
+      localStorage.setItem(storageKey, JSON.stringify(collapsed ? [...others, cls] : others));
     } catch {
       // Private mode: remembered for this page only.
     }

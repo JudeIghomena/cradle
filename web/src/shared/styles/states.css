@@ -1,4 +1,4 @@
-/* Ported verbatim from design/mockups/state-not-found.html and netops-state-not-found.html <style>, state rules (approved 2026-12-12). Do not edit without Jude's approval. */
+/* Ported verbatim from design/mockups/state-not-found.html and netops-state-not-found.html <style>, state rules, plus the state-error.html full height rule scoped to body.page-error (approved 2026-12-12). Do not edit without Jude's approval. */
 /* App state card, verbatim from design-system.html */
   .state { padding: 22px; display: grid; gap: 10px; align-content: start; }
   .state .ico { width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; background: var(--olive-50); color: var(--olive-700); }

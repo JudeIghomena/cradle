@@ -19,13 +19,19 @@ export function sessionEnds(me: Pick<Me, "session_expires_at">): string {
   return new Date(me.session_expires_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 }
 
-/** Ends the session on the server (every device), then reloads to the sign in page. */
-export async function signOut(go: (url: string) => void = (url) => window.location.assign(url)): Promise<void> {
+/**
+ * Asks the server to end every session of the account, then goes to / (the sign in page) even if that
+ * request fails. Resolves to whether the server confirmed it; never rejects.
+ */
+export async function signOut(go: (url: string) => void = (url) => window.location.assign(url)): Promise<boolean> {
+  let ok = false;
   try {
-    await fetch("/api/auth/signout", { method: "POST", credentials: "same-origin" });
-  } finally {
-    go("/");
+    ok = (await fetch("/api/auth/signout", { method: "POST", credentials: "same-origin" })).ok;
+  } catch {
+    ok = false;
   }
+  go("/");
+  return ok;
 }
 
 function Who({ me }: { me: Me }) {

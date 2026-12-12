@@ -80,8 +80,8 @@ export default {
     if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
       if (!apiAllowed(scope, url.pathname)) {
         response = json(404, "Not found", requestId);
-      } else if (bodyTooLarge(request)) {
-        response = json(413, "The file is larger than 20 MB.", requestId);
+      } else if (bodyTooLarge(request, url.pathname)) {
+        response = json(413, "The file is larger than 20 MB, or did not say how large it is.", requestId);
       } else {
         const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
         const { success } = await env.API_LIMITER.limit({ key: `${scope}:${ip}` });

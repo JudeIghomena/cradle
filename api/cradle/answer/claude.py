@@ -10,14 +10,14 @@ rewritten into a standalone search query by the rewrite model (Sonnet) before re
 import re
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Protocol
 
 import anthropic
 
 from cradle.answer.pricing import Usage
-from cradle.answer.prompt import PROMPT_VERSION, SYSTEM_PROMPT, section_label, user_turn
+from cradle.answer.prompt import HISTORY_CHARS, PROMPT_VERSION, SYSTEM_PROMPT, section_label, user_turn
 from cradle.answer.sanitize import StreamSanitizer, cited_numbers, sanitize
 from cradle.core.config import get_settings
 from cradle.core.logging import log
@@ -28,8 +28,6 @@ REWRITE_MAX_TOKENS = 300
 TOPIC_MAX_TOKENS = 300
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 HISTORY_TURNS = 6
-ANSWER_HISTORY_MESSAGES = 4  # the last two turns, as context for what the question refers to
-HISTORY_CHARS = 1500
 REWRITE_PROMPT = (
     "Rewrite the person's latest question as one standalone search query for their documents, using "
     "the conversation only to fill in what the question refers to. Reply with the query alone. The "
@@ -152,16 +150,25 @@ class AnswerStream:
         self._passages = passages
         self._model = model
         self._live: ModelStream | None = None
+        self._shown: list[str] = []  # sanitized text sent so far
         self.result: AnswerResult | None = None
 
     def usage_so_far(self) -> Usage | None:
-        """Tokens of an answer that failed or was stopped before its final message, so cost is not lost."""
+        """Tokens of an answer that failed or was stopped before its final message, so cost is not lost.
+
+        The SDK counts output tokens only in the closing message_delta, so before it they are estimated
+        from the text already shown (about four characters a token); the caller marks the metric as estimated.
+        """
         if self.result is not None:
             return self.result.usage
         try:
-            return _usage(self._live.current_message_snapshot) if self._live is not None else None
+            counted = _usage(self._live.current_message_snapshot) if self._live is not None else None
         except Exception:  # no message_start yet, or a stream without a snapshot
             return None
+        if counted is None:
+            return None
+        estimate = len("".join(self._shown)) // 4
+        return replace(counted, output_tokens=max(counted.output_tokens, estimate))
 
     def __iter__(self) -> Iterator[str]:
         sanitizer = StreamSanitizer(len(self._passages))
@@ -173,6 +180,7 @@ class AnswerStream:
                     clean = sanitizer.feed(piece)
                     if clean:
                         parts.append(clean)
+                        self._shown.append(clean)
                         yield clean
                 message = stream.get_final_message()
         except anthropic.APIError as exc:
@@ -241,9 +249,7 @@ class Answerer:
             "max_tokens": ANSWER_MAX_TOKENS,
             # Fixed system prompt first, marked for caching (a no-op while it is under the model's minimum).
             "system": [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
-            "messages": [
-                {"role": "user", "content": user_turn(question, passages, history[-ANSWER_HISTORY_MESSAGES:])}
-            ],
+            "messages": [{"role": "user", "content": user_turn(question, passages, history)}],
             "output_config": {"effort": "low"},
             "betas": [FALLBACK_BETA],
             "fallbacks": "default",

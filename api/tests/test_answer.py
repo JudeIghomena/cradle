@@ -66,7 +66,7 @@ class Script:
         self.final = final or message()
         self.error = error
         self.fail_after: Exception | None = None  # raised by the stream once every token has been sent
-        self.snapshot: Any = message(inp=1000, out=7)  # what the SDK has counted so far mid stream
+        self.snapshot: Any = message(inp=1000, out=1)  # mid stream the SDK has not counted output yet
         self.on_open: Any = None
         self.requests: list[dict[str, Any]] = []
         self.creates: list[dict[str, Any]] = []
@@ -399,7 +399,8 @@ def test_tokens_of_a_failed_answer_are_still_counted():
     with pytest.raises(AnswerFailed):
         run(stream)
     usage = stream.usage_so_far()
-    assert usage is not None and (usage.input_tokens, usage.output_tokens) == (1000, 7)
+    assert usage is not None and usage.input_tokens == 1000
+    assert usage.output_tokens == len("Half an answer") // 4  # estimated: the SDK had counted 1
 
 
 def test_a_stream_without_a_snapshot_reports_no_usage():

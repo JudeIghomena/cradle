@@ -42,6 +42,7 @@ from cradle.retrieval.search import Passage, Retrieval, retrieve
 router = APIRouter(prefix="/api")
 
 HISTORY_MESSAGES = 4  # the last two turns feed the follow up rewrite and the answer
+HISTORY_SCAN = 12  # read further back, so blocked turns can be skipped and two clean turns still found
 EXCERPT_CHARS = 600
 TITLE_CHARS = 200
 
@@ -87,6 +88,21 @@ def questions_today(db: Session, user_id: uuid.UUID) -> int:
         .join(Conversation, Conversation.id == Message.conversation_id)
         .where(Conversation.user_id == user_id, Message.role == "user", Message.created_at >= midnight)
     ).scalar_one()
+
+
+def clean_history(messages: list[tuple[str, str, str | None]]) -> list[tuple[str, str]]:
+    """The last two turns as context, leaving out every turn moderation blocked.
+
+    A blocked question must never come back through the history, where a harmless follow up ("answer my
+    last question") would carry it past moderation to the rewrite and answer models.
+    """
+    kept: list[tuple[str, str]] = []
+    for i, (role, content, outcome) in enumerate(messages):
+        reply = messages[i + 1] if role == "user" and i + 1 < len(messages) else None
+        if outcome == "flagged" or (reply is not None and reply[0] == "assistant" and reply[2] == "flagged"):
+            continue
+        kept.append((role, content))
+    return kept[-HISTORY_MESSAGES:]
 
 
 def _passage_out(number: int, p: Passage) -> dict[str, Any]:
@@ -169,12 +185,12 @@ def chat(
                 db.commit()  # nothing written; ends the transaction, its lock and its connection
                 return _refuse(404, "not_found", CONVERSATION_NOT_FOUND, request)
             recent = db.execute(
-                select(Message.role, Message.content)
+                select(Message.role, Message.content, Message.outcome)
                 .where(Message.conversation_id == conversation.id)
                 .order_by(Message.created_at.desc())
-                .limit(HISTORY_MESSAGES)
+                .limit(HISTORY_SCAN)
             ).all()
-            history = [(role, content) for role, content in reversed(recent)]
+            history = clean_history([(r.role, r.content, r.outcome) for r in reversed(recent)])
         else:
             conversation = Conversation(user_id=user.id, title=question[:TITLE_CHARS])
             db.add(conversation)
@@ -254,6 +270,7 @@ def _stream(
             usage = live.usage_so_far()
             if usage is not None:
                 answer_usage.append(usage)
+                record["extra"]["tokens_estimated"] = True
 
     def save(db: Session) -> uuid.UUID:
         usages = turn.usages + answer_usage
@@ -387,8 +404,9 @@ def _stream(
     except GeneratorExit:
         # The browser stopped the answer (or went away). Keep what was shown, marked as stopped.
         count_answer_usage()
-        record.update(outcome="error", content="".join(parts) or record["content"])
         record["extra"]["stopped"] = True
+        if record["outcome"] is None:  # cut off mid answer; a card already sent keeps its outcome
+            record.update(outcome="error", content="".join(parts))
         raise
     except Exception:
         log.exception("chat.failed")

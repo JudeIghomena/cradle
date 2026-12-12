@@ -178,11 +178,24 @@ describe("request size", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it("lets a normal upload through", async () => {
+  it("refuses an upload that does not say how large it is", async () => {
     const calls = mockApi();
     const response = await call("https://app.test/api/documents", { method: "POST" });
+    expect(response.status).toBe(413);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("lets an upload that declares a normal size through", async () => {
+    const calls = mockApi();
+    const init = { method: "POST", headers: { "Content-Length": "0" } };
+    const response = await call("https://app.test/api/documents", init);
     expect(response.status).toBe(200);
     expect(calls).toHaveLength(1);
+  });
+
+  it("does not ask other API calls to declare a size", async () => {
+    mockApi();
+    expect((await call("https://app.test/api/auth/signout", { method: "POST" })).status).not.toBe(413);
   });
 });
 

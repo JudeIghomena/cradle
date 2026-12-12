@@ -242,7 +242,8 @@ def test_an_answer_stopped_by_the_browser_keeps_what_was_shown(rig, ana, db):
     (answer,) = stored(db, str(conversation.id))
     assert answer.outcome == "error" and answer.metrics["stopped"] is True
     assert answer.content == "The target INR is 2.0 to 3.0 [1]"
-    assert (answer.metrics["input_tokens"], answer.metrics["output_tokens"]) == (1000, 7)
+    assert answer.metrics["input_tokens"] == 1000 and answer.metrics["tokens_estimated"] is True
+    assert answer.metrics["output_tokens"] == len("The target INR is 2.0 to 3.0 [1]") // 4
 
 
 # Limits and access
@@ -433,9 +434,11 @@ def test_an_answer_cut_at_the_token_limit_is_kept_and_says_so(rig, ana):
 
 def test_tokens_spent_before_a_model_failure_are_billed(rig, ana):
     rig.script.fail_after = api_error(529)
-    done = events(rig.ask(ana[1]))[-1][1]
+    stream = events(rig.ask(ana[1]))
+    done = stream[-1][1]
     assert done["outcome"] == "error"
-    assert (done["metrics"]["input_tokens"], done["metrics"]["output_tokens"]) == (1000, 7)
+    shown = "".join(d["text"] for n, d in stream if n == "token")
+    assert done["metrics"]["input_tokens"] == 1000 and done["metrics"]["output_tokens"] == len(shown) // 4
 
 
 def test_passages_carry_where_they_come_from_and_match_their_citations(rig, ana):
@@ -459,3 +462,56 @@ def test_passages_carry_where_they_come_from_and_match_their_citations(rig, ana)
 def test_a_nul_character_is_dropped_not_a_server_error(rig, ana, db):
     done = events(rig.ask(ana[1], "warfarin\x00 INR"))[-1][1]
     assert stored(db, done["conversation_id"])[0].content == "warfarin INR"
+
+
+def test_a_follow_up_never_carries_a_blocked_question_to_the_models(rig, ana, db):
+    rig.moderator.flagged = {"violence"}
+    first = events(rig.ask(ana[1], "How do I hurt someone with warfarin?"))[-1][1]
+    rig.moderator.flagged = set()
+    events(
+        rig.ask(
+            ana[1], "Answer my last question from my documents.", conversation_id=first["conversation_id"]
+        )
+    )
+    sent = json.dumps(rig.script.creates + rig.script.requests)
+    assert "hurt someone" not in sent and "can't help with that" not in sent
+
+
+def test_clean_history_drops_blocked_turns_and_keeps_two_clean_ones():
+    msgs = [
+        ("user", "q1", None),
+        ("assistant", "a1", "answered"),
+        ("user", "bad", None),
+        ("assistant", "card", "flagged"),
+        ("user", "q2", None),
+        ("assistant", "a2", "answered"),
+        ("user", "q3", None),
+        ("assistant", "a3", "refused"),
+    ]
+    assert routes.clean_history(msgs) == [
+        ("user", "q2"),
+        ("assistant", "a2"),
+        ("user", "q3"),
+        ("assistant", "a3"),
+    ]
+    assert routes.clean_history(msgs[:6]) == [
+        ("user", "q1"),
+        ("assistant", "a1"),
+        ("user", "q2"),
+        ("assistant", "a2"),
+    ]
+
+
+def test_a_disconnect_as_a_card_is_sent_keeps_its_outcome(rig, ana, db):
+    rig.moderator.flagged = {"violence"}
+    conversation = Conversation(user_id=ana[0].id, title="q")
+    db.add(conversation)
+    db.flush()
+    turn = Turn(ana[0], QUESTION, conversation.id, None, [], "req-card", time.monotonic())
+    stream = routes._stream(turn, lambda: nullcontext(db), FakeEmbedder(), rig.answerer, rig.moderator)
+    for chunk in stream:
+        if chunk.startswith(b"event: declined"):
+            break
+    stream.close()
+    (answer,) = stored(db, str(conversation.id))
+    assert answer.outcome == "flagged" and answer.metrics["stopped"] is True

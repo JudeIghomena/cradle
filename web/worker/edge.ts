@@ -7,9 +7,14 @@ export type Scope = "user" | "admin";
 // here, before the body reaches Railway.
 export const MAX_API_BODY_BYTES = 21 * 1024 * 1024;
 
-export function bodyTooLarge(request: Request): boolean {
-  const declared = Number(request.headers.get("Content-Length") ?? "0");
-  return Number.isFinite(declared) && declared > MAX_API_BODY_BYTES;
+const UPLOAD_PATHS = new Set(["/api/documents", "/api/admin/documents"]);
+
+// Uploads must say how large they are (browsers always do); other bodies only need to fit.
+export function bodyTooLarge(request: Request, path: string): boolean {
+  const header = request.headers.get("Content-Length");
+  if (request.method === "POST" && UPLOAD_PATHS.has(path) && header === null) return true;
+  const declared = Number(header ?? "0");
+  return !Number.isFinite(declared) || declared > MAX_API_BODY_BYTES;
 }
 
 // Any spelling that starts with /api/admin and is not a longer word counts (/api/admin;x, /API/admin).

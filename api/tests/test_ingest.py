@@ -194,3 +194,10 @@ def test_a_huge_boxed_warning_line_gives_a_capped_heading():
     chunks = chunk_document(lines)
     assert all(len(c.heading or "") <= 300 for c in chunks)
     assert "WARNING: BBB" in {(c.heading or "")[:12] for c in chunks}
+
+
+def test_a_long_boxed_warning_line_keeps_its_text_searchable():
+    lines = _label(
+        "WARNING: " + "bleeding risk " * 100 + "TAILWORD", "1 INDICATIONS AND USAGE", "For adults."
+    )
+    assert any("TAILWORD" in c.text for c in chunk_document(lines))

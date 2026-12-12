@@ -117,6 +117,8 @@ def _label_sections(lines: list[Line]) -> list[_Section] | None:
             sections.append(current)
         elif current.heading is None and line.text.startswith("WARNING:"):
             current.heading = line.text[:HEADING_CHARS]  # the boxed warning, which comes before section 1
+            if len(line.text) > HEADING_CHARS:  # a warning joined into one long line stays searchable
+                current.lines.append(line)
         else:
             current.lines.append(line)
     return sections

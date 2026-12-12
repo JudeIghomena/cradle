@@ -17,7 +17,7 @@ import pytest
 from cradle.answer import claude
 from cradle.answer.claude import Answerer, AnswerFailed, RefusalStream, get_answerer
 from cradle.answer.pricing import Usage
-from cradle.answer.prompt import PASSAGE_CHARS, SYSTEM_PROMPT, user_turn
+from cradle.answer.prompt import PASSAGE_BYTES, PASSAGE_CHARS, SYSTEM_PROMPT, user_turn
 from cradle.answer.sanitize import StreamSanitizer, sanitize
 from cradle.core.config import get_settings
 from cradle.ingest.chunk import OVERLAP_CHARS, TARGET_CHARS
@@ -76,6 +76,7 @@ class Script:
         self.delay = 0.0  # seconds before each token, like a model that is still writing
         self.sent = 0  # tokens handed out so far
         self.closed = False  # the stream's context was left: the HTTP stream to Anthropic is closed
+        self.close_error: Exception | None = None  # raised while leaving the stream's context
 
     @contextmanager
     def open(self, request: dict[str, Any]):
@@ -102,6 +103,8 @@ class Script:
             )
         finally:
             self.closed = True
+            if self.close_error:
+                raise self.close_error
 
     def create(self, **kwargs: Any) -> Any:
         self.creates.append(kwargs)
@@ -435,3 +438,11 @@ def test_a_stream_without_a_snapshot_reports_no_usage():
     with pytest.raises(AnswerFailed):
         run(stream)
     assert stream.usage_so_far() is None
+
+
+@pytest.mark.parametrize("text", ["&" * 4000, "<" * 4000, "\U0001f9ea" * 4000])
+def test_escaping_or_rare_characters_cannot_grow_a_passage_past_the_byte_cap(text):
+    turn = user_turn("q", [passage(1, text=text)])
+    body = turn.split("pages=", 1)[1].split("\n", 1)[1].split("\n</passage>", 1)[0]
+    assert len(body.encode()) <= PASSAGE_BYTES
+    assert not body.endswith(("&", "&a", "&am", "&amp", "&l", "&lt", "&g", "&gt"))

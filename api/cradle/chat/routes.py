@@ -10,6 +10,7 @@ metrics, including answers cut short by the browser.
 Events: stage, passages, token, safety, declined, refusal, error, done. Data is always one JSON object.
 """
 
+import inspect
 import json
 import time
 import uuid
@@ -156,16 +157,22 @@ class AnswerResponse(StreamingResponse):
     running next() before the cancel takes effect), and after a normal finish closing does nothing.
     """
 
-    def __init__(self, frames: Generator[bytes], **kwargs: Any) -> None:
+    def __init__(self, frames: Generator[bytes], release: Callable[[], None], **kwargs: Any) -> None:
         super().__init__(frames, **kwargs)
         self._frames = frames
+        self._release = release
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
             with anyio.CancelScope(shield=True):  # finish the cleanup even though the task is cancelled
-                await run_in_threadpool(self._frames.close)  # the save is blocking work
+                if inspect.getgeneratorstate(self._frames) == inspect.GEN_CREATED:
+                    # Cancelled before the first frame: closing runs none of its code, so free the slot here.
+                    self._frames.close()
+                    self._release()
+                else:
+                    await run_in_threadpool(self._frames.close)  # the save is blocking work
 
 
 @router.post("/chat", response_model=None)
@@ -255,6 +262,7 @@ def chat(
         )
         response = AnswerResponse(
             _stream(turn, sessions, embedder, answerer, moderator),
+            turn.release,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
@@ -441,11 +449,14 @@ def _stream(
         # The browser stopped the answer (or went away). Stop the model first, so it bills no further,
         # then keep what was shown, marked as stopped.
         count_answer_usage()
-        if live is not None:
-            live.close()
         record["extra"]["stopped"] = True
         if record["outcome"] is None:  # cut off mid answer; a card already sent keeps its outcome
             record.update(outcome="error", content="".join(parts))
+        if live is not None:
+            try:
+                live.close()
+            except Exception:  # the save and the release below must still run
+                log.exception("chat.close_failed")
         raise
     except Exception:
         log.exception("chat.failed")

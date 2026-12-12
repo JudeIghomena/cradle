@@ -13,6 +13,7 @@ from contextlib import nullcontext
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
+from starlette.requests import ClientDisconnect
 
 from cradle.answer.claude import get_answerer
 from cradle.chat import routes
@@ -352,6 +353,51 @@ def test_a_stopped_answer_closes_the_model_stream_before_saving_and_freeing_its_
     assert closed_at_release == [True]  # not left for the garbage collector to close later
     (answer,) = stored(db, str(conversation.id))
     assert answer.outcome == "error" and answer.metrics["stopped"] is True
+
+
+def test_a_failing_model_close_still_saves_the_stopped_answer_and_frees_its_place(rig, ana, db):
+    conversation = Conversation(user_id=ana[0].id, title="q")
+    db.add(conversation)
+    db.flush()
+    released: list[bool] = []
+    rig.script.close_error = RuntimeError("socket already gone")
+    turn = Turn(
+        ana[0],
+        QUESTION,
+        conversation.id,
+        None,
+        [],
+        "req-close-fails",
+        time.monotonic(),
+        release=lambda: released.append(True),
+    )
+    stream = routes._stream(turn, lambda: nullcontext(db), FakeEmbedder(), rig.answerer, rig.moderator)
+    for chunk in stream:
+        if chunk.startswith(b"event: token"):
+            break
+    stream.close()
+    assert released == [True]
+    (answer,) = stored(db, str(conversation.id))
+    assert answer.outcome == "error" and answer.metrics["stopped"] is True
+
+
+def test_a_response_cancelled_before_its_first_frame_frees_its_place():
+    released: list[bool] = []
+
+    def frames():
+        yield b"never sent"
+
+    response = routes.AnswerResponse(frames(), lambda: released.append(True), media_type="text/event-stream")
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        raise OSError("the browser is gone")
+
+    with pytest.raises((OSError, ClientDisconnect)):
+        asyncio.run(response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send))
+    assert released == [True]
 
 
 # Limits and access

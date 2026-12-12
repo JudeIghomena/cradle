@@ -76,6 +76,15 @@ Goal: the product a user sees, matching the approved design.
 | 3.4 Library and upload | `web/src/user/library/` | Own documents plus the shared library. Drag and drop upload with progress and processing status. Delete own documents. | Upload to ready flow works end to end on staging. |
 | 3.5 States | across `web/src/user/` | Empty state, refusal, safety response, errors with a clear next step, signed out. | Each state appears in a screenshot. |
 | 3.6 Account | `web/src/user/account/` | Profile from Google (name, email), questions left today, sign out. | Sign out clears the session. |
+| 3.7 Conversations API | `api/cradle/chat/conversations.py` | Owner scoped: list (30 day window, filter all, with sources, not in documents, text search on title and question), get one with its messages, citations and stored passages, delete one, delete all. Daily retention job deletes conversations older than 30 days. | Another user's conversation is 404 on every route; nothing older than 30 days is listed or kept. |
+| 3.8 Search API | `api/cradle/search/routes.py` | One query over the person's searchable documents (the same hybrid retrieval, visibility in SQL) and their conversations; returns passages with document, section and page, and matching conversations. Rate limited. No model call. | Results never include a document or conversation the person cannot see. |
+| 3.9 Usage and library fields | `api/cradle/auth/routes.py`, `api/cradle/documents/routes.py` | Questions left today on `/api/me`; library rows gain page and section counts and times cited, for the cards in the mockup. | Numbers match the database. |
+
+PR order for Phase 3 (each PR: tests, Reviewer A and B, CI, merge, both runs checked):
+1. PR 6: 3.1, 3.2, 3.3, 3.5 for chat. Layout from the mockups, new question page, streamed answer with stop and retry, citations opening the source in the work panel, refusal, decline, safety and error states, questions left (3.9 usage).
+2. PR 7: 3.7, 3.8 and the history and search pages.
+3. PR 8: 3.4, 3.6 and 3.9 library fields. Library with upload, progress and delete; account menu; remaining states.
+Then the Phase 3 Grand Masters gate on staging.
 
 Grand Masters gate: Argus, Janus, Aegis (security headers and CSP, XSS through answers and file names, rate limit and daily cap bypass, CORS).
 

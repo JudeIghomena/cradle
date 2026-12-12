@@ -30,7 +30,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from starlette.types import Receive, Scope, Send
 
-from cradle.answer.claude import Answerer, AnswerFailed, AnswerStream, RefusalStream, get_answerer
+from cradle.answer.claude import (
+    REFUSAL_TITLE,
+    Answerer,
+    AnswerFailed,
+    AnswerStream,
+    RefusalStream,
+    get_answerer,
+)
 from cradle.answer.pricing import Usage
 from cradle.answer.prompt import PASSAGE_CHARS, section_label
 from cradle.auth.deps import current_user
@@ -510,6 +517,21 @@ def _stream(
                         record.update(outcome="error", content=result.text)
                         record["extra"]["error"] = "no_answer"
                         yield _sse("error", {"code": "no_answer", "message": FAILED})
+                    elif not result.grounded:
+                        # The model wrote that the passages do not cover the question, or wrote something it
+                        # could not cite. Either way no claim reaches the person without its page: it is
+                        # shown and stored as a refusal, with the model's own sentence as the card's body.
+                        body = result.text.strip()
+                        record.update(outcome="refused", content=f"{REFUSAL_TITLE}\n{body}")
+                        yield _sse(
+                            "refusal",
+                            {
+                                "title": REFUSAL_TITLE,
+                                "body": body,
+                                "searched": searched(found, document_count),
+                                "suggestions": suggestions(found.passages),
+                            },
+                        )
                     else:
                         record.update(
                             outcome="answered",

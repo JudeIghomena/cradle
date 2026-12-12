@@ -892,3 +892,20 @@ def test_declined_suggestions_never_point_at_overdose_or_misuse():
     ]
     assert [s["label"] for s in routes.suggestions(found, declined=True)] == ["Geriatric use"]
     assert [s["label"] for s in routes.suggestions(found)][:2] == ["Overdosage", "Abuse"]
+
+
+def test_an_answer_that_cites_no_passage_is_shown_and_stored_as_a_refusal(rig, ana, db):
+    rig.script.tokens = ["The passages cover people only and say nothing about dogs, so ask a vet."]
+    stream = events(rig.ask(ana[1]))  # a question the passages match, so the model is called
+    assert (
+        names(stream)[-2:] == ["refusal", "done"] and "passages" in names(stream) and "token" in names(stream)
+    )
+    card = stream[-2][1]
+    assert card["title"] == "Not in your documents"
+    assert card["body"] == "The passages cover people only and say nothing about dogs, so ask a vet."
+    assert card["searched"]["documents"] == 1 and isinstance(card["suggestions"], list)
+    done = stream[-1][1]
+    assert done["outcome"] == "refused" and done["citations"] == []
+    _, answer = stored(db, done["conversation_id"])
+    assert answer.outcome == "refused" and answer.citations == []
+    assert answer.content == "Not in your documents\n" + card["body"]

@@ -15,6 +15,7 @@ function signedIn(me: object = ADA) {
   return vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify(me), { status: 200 }));
 }
 
+// Titles and body classes are set in effects after render, so tests wait for them with waitFor.
 function at(path: string) {
   window.history.replaceState(null, "", path);
 }
@@ -26,6 +27,7 @@ afterEach(() => {
   vi.mocked(navigate).mockClear();
   at("/");
   document.body.className = "";
+  document.title = ""; // so a title check can never pass on the previous test's title
 });
 
 describe("account helpers", () => {
@@ -68,7 +70,6 @@ describe("user shell", () => {
     render(<UserApp />);
     const account = await screen.findByRole("button", { name: /^Account$|Ada Obi/, expanded: false });
     expect(account.getAttribute("popovertarget")).toBe("account");
-    // The title is set in an effect after render; wait for it rather than racing it.
     await waitFor(() => expect(document.title).toBe("New question, Cradle"));
     expect(document.body.classList.contains("page-shell")).toBe(true);
     expect(screen.getAllByText("ada.obi@example.com").length).toBeGreaterThan(0);
@@ -162,7 +163,6 @@ describe("user shell", () => {
     expect(await screen.findByText("This page is not here")).toBeTruthy();
     expect(screen.getByText("The link may be old. Go back to your questions.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Back to Cradle" })).toBeTruthy();
-    // The title is set in an effect after render; wait for it rather than racing it.
     await waitFor(() => expect(document.title).toBe("Page not found, Cradle"));
     expect(screen.getByRole("link", { name: "Ask" }).className).toBe("");
   });
@@ -172,7 +172,7 @@ describe("user shell", () => {
     render(<UserApp />);
     expect(await screen.findByText("Something failed on our side. Try again in a moment.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
-    expect(document.body.classList.contains("page-error")).toBe(true);
+    await waitFor(() => expect(document.body.classList.contains("page-error")).toBe(true));
     expect(screen.queryByRole("navigation")).toBeNull();
   });
 });
@@ -184,7 +184,6 @@ describe("netops shell", () => {
     signedIn(ADMIN);
     render(<AdminApp />);
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
-    // The title is set in an effect after render; wait for it rather than racing it.
     await waitFor(() => expect(document.title).toBe("Overview, Cradle netops"));
     expect(screen.getByText(/^Session ends \d{2}:\d{2}$/)).toBeTruthy();
     // Closed until opened: the card offers a menu item, the phone sheet a button.
@@ -207,7 +206,6 @@ describe("netops shell", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("offline"));
     render(<AdminApp />);
     expect(await screen.findByText("Cradle could not load")).toBeTruthy();
-    // The title is set in an effect after render; wait for it rather than racing it.
     await waitFor(() => expect(document.title).toBe("Cradle could not load, netops"));
   });
 });

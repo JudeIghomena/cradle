@@ -909,3 +909,20 @@ def test_an_answer_that_cites_no_passage_is_shown_and_stored_as_a_refusal(rig, a
     _, answer = stored(db, done["conversation_id"])
     assert answer.outcome == "refused" and answer.citations == []
     assert answer.content == "Not in your documents\n" + card["body"]
+
+
+def test_an_answer_cut_off_before_any_citation_is_an_error_not_a_refusal(rig, ana, db):
+    rig.script.tokens = ["The label describes several dietary factors that"]
+    rig.script.final = message(stop_reason="max_tokens")
+    stream = events(rig.ask(ana[1]))
+    assert "refusal" not in names(stream) and names(stream)[-2:] == ["error", "done"]
+    done = stream[-1][1]
+    assert done["outcome"] == "error"
+    _, answer = stored(db, done["conversation_id"])
+    assert answer.outcome == "error"
+
+
+def test_a_long_uncited_answer_is_cut_to_a_short_refusal_body():
+    body = routes.refusal_card_body("word " * 400)
+    assert len(body) <= routes.REFUSAL_BODY_CHARS + 3 and body.endswith("word...")
+    assert routes.refusal_card_body("  Short sentence.  ") == "Short sentence."

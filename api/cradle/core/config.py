@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     # Embeddings (Voyage). Without a key, uploads are stored but marked failed with a clear message.
     voyage_api_key: SecretStr | None = None
     embed_model: str = "voyage-4"
+    # Retrieval relevance floor: the best vector match must reach this cosine similarity, or the keyword
+    # leg must match, or Cradle refuses without calling the model. Provisional; tuned on the eval set (2.8).
+    retrieval_min_similarity: float = Field(default=0.35, ge=0, le=1)
     # OpenAI: moderation (2.5), the eval judge, and the comparison embedding adapter.
     openai_api_key: SecretStr | None = None
 

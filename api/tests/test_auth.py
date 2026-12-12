@@ -100,7 +100,15 @@ def test_me_reports_when_the_session_ends(client, google):
     body = me(client, session).json()
     ends = datetime.fromisoformat(body["session_expires_at"]).timestamp()
     assert before + 7200 - 5 <= ends <= time.time() + 7200 + 5
-    assert set(body) == {"id", "name", "email", "kind", "session_expires_at"}
+    assert set(body) == {
+        "id",
+        "name",
+        "email",
+        "kind",
+        "session_expires_at",
+        "questions_left_today",
+        "daily_question_limit",
+    }
 
 
 def test_user_and_admin_sessions_both_last_two_hours(client, google):

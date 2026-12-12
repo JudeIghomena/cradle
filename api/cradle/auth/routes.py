@@ -32,6 +32,7 @@ from cradle.auth.sessions import (
     set_session_cookie,
     set_signin_cookie,
 )
+from cradle.chat.quota import daily_limit, questions_left
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
 from cradle.core.edge import Scope, host_for_scope, public_host, public_scheme, scope_for_host
@@ -207,14 +208,29 @@ class Me(BaseModel):
     email: str
     kind: str
     session_expires_at: datetime  # shown in the account card ("Signed in with Google until 15:42")
+    # User accounts only (admins cannot ask questions, so both are null for them). The same count and
+    # limit the chat route enforces, so the number shown matches when the cap refuses a question.
+    questions_left_today: int | None = None
+    daily_question_limit: int | None = None
 
 
 @router.get("/api/me")
-def me(request: Request, user: User = Depends(current_user)) -> Me:
+def me(
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> Me:
+    left = limit = None
+    if user.kind == "user":
+        limit = daily_limit(user, settings)
+        left = questions_left(db, user, settings)
     return Me(
         id=str(user.id),
         name=user.name,
         email=user.email,
         kind=user.kind,
         session_expires_at=request.state.session_expires_at,
+        questions_left_today=left,
+        daily_question_limit=limit,
     )

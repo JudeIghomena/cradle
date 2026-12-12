@@ -217,3 +217,21 @@ def test_each_leg_is_limited(db):
     assert sum(p.similarity is not None for p in result.passages) == LEG_LIMIT
     assert sum(p.keyword_rank is not None for p in result.passages) == LEG_LIMIT
     assert len(result.passages) <= 2 * LEG_LIMIT
+
+
+def test_each_leg_reports_how_many_rows_it_found_before_fusion(db):
+    user = person(db)
+    add_document(db, user, "notes", texts=[f"Dose note number {i}." for i in range(LEG_LIMIT + 10)])
+    add_document(db, user, "other", texts=["Storage away from light.", "Keep tablets dry."])
+    result = search(db, user, "dose note", top_k=3)
+    assert (result.keyword, result.meaning) == (LEG_LIMIT, LEG_LIMIT)  # counted before the top 3 cut
+    assert len(result.passages) == 3
+    only_other = search(
+        db, user, "dose note", document_ids=[add_document(db, user, "x", texts=["Keep dry."]).id]
+    )
+    assert (only_other.keyword, only_other.meaning) == (0, 0)  # one vector row, below the relevance floor
+
+
+def test_picking_no_documents_reports_no_rows(db):
+    result = search(db, person(db), "dose", document_ids=[])
+    assert (result.keyword, result.meaning) == (0, 0)

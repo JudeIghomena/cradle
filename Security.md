@@ -95,7 +95,8 @@ Edge and transport
 AI specific
 - User text is only ever the user turn; it is never placed in the system prompt.
 - Retrieved passages are wrapped and labelled as untrusted reference text, with angle brackets and quotes escaped, so a document cannot close its tag and speak as the operator (tested).
-- The fixed system prompt is versioned (`answer-v1`) and carries the strict writing rules.
+- The fixed system prompt is versioned (`answer-v3`) and carries the strict writing rules.
+- Section suggestions on the refusal and decline cards are built from the passages that question's retrieval already returned, which is limited to documents the person may see, so they can only name section headings and titles of visible documents (tested with another person's private document present and picked). The safety card carries none, and no extra model or embedding call is made.
 - Relevance floor tuned on the eval set (similarity 0.50 or a keyword match): an out of scope question is refused before the answer model is called. Unrelated eval questions top out at 0.447; real ones start at 0.565.
 - The refusal names the question's topic using a separate short call that sees only the question, as untrusted text. The reply is shown only if it is one short plain phrase (at most 8 words, 60 characters, no line breaks or markup); otherwise a fixed phrase is used (tested with injection attempts).
 - Follow up rewriting sees recent turns as untrusted text and falls back to the original question on any failure.

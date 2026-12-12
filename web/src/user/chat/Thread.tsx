@@ -1,0 +1,334 @@
+// The turns of a conversation: exact ports of the article.turn blocks in design/mockups/chat.html (answer,
+// notice, decline, safety, working) and, for failed, stopped and limited answers, the approved answer
+// state cards in design/mockups/design-system.html. All model and document text renders as text nodes.
+import { useEffect, useRef, useState } from "react";
+import { Icon, PageSvg, Panda } from "../../shared/ui/primitives";
+import {
+  type Inline,
+  cost,
+  documentTitles,
+  list,
+  parseAnswer,
+  plainAnswer,
+  plural,
+  seconds,
+  streamingText,
+  tokens,
+} from "./answer";
+import type { Doc, Passage, Suggestion, Turn } from "./types";
+import { toneOf } from "../library";
+
+export type Selected = { turnId: number; n: number } | null;
+
+type TurnProps = {
+  turn: Turn;
+  docs: readonly Doc[];
+  selected: Selected;
+  onSelect: (turnId: number, n: number) => void;
+  onAsk: (question: string, documentIds?: string[]) => void;
+  /** An answer is streaming: suggestion buttons are disabled until it ends. */
+  busy: boolean;
+  onRetry: (turnId: number) => void;
+  onFollowUp: () => void;
+};
+
+/** Decorative band for a passage's page drawing. */
+export function bandOf(p: Pick<Passage, "page_start" | "number">): number {
+  return (p.page_start ?? p.number) % 8;
+}
+
+function Parts({ parts, turnId, selected, onSelect }: { parts: Inline[]; turnId: number; selected: Selected; onSelect: TurnProps["onSelect"] }) {
+  return (
+    <>
+      {parts.map((part, i) =>
+        part.kind === "text" ? (
+          part.text
+        ) : (
+          <button
+            key={i}
+            className="cite"
+            type="button"
+            aria-pressed={selected?.turnId === turnId && selected.n === part.n}
+            aria-label={`Source ${part.chip}`}
+            onClick={() => onSelect(turnId, part.n)}
+          >
+            {part.chip}
+          </button>
+        ),
+      )}
+    </>
+  );
+}
+
+function Answer({ turn, docs, selected, onSelect, onFollowUp }: TurnProps) {
+  const parsed = parseAnswer(turn.text, turn.passages);
+  const sources = turn.cited.map((n) => turn.passages.find((p) => p.number === n)).filter((p): p is Passage => !!p);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 2000);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  const parts = (p: Inline[]) => <Parts parts={p} turnId={turn.id} selected={selected} onSelect={onSelect} />;
+  const m = turn.metrics;
+  return (
+    <>
+      <div className="who">
+        <Panda mood="idle" size={26} />
+        <b>Cradle</b> answered from {plural(sources.length, "passage")}
+      </div>
+      <div className="card answer lift">
+        {parsed.title && <h2 className="h2">{parts(parsed.title)}</h2>}
+        {parsed.lead.map((p, i) => (
+          <p key={i}>{parts(p)}</p>
+        ))}
+        {parsed.findings.length > 0 && (
+          <div className="inset findings">
+            <h3>Key findings</h3>
+            <ol>
+              {parsed.findings.map((f, i) => (
+                <li key={i}>
+                  <span className="marker">{i + 1}</span>
+                  <span>{parts(f)}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+        {parsed.trailing.map((p, i) => (
+          <p key={i}>{parts(p)}</p>
+        ))}
+        {sources.length > 0 && (
+          <>
+            <p className="label">Sources</p>
+            <div className="sources">
+              {sources.map((p) => (
+                <button
+                  key={p.number}
+                  className={selected?.turnId === turn.id && selected.n === p.number ? "src on" : "src"}
+                  type="button"
+                  onClick={() => onSelect(turn.id, p.number)}
+                >
+                  <span className="thumb">
+                    <PageSvg hl={bandOf(p)} tone={toneOf(p.document_id, docs)} />
+                  </span>
+                  <span>
+                    <b>{p.section}</b>
+                    <small>
+                      {p.document_title}
+                      {p.page_start !== null ? `, page ${p.page_start}` : ""}
+                    </small>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+        <div className="foot">
+          <div className="metrics">
+            {m && (
+              <>
+                <span>
+                  <Icon name="clock" size={13} />
+                  {seconds(m)}
+                </span>
+                <span>{tokens(m)}</span>
+                <span>{cost(m)}</span>
+              </>
+            )}
+          </div>
+          <button
+            className="btn btn-ghost btn-sm"
+            type="button"
+            onClick={() => {
+              void navigator.clipboard?.writeText(plainAnswer(turn.text, turn.passages)).then(() => setCopied(true), () => undefined);
+            }}
+          >
+            <Icon name="copy" size={15} />
+            {copied ? "Copied" : "Copy"}
+          </button>
+          <button className="btn btn-secondary btn-sm" type="button" onClick={onFollowUp}>
+            Ask follow-up
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+function Suggestions({ items, docs, onAsk, busy }: { items: Suggestion[]; docs: readonly Doc[]; onAsk: TurnProps["onAsk"]; busy: boolean }) {
+  if (!items.length) return null;
+  return (
+    <div className="suggest">
+      {items.map((s, i) => (
+        <button
+          key={`${s.document_id}:${s.label}`}
+          type="button"
+          disabled={busy}
+          onClick={() => onAsk(`What does ${s.document_title} say about ${s.label}?`, [s.document_id])}
+        >
+          <span className="thumb">
+            <PageSvg hl={(i * 2 + 3) % 8} tone={toneOf(s.document_id, docs)} />
+          </span>
+          {s.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+// The crisis actions have fixed destinations; the event only supplies the wording where a line maps.
+const SAFETY_ACTIONS = [
+  { match: "988", href: "tel:988", icon: "phone", label: "Call or text 988", className: "btn btn-primary btn-sm" },
+  { match: "741741", href: "sms:741741", icon: "message-circle", label: "Text HOME to 741741", className: "btn btn-secondary btn-sm" },
+  { match: "findahelpline", href: "https://findahelpline.com", icon: "globe", label: "Outside the US: findahelpline.com", className: "link" },
+] as const;
+
+function Safety({ turn }: { turn: Turn }) {
+  const s = turn.safety!;
+  return (
+    <div className="card safety" role="alert">
+      <div className="head">
+        <Icon name="heart" size={20} />
+        <h3 className="h3">{s.title}</h3>
+      </div>
+      <p>{s.body}</p>
+      <div className="row">
+        {SAFETY_ACTIONS.map((a) => {
+          const label = s.lines.find((line) => line.toLowerCase().includes(a.match)) ?? a.label;
+          const external = a.href.startsWith("https:");
+          return (
+            <a
+              key={a.href}
+              className={a.className}
+              href={a.href}
+              {...(external ? { target: "_blank", rel: "noopener noreferrer" } : {})}
+            >
+              <Icon name={a.icon} size={15} />
+              {label}
+            </a>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function Working({ turn }: { turn: Turn }) {
+  const reading = turn.stage === "reading";
+  const heading = reading ? "Reading your documents" : turn.stage === "searching" ? "Searching your documents" : "Checking your question";
+  const text = streamingText(turn.text);
+  return (
+    <div className="card working" role="status">
+      <div className="work-head">
+        <Panda mood="working" size={48} />
+        <div>
+          <h3 className="h3">{heading}</h3>
+          {reading && turn.passages.length > 0 && (
+            <p className="small" style={{ margin: "2px 0 0" }}>
+              Found {plural(turn.passages.length, "passage")} in {list(documentTitles(turn.passages))}. Writing the answer.
+            </p>
+          )}
+        </div>
+        <span className="spinner"></span>
+      </div>
+      {text && (
+        <p className="stream">
+          {text}
+          <span className="caret"></span>
+        </p>
+      )}
+      <div className="skeleton" aria-hidden="true">
+        <i className="w90"></i>
+        <i className="w75"></i>
+        <i className="w60"></i>
+      </div>
+    </div>
+  );
+}
+
+function Failed({ turn, onRetry }: { turn: Turn; onRetry: TurnProps["onRetry"] }) {
+  const e = turn.error!;
+  const limit = e.kind === "limit";
+  return (
+    <div className="ans" role="alert">
+      <div className="who">
+        <Icon name={limit ? "clock" : "triangle-alert"} size={18} style={{ color: limit ? "var(--warn)" : "var(--risk)" }} />
+        <b>{e.title}</b>
+      </div>
+      {e.title !== e.message && <p>{e.message}</p>}
+      {e.retry && (
+        <div className="row" style={{ marginTop: 10 }}>
+          <button className="btn btn-secondary btn-sm" type="button" onClick={() => onRetry(turn.id)}>
+            <Icon name="refresh-cw" size={14} />
+            Try again
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Stopped({ turn }: { turn: Turn }) {
+  const text = streamingText(turn.text);
+  return (
+    <div className="ans" role="status">
+      <div className="who">
+        <Icon name="ban" size={18} style={{ color: "var(--muted)" }} />
+        <b>Stopped</b>
+      </div>
+      {text ? <p>{text}</p> : <p>You stopped this answer. Ask again or edit your question.</p>}
+    </div>
+  );
+}
+
+export function TurnView(props: TurnProps) {
+  const { turn, docs, onAsk, busy } = props;
+  return (
+    <article className="turn">
+      <div className="q">
+        <span>{turn.question}</span>
+      </div>
+      {turn.status === "running" && <Working turn={turn} />}
+      {turn.status === "answered" && <Answer {...props} />}
+      {turn.status === "refusal" && turn.notice && (
+        <div className="card notice lift" role="status">
+          <Panda mood="unsure" size={64} />
+          <div>
+            <h3 className="h3">{turn.notice.title}</h3>
+            <p>{turn.notice.body}</p>
+            <Suggestions items={turn.notice.suggestions} docs={docs} onAsk={onAsk} busy={busy} />
+          </div>
+        </div>
+      )}
+      {turn.status === "declined" && turn.notice && (
+        <div className="card notice decline lift" role="status">
+          <span className="icon-badge" aria-hidden="true">
+            <Icon name="shield-ban" size={24} stroke={1.75} />
+          </span>
+          <div>
+            <h3 className="h3">{turn.notice.title}</h3>
+            <p>{turn.notice.body}</p>
+            <Suggestions items={turn.notice.suggestions} docs={docs} onAsk={onAsk} busy={busy} />
+          </div>
+        </div>
+      )}
+      {turn.status === "safety" && turn.safety && <Safety turn={turn} />}
+      {turn.status === "error" && turn.error && <Failed turn={turn} onRetry={props.onRetry} />}
+      {turn.status === "stopped" && <Stopped turn={turn} />}
+    </article>
+  );
+}
+
+/** Keeps the thread scrolled to the newest turn whenever its content grows. */
+export function useStickToEnd() {
+  const ref = useRef<HTMLDivElement>(null);
+  const height = useRef(0);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || el.scrollHeight === height.current) return;
+    height.current = el.scrollHeight;
+    if (typeof el.scrollTo === "function") el.scrollTo({ top: el.scrollHeight });
+  });
+  return ref;
+}

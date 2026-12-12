@@ -127,10 +127,12 @@ sequenceDiagram
   end
   alt self harm intent
     API-->>B: event safety response, done
+  else other flagged question
+    API-->>B: event declined (with up to 2 section suggestions), done
   else nothing relevant found
-    API-->>B: event refusal, done (no model call)
+    API-->>B: event refusal (searched counts, up to 2 section suggestions), done (no answer model call)
   else
-    API-->>B: event passages (for the work panel)
+    API-->>B: event passages (full text, chips, searched counts, for the work panel)
     API->>C: system prompt + last 2 turns + passages + question (streamed)
     C-->>API: tokens
     API-->>B: event token (sanitized)
@@ -182,7 +184,8 @@ Drug labels have a strong, numbered structure (1 Indications and usage, 2 Dosage
 - Visibility filter is part of the SQL, so a user can never retrieve another user's private document.
 
 ### 5.5 Prompt and context management
-- System prompt is fixed and versioned in code: answer only from the supplied passages, cite every claim with the passage number, say plainly when the passages do not answer, never give personal medical advice, and the strict writing rules (no em dashes, no markdown symbols).
+- System prompt is fixed and versioned in code (`answer-v3`): answer only from the supplied passages, cite every claim with the passage number, say plainly when the passages do not answer, never give personal medical advice, and the strict writing rules (no em dashes, no markdown symbols).
+- Answer layout (`answer-v3`), plain text: a short title line (under 10 words, no citation), a blank line, one or two cited lead sentences, a blank line, up to five cited points each starting with "- ", and an optional closing line. A question the passages do not answer still gets one plain sentence with no title. The sanitizer keeps the title line, blank lines and "- " points as written (tested with awkward token splits); the browser treats the first line as the title only when the answer has more than one block.
 - Passages are placed in the user turn, each wrapped in a tag with its number, document, section and page, and marked as untrusted reference text. Text inside a passage is never treated as an instruction.
 - Context budget: system prompt about 1k tokens, up to 6 passages of about 800 tokens, the question, and the last 2 turns of the conversation (each trimmed to 1,500 characters, escaped, marked untrusted, old citation numbers removed). Total stays under about 8k input tokens to keep cost and latency low.
 - Follow ups: when a conversation has history, Claude Sonnet 5.5 rewrites the latest question into a standalone search query before retrieval. Without this, "what about children?" retrieves nothing useful. The same model names the topic for the refusal card.
@@ -221,13 +224,13 @@ All routes are under `/api` and require a valid session unless marked public.
 | GET /auth/google/start | public | Start Google sign in (scope set by the host) |
 | GET /auth/google/callback | public | Finish Google sign in, set the session cookie |
 | POST /auth/signout | public, same origin | Clears the cookie; with a current token, bumps the session epoch so every session of the account ends |
-| GET /me | user | Current user: id, name, email, kind and session_expires_at (shown in the account card) |
+| GET /me | user | Current user: id, name, email, kind and session_expires_at (shown in the account card), plus questions_left_today and daily_question_limit for user accounts (null for admins). Both come from the same count and limit the chat route enforces (a personal limit on the account wins over `DAILY_QUESTION_CAP`), floored at 0 |
 | GET /documents | user | Own and shared documents |
 | POST /documents | user | Upload (private) |
 | GET /documents/{id} | user | Status and metadata (owner or shared only) |
 | DELETE /documents/{id} | user | Delete own document |
 | GET /documents/{id}/passages/{chunk_id} | user | Source passage for the viewer |
-| POST /chat | user | Ask; returns server sent events: stage (the first carries the conversation id), passages, token, safety, declined, refusal, error, done. Refused before streaming with 429 `rate_limited`, `busy` (two answers already running) or `daily_limit` |
+| POST /chat | user | Ask; returns server sent events: stage (the first carries the conversation id), passages, token, safety, declined, refusal, error, done. Refused before streaming with 429 `rate_limited`, `busy` (two answers already running) or `daily_limit`. Event shapes below |
 | GET /conversations | user | Own history |
 | GET /conversations/{id} | user | Own conversation with messages |
 | GET /admin/overview | admin | Today's numbers |
@@ -239,6 +242,23 @@ All routes are under `/api` and require a valid session unless marked public.
 | GET /admin/activity | admin | Recent questions with outcome and metrics |
 | GET /admin/evals | admin | Latest eval runs |
 | GET /healthz | public | Liveness and database check |
+
+### POST /chat events
+
+Each event's data is one JSON object. Order: `stage` checking (with `conversation_id`), `stage` searching, then one of the outcomes below, then `done` (or `error`).
+
+| Event | Data |
+|---|---|
+| safety | title, body, lines (crisis lines). No suggestions |
+| declined | title, body, suggestions |
+| refusal | title, body, searched, suggestions |
+| passages | passages, searched; then `stage` reading and `token` {text} events |
+| done | conversation_id, message_id, outcome, citations, metrics |
+| error | code, message |
+
+- searched: `{documents, keyword, meaning}`. documents counts the ready documents the person may search for this question, respecting the documents they picked; keyword and meaning are the rows each retrieval leg returned before fusion.
+- passage: number, document_id, document_title, section, page_start, page_end, excerpt (600 characters), text (the passage, capped at 4,000 characters like the prompt), chip (the section number such as "2.1", "Boxed warning" for an unnumbered heading starting with WARNING, otherwise the passage number).
+- suggestion: `{label, document_id, document_title}`. Up to 2 distinct sections, best first, taken only from the passages this question's retrieval already returned (so only from documents the person can see); the label is the heading without its number in sentence case, capped at 80 characters. No extra model or embedding call. An empty list when none.
 
 ## 8. Frontend
 

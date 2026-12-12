@@ -1,5 +1,14 @@
 // Who is signed in, from GET /api/me. 401 means signed out; anything else unexpected is an error.
-export type Me = { id: string; name: string; email: string; kind: "user" | "admin"; session_expires_at: string };
+export type Me = {
+  id: string;
+  name: string;
+  email: string;
+  kind: "user" | "admin";
+  session_expires_at: string;
+  /** User accounts only (null for admins): questions left today and the daily limit. */
+  questions_left_today?: number | null;
+  daily_question_limit?: number | null;
+};
 export type SessionState = { status: "loading" } | { status: "signed_out" } | { status: "signed_in"; me: Me } | { status: "error" };
 
 export async function loadSession(): Promise<SessionState> {

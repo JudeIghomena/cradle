@@ -68,7 +68,8 @@ describe("user shell", () => {
     render(<UserApp />);
     const account = await screen.findByRole("button", { name: /^Account$|Ada Obi/, expanded: false });
     expect(account.getAttribute("popovertarget")).toBe("account");
-    expect(document.title).toBe("New question, Cradle");
+    // The title is set in an effect after render; wait for it rather than racing it.
+    await waitFor(() => expect(document.title).toBe("New question, Cradle"));
     expect(document.body.classList.contains("page-shell")).toBe(true);
     expect(screen.getAllByText("ada.obi@example.com").length).toBeGreaterThan(0);
     expect(screen.getAllByText(/Signed in with Google until \d{2}:\d{2}/)).toHaveLength(2); // card and phone sheet
@@ -161,7 +162,8 @@ describe("user shell", () => {
     expect(await screen.findByText("This page is not here")).toBeTruthy();
     expect(screen.getByText("The link may be old. Go back to your questions.")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Back to Cradle" })).toBeTruthy();
-    expect(document.title).toBe("Page not found, Cradle");
+    // The title is set in an effect after render; wait for it rather than racing it.
+    await waitFor(() => expect(document.title).toBe("Page not found, Cradle"));
     expect(screen.getByRole("link", { name: "Ask" }).className).toBe("");
   });
 
@@ -182,7 +184,8 @@ describe("netops shell", () => {
     signedIn(ADMIN);
     render(<AdminApp />);
     expect(await screen.findByRole("heading", { name: "Overview" })).toBeTruthy();
-    expect(document.title).toBe("Overview, Cradle netops");
+    // The title is set in an effect after render; wait for it rather than racing it.
+    await waitFor(() => expect(document.title).toBe("Overview, Cradle netops"));
     expect(screen.getByText(/^Session ends \d{2}:\d{2}$/)).toBeTruthy();
     // Closed until opened: the card offers a menu item, the phone sheet a button.
     expect(screen.getByRole("menuitem", { name: "Sign out", hidden: true })).toBeTruthy();
@@ -204,6 +207,7 @@ describe("netops shell", () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("offline"));
     render(<AdminApp />);
     expect(await screen.findByText("Cradle could not load")).toBeTruthy();
-    expect(document.title).toBe("Cradle could not load, netops");
+    // The title is set in an effect after render; wait for it rather than racing it.
+    await waitFor(() => expect(document.title).toBe("Cradle could not load, netops"));
   });
 });

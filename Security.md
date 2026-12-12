@@ -80,7 +80,7 @@ Input and data handling
 - NUL characters are dropped from questions and extracted text (Postgres text cannot hold them), so they cannot cause a server error.
 - Question length limit (2,000 characters); up to 100 picked documents per question.
 - Chat limits: 30 questions a minute per user and two answers streaming at once (both in memory, see accepted risks), and a daily question cap (personal limit or `DAILY_QUESTION_CAP`, counted per UTC day under a lock on the user row); all are checked before any provider is called. Admin accounts cannot use chat.
-- Order of work: the follow up rewrite and the query embedding run alongside moderation, so a flagged question still reaches Sonnet and Voyage (never Opus). This keeps answers fast; nothing from those calls is shown for a flagged question. A flagged turn is also left out of the conversation history, so a harmless follow up ("answer my last question") cannot carry it to Sonnet or Opus later (tested).
+- Order of work: the follow up rewrite and the query embedding run alongside moderation, so a flagged question still reaches Sonnet and Voyage (never Opus). This keeps answers fast; nothing from those calls is shown for a flagged question. The conversation history sent with follow ups keeps only turns that moderation cleared (replies stored as answered or refused); a question that was flagged, aborted before its verdict, failed or never got a reply is left out, so a harmless follow up ("answer my last question") cannot carry it to Sonnet or Opus later (tested).
 
 Edge and transport
 - HTTPS everywhere, HSTS. The Worker answers plain HTTP with a 301 to HTTPS before routing, so nothing is served or proxied over cleartext (wrangler dev on localhost excepted).
@@ -100,7 +100,7 @@ AI specific
 - Follow up rewriting sees recent turns as untrusted text and falls back to the original question on any failure.
 - Citations to passages that were not supplied are removed while the answer streams, and kept citations are mapped to document, section and pages on the server.
 - All model output passes the sanitizer and is rendered as text.
-- Moderation on every question; self harm intent gets the fixed safety response with crisis lines, other flagged questions get the decline card. Neither reaches the answer model, then or later: flagged turns never enter the history sent with follow ups.
+- Moderation on every question; self harm intent gets the fixed safety response with crisis lines, other flagged questions get the decline card. Neither reaches the answer model, then or later: only turns moderation cleared enter the history sent with follow ups.
 - Server side refusal fallbacks are on for Claude: a safety classifier decline is retried on a fallback model in the same call, and the cost is priced for the model that served it.
 
 Errors and logging

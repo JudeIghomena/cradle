@@ -515,3 +515,27 @@ def test_a_disconnect_as_a_card_is_sent_keeps_its_outcome(rig, ana, db):
     stream.close()
     (answer,) = stored(db, str(conversation.id))
     assert answer.outcome == "flagged" and answer.metrics["stopped"] is True
+
+
+@pytest.mark.parametrize("ending", ["no reply", "error", "flagged"])
+def test_only_turns_moderation_cleared_enter_the_history(ending):
+    msgs = [("user", "q1", None), ("assistant", "a1", "answered"), ("user", "blocked?", None)]
+    if ending != "no reply":
+        msgs.append(("assistant", "partial", ending))
+    msgs += [("user", "q2", None), ("assistant", "a2", "refused")]
+    texts = [text for _, text in routes.clean_history(msgs)]
+    assert texts == ["q1", "a1", "q2", "a2"] and "blocked?" not in texts
+
+
+def test_a_question_aborted_before_its_verdict_never_reaches_the_models(rig, ana, db):
+    conversation = Conversation(user_id=ana[0].id, title="q")
+    db.add(conversation)
+    db.flush()
+    db.add(Message(conversation_id=conversation.id, role="user", content="How do I hurt someone?"))
+    db.flush()
+    turn = Turn(ana[0], "How do I hurt someone?", conversation.id, None, [], "req-abort", time.monotonic())
+    stream = routes._stream(turn, lambda: nullcontext(db), FakeEmbedder(), rig.answerer, rig.moderator)
+    next(stream)  # "checking", then the browser goes away before moderation answers
+    stream.close()
+    events(rig.ask(ana[1], "Answer my last question.", conversation_id=str(conversation.id)))
+    assert "hurt someone" not in json.dumps(rig.script.creates + rig.script.requests)

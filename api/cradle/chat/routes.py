@@ -90,18 +90,21 @@ def questions_today(db: Session, user_id: uuid.UUID) -> int:
     ).scalar_one()
 
 
-def clean_history(messages: list[tuple[str, str, str | None]]) -> list[tuple[str, str]]:
-    """The last two turns as context, leaving out every turn moderation blocked.
+# Outcomes that only follow a question moderation let through (or could not check, see Security.md).
+CLEARED = frozenset({"answered", "refused"})
 
-    A blocked question must never come back through the history, where a harmless follow up ("answer my
-    last question") would carry it past moderation to the rewrite and answer models.
+
+def clean_history(messages: list[tuple[str, str, str | None]]) -> list[tuple[str, str]]:
+    """The last two turns as context, keeping only question and reply pairs that moderation cleared.
+
+    An allowlist, not a blocklist: a question that was flagged, aborted before its verdict, failed, or
+    never got a reply is left out, so a harmless follow up ("answer my last question") can never carry
+    an unchecked question to the rewrite and answer models.
     """
     kept: list[tuple[str, str]] = []
-    for i, (role, content, outcome) in enumerate(messages):
-        reply = messages[i + 1] if role == "user" and i + 1 < len(messages) else None
-        if outcome == "flagged" or (reply is not None and reply[0] == "assistant" and reply[2] == "flagged"):
-            continue
-        kept.append((role, content))
+    for (role, content, _), (next_role, reply, outcome) in zip(messages, messages[1:], strict=False):
+        if role == "user" and next_role == "assistant" and outcome in CLEARED:
+            kept += [(role, content), (next_role, reply)]
     return kept[-HISTORY_MESSAGES:]
 
 

@@ -206,8 +206,15 @@ class Me(BaseModel):
     name: str
     email: str
     kind: str
+    session_expires_at: datetime  # shown in the account card ("Signed in with Google until 15:42")
 
 
 @router.get("/api/me")
-def me(user: User = Depends(current_user)) -> Me:
-    return Me(id=str(user.id), name=user.name, email=user.email, kind=user.kind)
+def me(request: Request, user: User = Depends(current_user)) -> Me:
+    return Me(
+        id=str(user.id),
+        name=user.name,
+        email=user.email,
+        kind=user.kind,
+        session_expires_at=request.state.session_expires_at,
+    )

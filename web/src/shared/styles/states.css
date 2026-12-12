@@ -1,0 +1,16 @@
+/* Ported verbatim from design/mockups/state-not-found.html and netops-state-not-found.html <style>, state rules (approved 2026-12-12). Do not edit without Jude's approval. */
+/* App state card, verbatim from design-system.html */
+  .state { padding: 22px; display: grid; gap: 10px; align-content: start; }
+  .state .ico { width: 46px; height: 46px; border-radius: 14px; display: grid; place-items: center; background: var(--olive-50); color: var(--olive-700); }
+  .state .ico.ink { background: var(--inset-strong); color: var(--ink-2); }
+  .state p { margin: 0; color: var(--ink-2); font-size: 14px; }
+  .state .tag { justify-self: start; font-size: 11.5px; font-weight: 600; color: var(--muted); }
+  .state .row { margin-top: 4px; }
+  /* New for full pages: the card centred in the space it is given */
+  .state-page { min-height: 100%; display: grid; place-items: center; padding: 24px; box-sizing: border-box; }
+  .state-page .state { width: min(420px, 100%); }
+/* Netops: the page fills the shell height, the card centres in the space below the title */
+  .page:has(> .state-page) { display: flex; flex-direction: column; }
+  .page > .state-page { flex: 1; min-height: 0; padding: 0 0 8vh; }
+/* Error page, no shell (state-error.html): the page is the full window height. */
+html:has(body.page-error), body.page-error { height: 100%; }

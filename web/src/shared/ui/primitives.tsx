@@ -1,6 +1,6 @@
 // React versions of the mockup helpers in design/mockups/ui.js. Each renders the same markup the mockup
 // produced, so the approved CSS applies unchanged.
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { ICONS, type PandaMood, pandaSvg } from "./assets";
 
 /** <i data-lucide="name" data-size="18"> in the mockups. */
@@ -40,9 +40,16 @@ function currentTheme(): "light" | "dark" {
   return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
 }
 
+// Every switch on the page follows <html data-theme>, so the app bar and top bar switches stay in step.
+function onThemeChange(notify: () => void): () => void {
+  const observer = new MutationObserver(notify);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  return () => observer.disconnect();
+}
+
 /** The sky switch (sun and moon) from the mockups. theme.js has already applied the saved choice. */
 export function ThemeSwitch({ className = "sky-switch corner-switch" }: { className?: string }) {
-  const [theme, setTheme] = useState(currentTheme);
+  const theme = useSyncExternalStore(onThemeChange, currentTheme);
   const toggle = () => {
     const next = theme === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
@@ -51,7 +58,6 @@ export function ThemeSwitch({ className = "sky-switch corner-switch" }: { classN
     } catch {
       // Private mode: the choice lasts for this page only.
     }
-    setTheme(next);
   };
   return (
     <button
@@ -156,4 +162,29 @@ export function SignInNotice({
       </div>
     </div>
   );
+}
+
+/**
+ * A collapsible pane (data-toggle in the mockups): toggles a class such as "side-collapsed" on <body>
+ * and remembers the choice on this device.
+ */
+export function useCollapsed(cls: string, key: string): [boolean, () => void] {
+  const storageKey = `cradle-panes:${key}`;
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return (JSON.parse(localStorage.getItem(storageKey) ?? "[]") as string[]).includes(cls);
+    } catch {
+      return false;
+    }
+  });
+  useEffect(() => {
+    document.body.classList.toggle(cls, collapsed);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(collapsed ? [cls] : []));
+    } catch {
+      // Private mode: remembered for this page only.
+    }
+    return () => document.body.classList.remove(cls);
+  }, [cls, collapsed, storageKey]);
+  return [collapsed, () => setCollapsed((c) => !c)];
 }

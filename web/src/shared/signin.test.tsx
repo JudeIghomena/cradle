@@ -93,17 +93,21 @@ describe.each([
 
   it("does not show the sign in page to a signed in person", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
-      new Response(JSON.stringify({ id: "1", name: "Ada", email: "a@example.com", kind: "user" }), { status: 200 }),
+      new Response(
+        JSON.stringify({ id: "1", name: "Ada", email: "a@example.com", kind: "user", session_expires_at: "2026-12-12T15:42:00Z" }),
+        { status: 200 },
+      ),
     );
-    const { container } = render(<App />);
-    await waitFor(() => expect(container.querySelector("[data-session=signed_in]")).toBeTruthy());
+    render(<App />);
+    expect(await screen.findByRole("button", { name: "Collapse sidebar" })).toBeTruthy();
     expect(screen.queryByRole("link", { name: /Continue with Google/ })).toBeNull();
   });
 
   it("does not show the sign in page when the session check fails", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new TypeError("offline"));
-    const { container } = render(<App />);
-    await waitFor(() => expect(container.querySelector("[data-session=error]")).toBeTruthy());
+    render(<App />);
+    expect(await screen.findByText("Cradle could not load")).toBeTruthy();
     expect(screen.queryByRole("link", { name: /Continue with Google/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Collapse sidebar" })).toBeNull();
   });
 });

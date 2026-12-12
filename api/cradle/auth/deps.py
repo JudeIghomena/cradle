@@ -31,6 +31,7 @@ def current_user(
     # Removing an email from ADMIN_EMAILS in Railway ends that admin's access on the next request.
     if scope == "admin" and user.email not in settings.admin_emails:
         raise HTTPException(401, SIGN_IN_AGAIN)
+    request.state.session_expires_at = claims.expires_at
     return user
 
 

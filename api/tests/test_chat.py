@@ -3,6 +3,8 @@
 Real Postgres and real label passages; the embedder, moderation and Claude are scripted fakes.
 """
 
+import asyncio
+import gc
 import json
 import time
 import uuid
@@ -244,6 +246,112 @@ def test_an_answer_stopped_by_the_browser_keeps_what_was_shown(rig, ana, db):
     assert answer.content == "The target INR is 2.0 to 3.0 [1]"
     assert answer.metrics["input_tokens"] == 1000 and answer.metrics["tokens_estimated"] is True
     assert answer.metrics["output_tokens"] == len("The target INR is 2.0 to 3.0 [1]") // 4
+
+
+def _asgi_ask(app, headers: dict[str, str], body: dict, *, stop_after_tokens: int, probe=None) -> list[bytes]:
+    """Run one chat request through the whole ASGI stack (middleware included), as uvicorn does, with a
+    browser that goes away once it has seen `stop_after_tokens` tokens. Returns the body frames sent."""
+    raw = json.dumps(body).encode()
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},  # what uvicorn reports for HTTP
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/chat",
+        "raw_path": b"/api/chat",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()]
+        + [(b"content-type", b"application/json"), (b"content-length", str(len(raw)).encode())],
+        "client": ("203.0.113.5", 50000),
+        "server": ("api.internal.test", 443),
+    }
+    frames: list[bytes] = []
+
+    async def go() -> None:
+        gone = asyncio.Event()
+        body_sent = False
+
+        async def receive():
+            nonlocal body_sent
+            if not body_sent:
+                body_sent = True
+                return {"type": "http.request", "body": raw, "more_body": False}
+            await gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                if gone.is_set():
+                    return  # uvicorn drops what is sent after a disconnect
+                frames.append(message.get("body", b""))
+                if sum(f.startswith(b"event: token") for f in frames) >= stop_after_tokens:
+                    gone.set()
+
+        await asyncio.wait_for(app(scope, receive, send), timeout=30)
+        await asyncio.sleep(0.05)
+        if probe is not None:
+            probe()  # inside the still running loop, as on a long lived server
+
+    gc.disable()  # cleanup must not depend on the garbage collector or on the loop shutting down
+    try:
+        asyncio.run(go())
+    finally:
+        gc.enable()
+    return frames
+
+
+def test_a_browser_that_goes_away_stops_the_model_and_frees_its_place_at_once(rig, ana, db):
+    # Grand Masters phase 2: the place and the model call were kept until the model finished writing.
+    user, headers = ana
+    rig.script.tokens = [f"Word {n} [1]. " for n in range(200)]
+    rig.script.delay = 0.02  # four seconds for the whole answer
+    seen: dict = {}
+
+    def probe():
+        seen.update(
+            closed=rig.script.closed,
+            sent=rig.script.sent,
+            free=str(user.id) not in rig.app.state.chat_in_flight._running,
+        )
+
+    started = time.monotonic()
+    frames = _asgi_ask(rig.app, headers, {"question": QUESTION}, stop_after_tokens=2, probe=probe)
+    elapsed = time.monotonic() - started
+    assert seen["closed"] is True  # the stream to Anthropic was closed, so spending stopped
+    assert seen["sent"] < 20 and elapsed < 2  # long before the 200 token answer would end
+    assert seen["free"] is True  # the place is free again
+    conversation = json.loads(frames[0].split(b"data: ", 1)[1])["conversation_id"]
+    answer = stored(db, conversation)[1]
+    assert answer.outcome == "error" and answer.metrics["stopped"] is True
+    assert answer.content.startswith("Word 0 [1]. Word 1 [1].")
+    assert answer.metrics["tokens_estimated"] is True
+
+
+def test_a_stopped_answer_closes_the_model_stream_before_saving_and_freeing_its_place(rig, ana, db):
+    conversation = Conversation(user_id=ana[0].id, title="q")
+    db.add(conversation)
+    db.flush()
+    closed_at_release: list[bool] = []
+    turn = Turn(
+        user=ana[0],
+        question=QUESTION,
+        conversation_id=conversation.id,
+        document_ids=None,
+        history=[],
+        request_id="req-stop-order",
+        started=time.monotonic(),
+        release=lambda: closed_at_release.append(rig.script.closed),
+    )
+    stream = routes._stream(turn, lambda: nullcontext(db), FakeEmbedder(), rig.answerer, rig.moderator)
+    for chunk in stream:
+        if chunk.startswith(b"event: token"):
+            break
+    stream.close()
+    assert closed_at_release == [True]  # not left for the garbage collector to close later
+    (answer,) = stored(db, str(conversation.id))
+    assert answer.outcome == "error" and answer.metrics["stopped"] is True
 
 
 # Limits and access

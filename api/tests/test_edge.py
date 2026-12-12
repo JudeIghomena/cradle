@@ -87,3 +87,16 @@ def test_an_oversized_upload_is_refused_before_sign_in(api, settings, monkeypatc
     headers = edge_headers(origin=True) | {"Content-Type": "application/octet-stream"}
     response = api.post("/api/documents", headers=headers, content=b"x" * (10 + 1024 * 1024 + 1))
     assert response.status_code == 413  # not 401: refused before the form or the session is read
+
+
+# A trailing slash must not redirect: the redirect would name the API's own origin (Grand Masters phase 2)
+
+
+def test_a_trailing_slash_is_a_plain_404_not_a_redirect_to_the_api_origin(api, db, settings):
+    from tests.test_documents import account
+
+    _, headers = account(db, settings)
+    response = api.get("/api/documents/", headers=headers, follow_redirects=False)
+    assert response.status_code == 404
+    assert "location" not in response.headers
+    assert api.get("/api/documents", headers=headers).status_code == 200

@@ -75,7 +75,9 @@ def upload_size_refusal(request: Request, settings: Settings) -> tuple[int, str]
 
 def create_app() -> FastAPI:
     configure_logging()
-    app = FastAPI(title="Cradle API", docs_url=None, redoc_url=None, openapi_url=None)
+    # No slash redirects: Starlette builds the Location from the API's own origin, which would tell the
+    # browser where Railway serves the API (Grand Masters phase 2). A wrong slash is a plain 404.
+    app = FastAPI(title="Cradle API", docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.state.auth_throttle = SlidingWindow(get_settings().auth_attempts_per_window, 15 * 60)
     app.state.chat_throttle = SlidingWindow(get_settings().chat_per_minute, 60)
     app.state.chat_in_flight = InFlight(get_settings().chat_concurrent)

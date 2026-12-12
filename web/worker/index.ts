@@ -4,7 +4,17 @@
 // It proxies /api to the Railway API on the same origin (so no CORS), adds the shared secret, the
 // public host, the client IP and a request id, applies a burst rate limit, and sets security headers.
 
-import { apiAllowed, bodyTooLarge, NOT_FORWARDED, type Scope, scopeFor, SECURITY_HEADERS } from "./edge";
+import {
+  apiAllowed,
+  bodyTooLarge,
+  INTERNAL_HEADERS,
+  NOT_FORWARDED,
+  publicLocation,
+  type Scope,
+  scopeFor,
+  SECURITY_HEADERS,
+  uploadRefusal,
+} from "./edge";
 
 const SIGN_IN_FLOW = /^\/api\/auth\/google\/(start|callback)$/;
 const LOCAL_HOSTS = /^(127\.0\.0\.1|(.+\.)?localhost)$/;
@@ -21,6 +31,7 @@ function withSecurityHeaders(response: Response, scope: Scope | null, requestId:
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) out.headers.set(name, value);
   out.headers.delete("X-Powered-By");
   out.headers.delete("Server");
+  for (const name of [...out.headers.keys()]) if (INTERNAL_HEADERS.test(name)) out.headers.delete(name);
   out.headers.set("X-Request-Id", requestId);
   if (scope !== "user") out.headers.set("X-Robots-Tag", "noindex, nofollow");
   return out;
@@ -35,8 +46,9 @@ async function proxy(request: Request, url: URL, env: Env, requestId: string): P
   headers.set("X-Request-Id", requestId);
 
   const target = new URL(url.pathname + url.search, env.API_ORIGIN);
+  let response: Response;
   try {
-    return await fetch(target, {
+    response = await fetch(target, {
       method: request.method,
       headers,
       body: request.method === "GET" || request.method === "HEAD" ? null : request.body, // streamed
@@ -46,6 +58,13 @@ async function proxy(request: Request, url: URL, env: Env, requestId: string): P
     console.error(JSON.stringify({ event: "proxy.failed", requestId, message: String(error) }));
     return json(502, "Cradle is unreachable right now. Try again in a minute.", requestId);
   }
+  const location = response.headers.get("Location");
+  const shown = location === null ? null : publicLocation(location, env.API_ORIGIN, url.origin);
+  if (location === null || shown === location) return response;
+  const out = new Response(response.body, response);
+  if (shown === null) out.headers.delete("Location");
+  else out.headers.set("Location", shown);
+  return out;
 }
 
 async function asset(request: Request, url: URL, env: Env, scope: Scope): Promise<Response> {
@@ -78,10 +97,13 @@ export default {
 
     let response: Response;
     if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
+      const refused = uploadRefusal(request, url.pathname);
       if (!apiAllowed(scope, url.pathname)) {
         response = json(404, "Not found", requestId);
-      } else if (bodyTooLarge(request, url.pathname)) {
-        response = json(413, "The file is larger than 20 MB, or did not say how large it is.", requestId);
+      } else if (refused !== null) {
+        response = json(refused.status, refused.message, requestId);
+      } else if (bodyTooLarge(request)) {
+        response = json(413, "The file is larger than 20 MB.", requestId);
       } else {
         const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
         const { success } = await env.API_LIMITER.limit({ key: `${scope}:${ip}` });

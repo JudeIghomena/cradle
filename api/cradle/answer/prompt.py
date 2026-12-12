@@ -11,6 +11,10 @@ from collections.abc import Sequence
 from cradle.retrieval.search import Passage
 
 HISTORY_CHARS = 1500
+# The chunker keeps passages under about 3,600 characters (TARGET_CHARS plus the repeated sentence). This
+# cap sits above that, so it never cuts a normal passage, but bounds what one stored passage can add to
+# a prompt even if it was made before the chunker cut long lines.
+PASSAGE_CHARS = 4000
 # Citation numbers in an earlier answer point at that answer's passages, not this one's, so they are removed.
 _OLD_CITATION = re.compile(r"\s*\[\s*\d[\d,\s]*\]")
 
@@ -68,7 +72,8 @@ def _earlier(history: Sequence[tuple[str, str]]) -> str:
 def user_turn(question: str, passages: Sequence[Passage], history: Sequence[tuple[str, str]] = ()) -> str:
     blocks = [
         f'<passage number="{n}" document="{_escape(p.document_title)}" '
-        f'section="{_escape(section_label(p))}" pages="{_pages(p)}">\n{_escape(p.text)}\n</passage>'
+        f'section="{_escape(section_label(p))}" pages="{_pages(p)}">\n'
+        f"{_escape(p.text[:PASSAGE_CHARS])}\n</passage>"
         for n, p in enumerate(passages, start=1)
     ]
     return _earlier(history) + (

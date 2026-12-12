@@ -8,7 +8,7 @@ rewritten into a standalone search query by the rewrite model (Sonnet) before re
 """
 
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, replace
 from functools import lru_cache
@@ -150,8 +150,15 @@ class AnswerStream:
         self._passages = passages
         self._model = model
         self._live: ModelStream | None = None
+        self._pieces: Generator[str] | None = None
         self._shown: list[str] = []  # sanitized text sent so far
         self.result: AnswerResult | None = None
+
+    def close(self) -> None:
+        """Stop a stream that is part way through: leaving the stream's context closes the HTTP stream
+        to Anthropic, so the model stops writing and billing. Safe to call more than once."""
+        if self._pieces is not None:
+            self._pieces.close()
 
     def usage_so_far(self) -> Usage | None:
         """Tokens of an answer that failed or was stopped before its final message, so cost is not lost.
@@ -171,6 +178,10 @@ class AnswerStream:
         return replace(counted, output_tokens=max(counted.output_tokens, estimate))
 
     def __iter__(self) -> Iterator[str]:
+        self._pieces = self._stream_pieces()
+        return self._pieces
+
+    def _stream_pieces(self) -> Generator[str]:
         sanitizer = StreamSanitizer(len(self._passages))
         parts: list[str] = []
         try:

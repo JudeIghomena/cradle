@@ -9,12 +9,54 @@ export const MAX_API_BODY_BYTES = 21 * 1024 * 1024;
 
 const UPLOAD_PATHS = new Set(["/api/documents", "/api/admin/documents"]);
 
-// Uploads must say how large they are (browsers always do); other bodies only need to fit.
-export function bodyTooLarge(request: Request, path: string): boolean {
-  const header = request.headers.get("Content-Length");
-  if (request.method === "POST" && UPLOAD_PATHS.has(path) && header === null) return true;
-  const declared = Number(header ?? "0");
+// The API's session cookie (api/cradle/auth/sessions.py SESSION_COOKIE).
+export const SESSION_COOKIE = "__Host-cradle_session";
+
+export function hasSessionCookie(request: Request): boolean {
+  const header = request.headers.get("Cookie") ?? "";
+  return header.split(";").some((pair) => {
+    const eq = pair.indexOf("=");
+    return eq > 0 && pair.slice(0, eq).trim() === SESSION_COOKIE && pair.slice(eq + 1).trim() !== "";
+  });
+}
+
+export type Refusal = { status: number; message: string };
+
+// The API parses an upload's form before it checks the session, so an upload is refused here unless it
+// carries a session cookie and says how large it is (browsers always do). A chunked body never says, and
+// could otherwise stream into the parser without limit. The API still checks the session and the size.
+export function uploadRefusal(request: Request, path: string): Refusal | null {
+  if (request.method !== "POST" || !UPLOAD_PATHS.has(path)) return null;
+  if (!hasSessionCookie(request)) return { status: 401, message: "Sign in to continue." };
+  const chunked = (request.headers.get("Transfer-Encoding") ?? "").toLowerCase().includes("chunked");
+  if (chunked || request.headers.get("Content-Length") === null) {
+    return { status: 411, message: "The upload did not say how large it is. Try again from the app." };
+  }
+  return null;
+}
+
+// Any body must fit in what an upload can be.
+export function bodyTooLarge(request: Request): boolean {
+  const declared = Number(request.headers.get("Content-Length") ?? "0");
   return !Number.isFinite(declared) || declared > MAX_API_BODY_BYTES;
+}
+
+// Headers the hosting platform adds that say what serves the API. Removed with Server and X-Powered-By.
+export const INTERNAL_HEADERS = /^x-(railway|hikari)/i;
+
+// A redirect that names the API's own host is pointed at the same path on the public host, so the
+// API's origin never reaches the browser. Hostnames are compared, not origins: the leaked Location was
+// http:// while API_ORIGIN is https://. Relative and third party locations (sign in) are left alone.
+// Returns null when the Location cannot be read, so it is dropped rather than passed on.
+export function publicLocation(location: string, apiOrigin: string, publicOrigin: string): string | null {
+  let target: URL;
+  try {
+    target = new URL(location, publicOrigin);
+  } catch {
+    return null;
+  }
+  if (target.hostname.toLowerCase() !== new URL(apiOrigin).hostname.toLowerCase()) return location;
+  return new URL(target.pathname + target.search + target.hash, publicOrigin).toString();
 }
 
 // Any spelling that starts with /api/admin and is not a longer word counts (/api/admin;x, /API/admin).

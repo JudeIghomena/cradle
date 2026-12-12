@@ -4,6 +4,7 @@ The model is a scripted fake: these tests never call Anthropic.
 """
 
 import re
+import time
 import uuid
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -16,9 +17,10 @@ import pytest
 from cradle.answer import claude
 from cradle.answer.claude import Answerer, AnswerFailed, RefusalStream, get_answerer
 from cradle.answer.pricing import Usage
-from cradle.answer.prompt import SYSTEM_PROMPT, user_turn
+from cradle.answer.prompt import PASSAGE_CHARS, SYSTEM_PROMPT, user_turn
 from cradle.answer.sanitize import StreamSanitizer, sanitize
 from cradle.core.config import get_settings
+from cradle.ingest.chunk import OVERLAP_CHARS, TARGET_CHARS
 from cradle.retrieval.search import Passage, Retrieval
 
 BANNED = re.compile("[—–`*]|^#", re.MULTILINE)
@@ -71,6 +73,9 @@ class Script:
         self.requests: list[dict[str, Any]] = []
         self.creates: list[dict[str, Any]] = []
         self.create_result: Any = message(model="claude-sonnet-5-5", text="metformin dose in kidney disease")
+        self.delay = 0.0  # seconds before each token, like a model that is still writing
+        self.sent = 0  # tokens handed out so far
+        self.closed = False  # the stream's context was left: the HTTP stream to Anthropic is closed
 
     @contextmanager
     def open(self, request: dict[str, Any]):
@@ -81,15 +86,22 @@ class Script:
             raise self.error
 
         def tokens():
-            yield from self.tokens
+            for token in self.tokens:
+                if self.delay:
+                    time.sleep(self.delay)
+                self.sent += 1
+                yield token
             if self.fail_after:
                 raise self.fail_after
 
-        yield SimpleNamespace(
-            text_stream=tokens(),
-            get_final_message=lambda: self.final,
-            current_message_snapshot=self.snapshot,
-        )
+        try:
+            yield SimpleNamespace(
+                text_stream=tokens(),
+                get_final_message=lambda: self.final,
+                current_message_snapshot=self.snapshot,
+            )
+        finally:
+            self.closed = True
 
     def create(self, **kwargs: Any) -> Any:
         self.creates.append(kwargs)
@@ -135,6 +147,20 @@ def test_a_document_cannot_close_the_passage_tag_and_speak_as_the_operator():
     turn = user_turn("q", [hostile])
     assert turn.count("</passage>") == 1 and turn.count("<passage ") == 1
     assert "&lt;/passages&gt;" in turn
+
+
+def test_an_oversized_stored_passage_cannot_blow_up_the_prompt():
+    # Grand Masters phase 2: passages stored before the chunker cut long lines can be any size.
+    huge = passage(1, text="z" * 200_000)
+    turn = user_turn("q", [huge, passage(2)])
+    assert turn.count("z") == PASSAGE_CHARS and len(turn) < PASSAGE_CHARS + 2000
+    assert "Passage text number 2." in turn
+
+
+def test_the_passage_cap_never_cuts_a_normal_passage():
+    assert PASSAGE_CHARS >= TARGET_CHARS + OVERLAP_CHARS
+    normal = "w" * (TARGET_CHARS + OVERLAP_CHARS)
+    assert normal in user_turn("q", [passage(1, text=normal)])
 
 
 def test_passages_are_numbered_with_where_they_come_from():

@@ -10,13 +10,14 @@ back to Markdown headings, then to paragraphs.
 
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from cradle.ingest.parse import Line
 
 TARGET_CHARS = 3200  # about 800 tokens of English
 OVERLAP_CHARS = 400
 CHARS_PER_TOKEN = 4  # estimate for the stored count; the embedding provider counts exactly
+HEADING_CHARS = 300  # the chunks.heading column; also keeps a huge heading line out of the embedding call
 
 _HEADING = re.compile(r"^(\d{1,2}(?:\.\d{1,2})?) ([A-Z].{2,150})$")
 _MARKDOWN_HEADING = re.compile(r"^#{1,6} +(.+)$")
@@ -115,7 +116,7 @@ def _label_sections(lines: list[Line]) -> list[_Section] | None:
             current = _Section(None, "Package label")
             sections.append(current)
         elif current.heading is None and line.text.startswith("WARNING:"):
-            current.heading = line.text  # the boxed warning, which comes before section 1
+            current.heading = line.text[:HEADING_CHARS]  # the boxed warning, which comes before section 1
         else:
             current.lines.append(line)
     return sections
@@ -126,7 +127,7 @@ def _generic_sections(lines: list[Line]) -> list[_Section]:
     for line in lines:
         match = _MARKDOWN_HEADING.match(line.text)
         if match:
-            sections.append(_Section(None, match.group(1).strip()[:300]))
+            sections.append(_Section(None, match.group(1).strip()[:HEADING_CHARS]))
         else:
             sections[-1].lines.append(line)
     return sections
@@ -155,13 +156,39 @@ def _size(lines: list[Line]) -> int:
     return sum(len(line.text) + 1 for line in lines)
 
 
+def _cut(line: Line) -> list[Line]:
+    """A line longer than a piece (a file with no line breaks) is cut into lines of at most TARGET_CHARS,
+    at a space in the back half of the window when there is one, each keeping the line's page.
+
+    Without this a single 200,000 character line would become one passage, and every question that
+    retrieved it would send all of it to the answer model.
+    """
+    text = line.text
+    if len(text) <= TARGET_CHARS:
+        return [line]
+    out: list[Line] = []
+    start = 0
+    while len(text) - start > TARGET_CHARS:
+        end = start + TARGET_CHARS
+        space = text.rfind(" ", start + TARGET_CHARS // 2, end + 1)
+        if space > start:
+            out.append(replace(line, text=text[start:space]))
+            start = space + 1
+        else:  # no space near the end of the window: cut mid word
+            out.append(replace(line, text=text[start:end]))
+            start = end
+    out.append(replace(line, text=text[start:]))
+    return out
+
+
 def _split(lines: list[Line]) -> list[list[Line]]:
     pieces: list[list[Line]] = []
     current: list[Line] = []
     last_unit: list[Line] = []
     for unit in _units(lines):
-        # A unit too big for any piece (a long table) is cut by lines.
-        parts = [unit] if _size(unit) <= TARGET_CHARS else [[line] for line in unit]
+        # A unit too big for any piece (a long table) is cut by lines, and any one line longer than a
+        # piece is cut too, so no passage grows past about TARGET_CHARS.
+        parts = [unit] if _size(unit) <= TARGET_CHARS else [[piece] for line in unit for piece in _cut(line)]
         for part in parts:
             if current and _size(current) + _size(part) > TARGET_CHARS:
                 pieces.append(current)

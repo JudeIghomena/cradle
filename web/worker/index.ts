@@ -7,6 +7,7 @@
 import { apiAllowed, NOT_FORWARDED, type Scope, scopeFor, SECURITY_HEADERS } from "./edge";
 
 const SIGN_IN_FLOW = /^\/api\/auth\/google\/(start|callback)$/;
+const LOCAL_HOSTS = /^(127\.0\.0\.1|(.+\.)?localhost)$/;
 
 function json(status: number, error: string, requestId: string): Response {
   return new Response(JSON.stringify({ error, request_id: requestId }), {
@@ -52,8 +53,10 @@ async function asset(request: Request, url: URL, env: Env, scope: Scope): Promis
   const found = await env.ASSETS.fetch(new Request(new URL(dir + url.pathname, url), request));
   if (found.status !== 404) return found;
   // Client side routes (/library, /history ...) get the app shell; missing files stay 404.
-  const isNavigation = request.method === "GET" && (request.headers.get("Accept") ?? "").includes("text/html");
-  if (!isNavigation || /\.[a-z0-9]+$/i.test(url.pathname)) return found;
+  // "/" is always the app for a read, whatever the client accepts (uptime checks and curl send no text/html).
+  const isRead = request.method === "GET" || request.method === "HEAD";
+  const wantsPage = url.pathname === "/" || (request.headers.get("Accept") ?? "").includes("text/html");
+  if (!isRead || !wantsPage || /\.[a-z0-9]+$/i.test(url.pathname)) return found;
   const shell = await env.ASSETS.fetch(new Request(new URL(`${dir}/index.html`, url), request));
   const out = new Response(shell.body, shell);
   out.headers.set("Cache-Control", "no-cache");
@@ -66,6 +69,12 @@ export default {
     const requestId = crypto.randomUUID();
     const scope = scopeFor(url.host, env);
     if (scope === null) return withSecurityHeaders(json(404, "Not found", requestId), null, requestId);
+    // Plain HTTP never reaches the app or the API. Only configured hosts get here, so the exception
+    // applies only when the configured host is itself local (wrangler dev). 308 keeps the method and body.
+    if (url.protocol === "http:" && !LOCAL_HOSTS.test(url.hostname)) {
+      url.protocol = "https:";
+      return Response.redirect(url.toString(), 308);
+    }
 
     let response: Response;
     if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {

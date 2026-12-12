@@ -24,14 +24,14 @@ export function sessionEnds(me: Pick<Me, "session_expires_at">): string {
  * Asks the server to end every session of the account, then goes to / (the sign in page) even if that
  * request fails. Resolves to whether the server confirmed it; never rejects.
  */
-export async function signOut(go: (url: string) => void = navigate): Promise<boolean> {
+export async function signOut(): Promise<boolean> {
   let ok = false;
   try {
     ok = (await fetch("/api/auth/signout", { method: "POST", credentials: "same-origin" })).ok;
   } catch {
     ok = false;
   }
-  go("/");
+  navigate("/");
   return ok;
 }
 

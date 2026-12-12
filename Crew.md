@@ -60,7 +60,7 @@ Every pull request into `staging` or `main` runs:
 
 | Phase | Crew | Scope | Result |
 |---|---|---|---|
-| 1 Foundation and access | Aegis, Janus | Secrets, CI permissions, Docker image, branch settings; OAuth flow tampering, token forgery, role bypass | Pending |
+| 1 Foundation and access | Aegis, Janus | Secrets, CI permissions, Docker image, branch settings; OAuth flow tampering, token forgery, role bypass | Aegis PASS on 2026-12-12 with two Medium findings, both fixed in GitHub settings (environments limited to their branch without admin bypass; branch protection enforced for admins). Janus was stopped by the model's safety system before reporting; with Jude's approval the auth half was closed by a test coverage review instead, which found 12 gaps, all closed by tests in the gate PR (each protection was removed in turn to confirm a test fails; the throttle and redirect tests pin configuration). Janus is to be rerun against staging before the release to main. |
 | 2 RAG engine | Argus, Janus | API map, upload abuse, SQL injection, IDOR, R2 access | Pending |
 | 3 User side | Argus, Janus, Aegis | Headers and CSP, XSS, rate limit and daily cap bypass, CORS | Pending |
 | 4 Admin side and ship | Janus, Aegis | Prompt injection through chat and documents, admin route abuse, full re-verify | Pending |
@@ -117,3 +117,5 @@ Don't
 | PR | Phase | CI result | Reviewer A | Reviewer B | Grand Masters | Notes |
 |---|---|---|---|---|---|---|
 | Pre PR (no repo yet) | 1, items 1.2 to 1.7 sign in pages | Local: ruff, mypy, pytest 74, tsc, vitest 40, npm audit and pip-audit clean | FAIL then fixed: sign in throttle counted twice and answered JSON on a browser navigation; untested policy branches; sign out needed a valid session; first sign in race gave a 500; Host and cf headers forwarded; small bloat and doc drift | PASS with condition, then fixed: percent encoded `/api/%61dmin` passed the Worker block (API decodes paths), so the Worker now refuses encoded paths and every admin route has a router level admin check; non ASCII state gave a 500; throttle reset on a key flood; three risks documented in Security.md | Not yet (runs on staging) | Both sign in pages matched the mockups in source review and an automated element by element comparison |
+| 1 | 1, item 1.7 shells, account card, error pages | Green after one fix (gitleaks needed pull request read permission) | PASS, two rounds: lazy chunk error boundary, untested sign out wiring, a build check that could pass vacuously | FAIL then PASS: netops rail photo missing from the admin build, now enforced by `check:build`; chevron in the collapsed rail sent to Jude, who chose to hide it | Phase gate, see section 4 | Sign out failure notice chosen by Jude, mockup awaiting approval |
+| 2 | 1, Grand Masters gate fixes | Pending | Pending | Pending | This PR closes the gate findings | 23 API tests and 4 Worker tests, HTTPS redirect, docs |

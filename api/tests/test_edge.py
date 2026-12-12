@@ -12,19 +12,7 @@ def test_healthz_is_public_and_checks_the_database(client):
     assert response.json() == {"status": "ok"}
 
 
-def test_request_without_proxy_secret_is_refused(client):
-    response = client.get("/api/anything", headers={"X-Cradle-Host": "app.test"})
-    assert response.status_code == 404
-    assert response.json()["error"] == "Not found"
-
-
-def test_wrong_proxy_secret_is_refused(client):
-    headers = edge_headers() | {"X-Cradle-Proxy": "x" * 64}
-    assert client.get("/api/anything", headers=headers).status_code == 404
-
-
-def test_unknown_public_host_is_refused(client):
-    assert client.get("/api/anything", headers=edge_headers(host="evil.example")).status_code == 404
+# The shared secret and host checks are tested on a real protected route in test_auth_gate.py.
 
 
 def test_unsafe_method_without_origin_is_blocked(client):

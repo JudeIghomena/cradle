@@ -76,7 +76,7 @@ Input and data handling
 - Question length limit (2,000 characters).
 
 Edge and transport
-- HTTPS everywhere, HSTS.
+- HTTPS everywhere, HSTS. The Worker answers plain HTTP with a 301 to HTTPS before routing, so nothing is served or proxied over cleartext (wrangler dev on localhost excepted).
 - CSP restricted to self; no inline scripts. Google sign in is a top level redirect, so no Google scripts run on our pages.
 - Fonts and photos are self hosted, so the CSP needs no third party origins. The theme is set by an external `theme.js`, not an inline script.
 - `dangerouslySetInnerHTML` is used only for the Lucide icon paths and the panda SVG, which are constants in `web/src/shared/ui/assets.ts`. No user, API or model text is ever passed to it.
@@ -99,8 +99,7 @@ Supply chain and CI
 - Dependencies pinned by lock files (uv.lock, package-lock.json).
 - CI runs gitleaks, pip-audit and npm audit (high and critical fail the build).
 - GitHub Actions use least privilege permissions (`contents: read`), every third party action is pinned to a full commit SHA, and checkouts do not keep the token (`persist-credentials: false`).
-- Deploy secrets (Cloudflare token and account, proxy secret) live in the `staging` and `production` GitHub environments; production should require Jude's approval as an environment reviewer. Without them the deploy job skips instead of failing.
-- Branch protection: pull request and passing checks required on `staging` and `main`.
+- Deploy secrets (Cloudflare token and account, proxy secret) live in the `staging` and `production` GitHub environments. Each environment accepts deploys from its own branch only (`staging`, `main`) with no admin bypass, and branch protection on both branches binds admins too: no direct pushes, all CI checks required. Production therefore deploys only from a merged, green PR into `main`. A required reviewer on the production environment is not available on the repository's GitHub plan (private repo); see accepted risks. Without the secrets the deploy job skips instead of failing.
 
 ## 4. OWASP API Security Top 10 (2023) status
 
@@ -146,6 +145,9 @@ Cradle is a demo and is not designed to hold protected health information. Users
 | No malware scanning of uploads | Files are parsed, never executed or served raw | Add scanning before allowing other file types |
 | Prompt injection cannot be fully prevented | Inherent to LLMs | Defence in depth above; Janus test cases tracked |
 | The audit log trigger can be disabled by the database owner role, which the API also uses | Stops mistakes and application bugs, not someone with SQL access as the app role | Separate migration role from a runtime role that has only INSERT and SELECT on `audit_log` |
+| A sign in state can be replayed with its own cookie for its 10 minutes | Replaying needs the HttpOnly `__Host-` sign in cookie, which every callback clears (tested), and Google's authorization code is single use and bound to the PKCE verifier and nonce. Single use is Google's guarantee, not tested here. A sign in abandoned at Google leaves the cookie live in that browser until it expires | Store hashes of used states if a provider without single use codes is added |
+| The staging database is a hand edited Railway Postgres (version 17, custom `PGDATA`), so Railway support will not troubleshoot or recover it | Matches local Docker and CI (Postgres 17); chosen by Jude 2026-12-12 | Our own backups and restore drill before production data; production database set up the same way, decision recorded |
+| Production deploys need no separate approval click | Required environment reviewers need a paid GitHub plan on a private repo; branch protection with admins enforced and a branch only environment cover the risk of a stray workflow reading secrets | Add Jude as a required reviewer if the plan changes |
 | Per IP sign in limits can be spread across many addresses (IPv6) | The limiter evicts the least recently seen keys when it holds 50,000, never all of them; Google's own abuse checks apply | Cloudflare rate limiting by prefix in front of the sign in routes |
 
 ## 7. Dependency vulnerability log
@@ -207,3 +209,6 @@ Abuse of the chat endpoint (cost spike)
 8. DAST scan (for example OWASP ZAP) against staging in CI.
 9. Separate database roles: migrations as the owner, the running API as a role with no DDL and only INSERT and SELECT on `audit_log`, so the append only trigger cannot be dropped by the app.
 10. Dependabot or Renovate to bump the pinned action SHAs and lock files.
+11. Pin base images by digest (python, uv, pgvector) and scan the API image with trivy in CI.
+12. Build the Worker in a job without deploy secrets (or with `npm ci --ignore-scripts`) and pass the bundle to the deploy job.
+13. Repository settings: require SHA pinned actions and allow only selected actions.

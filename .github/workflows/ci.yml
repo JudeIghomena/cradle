@@ -45,8 +45,8 @@ jobs:
       - name: Lint and format
         run: uv run ruff check . && uv run ruff format --check .
       - name: Types (strict)
-        run: uv run mypy cradle
-      - name: Tests (rebuilds the database from empty with the real migrations)
+        run: uv run mypy cradle evals
+      - name: Tests and retrieval eval (rebuilds the database from empty; CI=true makes a missing eval fail)
         run: uv run pytest -q
       - name: Models match migrations
         run: |

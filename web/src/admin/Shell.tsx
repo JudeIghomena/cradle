@@ -87,8 +87,8 @@ export default function Shell({ me, title, overview = false, children }: Props) 
               <b>{me.email}</b>
               Session ends {sessionEnds(me)}
             </div>
-            {/* No hide-rail: account-signout.html marks it hide-rail, but its ui.js swaps the <i> for an svg without that class, so the approved render shows it in the collapsed rail too. */}
-            <Icon name="chevrons-up-down" size={16} />
+            {/* Hidden in the collapsed rail: approved by Jude 2026-12-12. */}
+            <Icon name="chevrons-up-down" size={16} className="hide-rail" />
           </button>
         </nav>
 

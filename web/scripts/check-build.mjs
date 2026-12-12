@@ -19,7 +19,9 @@ for (const app of ["user", "admin"]) {
 }
 
 const adminHtml = readFileSync(join(dist, "admin", "index.html"), "utf8");
-for (const [, href] of adminHtml.matchAll(/<link[^>]+rel="stylesheet"[^>]+href="([^"]+)"/g)) {
+const links = [...adminHtml.matchAll(/<link\b[^>]*>/g)].map(([tag]) => tag).filter((tag) => /rel="stylesheet"/.test(tag));
+if (links.length === 0) failures.push("admin: found no stylesheet link in index.html, so the netops styles check could not run");
+for (const href of links.map((tag) => /href="([^"]+)"/.exec(tag)?.[1]).filter(Boolean)) {
   const css = readFileSync(join(dist, "admin", href), "utf8");
   if (/\.console\b/.test(css)) failures.push(`admin: the sign in page links ${href}, which holds netops shell styles`);
 }

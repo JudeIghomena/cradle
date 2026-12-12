@@ -1,6 +1,7 @@
 // Account card for both apps. Exact port of design/mockups/account-signout.html (approved 2026-12-12):
 // a popover above the rail footer on wider screens, the same content as a bottom sheet on phones.
 import { type RefObject, useEffect, useRef } from "react";
+import { navigate } from "../navigate";
 import type { Me } from "../session";
 import { Icon } from "./primitives";
 import "../styles/account.css";
@@ -23,7 +24,7 @@ export function sessionEnds(me: Pick<Me, "session_expires_at">): string {
  * Asks the server to end every session of the account, then goes to / (the sign in page) even if that
  * request fails. Resolves to whether the server confirmed it; never rejects.
  */
-export async function signOut(go: (url: string) => void = (url) => window.location.assign(url)): Promise<boolean> {
+export async function signOut(go: (url: string) => void = navigate): Promise<boolean> {
   let ok = false;
   try {
     ok = (await fetch("/api/auth/signout", { method: "POST", credentials: "same-origin" })).ok;

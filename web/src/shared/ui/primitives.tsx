@@ -4,10 +4,20 @@ import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "reac
 import { ICONS, type PandaMood, pandaSvg } from "./assets";
 
 /** <i data-lucide="name" data-size="18"> in the mockups. */
-export function Icon({ name, size = 18, stroke = 2 }: { name: string; size?: number; stroke?: number }) {
+export function Icon({
+  name,
+  size = 18,
+  stroke = 2,
+  className,
+}: {
+  name: string;
+  size?: number;
+  stroke?: number;
+  className?: string;
+}) {
   return (
     <svg
-      className={`lucide lucide-${name}`}
+      className={className ? `lucide lucide-${name} ${className}` : `lucide lucide-${name}`}
       width={size}
       height={size}
       viewBox="0 0 24 24"
@@ -164,10 +174,6 @@ export function SignInNotice({
   );
 }
 
-/**
- * A collapsible pane (data-toggle in the mockups): toggles a class such as "side-collapsed" on <body>
- * and remembers the choice on this device.
- */
 /** The collapsed panes saved for one app; anything unexpected in storage counts as none. */
 function savedPanes(storageKey: string): string[] {
   try {
@@ -178,6 +184,10 @@ function savedPanes(storageKey: string): string[] {
   }
 }
 
+/**
+ * A collapsible pane (data-toggle in the mockups): toggles a class such as "side-collapsed" on <body>
+ * and remembers the choice on this device.
+ */
 export function useCollapsed(cls: string, key: string): [boolean, () => void] {
   const storageKey = `cradle-panes:${key}`;
   const [collapsed, setCollapsed] = useState(() => savedPanes(storageKey).includes(cls));

@@ -2,8 +2,12 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App as AdminApp } from "../admin/App";
+import { ChunkBoundary } from "../admin/ChunkBoundary";
 import { App as UserApp } from "../user/App";
+import { navigate } from "./navigate";
 import { initials, sessionEnds, signOut } from "./ui/AccountMenu";
+
+vi.mock("./navigate", () => ({ navigate: vi.fn() }));
 
 const ENDS = "2026-12-12T15:42:00Z";
 const ADA = { id: "1", name: "Ada Obi", email: "ada.obi@example.com", kind: "user", session_expires_at: ENDS };
@@ -20,6 +24,7 @@ beforeEach(() => localStorage.clear());
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  vi.mocked(navigate).mockClear();
   at("/");
   document.body.className = "";
 });
@@ -126,6 +131,23 @@ describe("user shell", () => {
     expect(sheet.hasAttribute("open")).toBe(false);
   });
 
+  it("signs out from the account card and from the phone sheet", async () => {
+    const fetch = signedIn();
+    render(<UserApp />);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Sign out", hidden: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign out", hidden: true }));
+    await waitFor(() => expect(vi.mocked(navigate)).toHaveBeenCalledTimes(2));
+    expect(fetch.mock.calls.filter(([url]) => url === "/api/auth/signout")).toHaveLength(2);
+  });
+
+  it("goes back to the start from Page not found", async () => {
+    at("/nowhere");
+    signedIn();
+    render(<UserApp />);
+    fireEvent.click(await screen.findByRole("button", { name: "Back to Cradle" }));
+    expect(vi.mocked(navigate)).toHaveBeenCalledWith("/");
+  });
+
   it("keeps both theme switches in step", async () => {
     signedIn();
     document.documentElement.dataset.theme = "light";
@@ -187,5 +209,21 @@ describe("netops shell", () => {
     render(<AdminApp />);
     expect(await screen.findByText("Cradle could not load")).toBeTruthy();
     expect(document.title).toBe("Cradle could not load, netops");
+  });
+});
+
+describe("netops chunk loading", () => {
+  it("shows the server error page when a lazy chunk fails to load", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {}); // React logs the caught error
+    function FailedChunk(): never {
+      throw new TypeError("Failed to fetch dynamically imported module");
+    }
+    render(
+      <ChunkBoundary>
+        <FailedChunk />
+      </ChunkBoundary>,
+    );
+    expect(screen.getByText("Cradle could not load")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again" })).toBeTruthy();
   });
 });

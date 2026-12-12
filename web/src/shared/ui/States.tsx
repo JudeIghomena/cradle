@@ -1,6 +1,7 @@
 // Full page error states. Exact ports of design/mockups/state-not-found.html, state-error.html and their
 // netops versions (approved 2026-12-12); the cards themselves are the approved design-system cards.
 import { useEffect } from "react";
+import { navigate } from "../navigate";
 import { Icon, Panda, useBodyClass } from "./primitives";
 import "../styles/states.css";
 
@@ -14,7 +15,7 @@ export function NotFound({ text, action }: { text: string; action: string }) {
         <div className="h3">This page is not here</div>
         <p>{text}</p>
         <div className="row">
-          <button className="btn btn-secondary btn-sm" type="button" onClick={() => window.location.assign("/")}>
+          <button className="btn btn-secondary btn-sm" type="button" onClick={() => navigate("/")}>
             {action}
           </button>
         </div>

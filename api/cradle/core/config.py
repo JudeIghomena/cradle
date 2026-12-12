@@ -35,6 +35,16 @@ class Settings(BaseSettings):
     user_session_hours: int = 2  # same as admins (Jude, 2026-12-12)
     admin_session_hours: int = 2
 
+    # Cloudflare R2 (S3 compatible) for original uploads. Unset locally until Jude adds a bucket token;
+    # uploads then answer 503 rather than the app failing to start.
+    r2_account_id: str | None = None
+    r2_access_key_id: SecretStr | None = None
+    r2_secret_access_key: SecretStr | None = None
+    r2_bucket: str | None = None
+
+    upload_max_bytes: int = Field(default=20 * 1024 * 1024, ge=1)
+    upload_max_pages: int = Field(default=300, ge=1)
+
     @field_validator("admin_emails", mode="before")
     @classmethod
     def _split_emails(cls, value: object) -> frozenset[str]:

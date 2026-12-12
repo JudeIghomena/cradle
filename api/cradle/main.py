@@ -23,6 +23,7 @@ from cradle.core.edge import (
 )
 from cradle.core.logging import configure_logging, log
 from cradle.core.throttle import SlidingWindow
+from cradle.documents.routes import router as documents_router  # also adds the admin document routes
 
 PUBLIC_PATHS = frozenset({"/healthz"})
 
@@ -56,6 +57,7 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Cradle API", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.auth_throttle = SlidingWindow(get_settings().auth_attempts_per_window, 15 * 60)
     app.include_router(auth_router)
+    app.include_router(documents_router)
     app.include_router(admin_router)
 
     @app.middleware("http")

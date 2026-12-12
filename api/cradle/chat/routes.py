@@ -12,13 +12,13 @@ Events: stage, passages, token, safety, declined, refusal, error, done. Data is 
 
 import inspect
 import json
+import re
 import time
 import uuid
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from typing import Any
 
 import anyio
@@ -32,8 +32,9 @@ from starlette.types import Receive, Scope, Send
 
 from cradle.answer.claude import Answerer, AnswerFailed, AnswerStream, RefusalStream, get_answerer
 from cradle.answer.pricing import Usage
-from cradle.answer.prompt import section_label
+from cradle.answer.prompt import PASSAGE_CHARS, section_label
 from cradle.auth.deps import current_user
+from cradle.chat.quota import questions_left
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db, session_factory
 from cradle.core.logging import log
@@ -49,6 +50,12 @@ HISTORY_MESSAGES = 4  # the last two turns feed the follow up rewrite and the an
 HISTORY_SCAN = 12  # read further back, so blocked turns can be skipped and two clean turns still found
 EXCERPT_CHARS = 600
 TITLE_CHARS = 200
+SUGGESTIONS = 2  # sections offered on a refusal or decline card
+SUGGESTION_CHARS = 80
+BOXED_WARNING = "Boxed warning"
+_SECTION_NUMBER = re.compile(r"^(\d+(?:\.\d+)*)(?=\s|$)")
+_LEADING_NUMBER = re.compile(r"^\s*\d+(?:\.\d+)*\.?(?:\s+|$)")
+_TITLE_CASE_WORD = re.compile(r"\b([A-Z])([a-z]+)\b")
 
 TOO_FAST = "Too many questions in a minute. Wait a moment, then ask again."
 BUSY = "Wait for your current answer to finish, then ask again."
@@ -85,15 +92,6 @@ def _sse(event: str, data: dict[str, Any]) -> bytes:
     return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode()
 
 
-def questions_today(db: Session, user_id: uuid.UUID) -> int:
-    midnight = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
-    return db.execute(
-        select(func.count(Message.id))
-        .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(Conversation.user_id == user_id, Message.role == "user", Message.created_at >= midnight)
-    ).scalar_one()
-
-
 # Outcomes that only follow a question moderation let through (or could not check, see Security.md).
 CLEARED = frozenset({"answered", "refused"})
 
@@ -119,6 +117,16 @@ def clean_history(messages: list[tuple[str, str, str | None, str | None]]) -> li
     return [message for turn in turns[-(HISTORY_MESSAGES // 2) :] for message in turn]
 
 
+def passage_chip(number: int, p: Passage) -> str:
+    """The short label on a citation button: the section number, the boxed warning, or the passage number."""
+    match = _SECTION_NUMBER.match(section_label(p))
+    if match:
+        return match.group(1)
+    if p.section is None and (p.heading or "").startswith("WARNING"):
+        return BOXED_WARNING
+    return str(number)
+
+
 def _passage_out(number: int, p: Passage) -> dict[str, Any]:
     return {
         "number": number,
@@ -128,7 +136,62 @@ def _passage_out(number: int, p: Passage) -> dict[str, Any]:
         "page_start": p.page_start,
         "page_end": p.page_end,
         "excerpt": p.text[:EXCERPT_CHARS],
+        "text": p.text[:PASSAGE_CHARS],
+        "chip": passage_chip(number, p),
     }
+
+
+def suggestion_label(heading: str | None) -> str | None:
+    """A section heading as a short sentence case label: "8.5 Geriatric Use" becomes "Geriatric use".
+
+    Words in capitals that are not the whole heading (INR, CYP450) are kept as written.
+    """
+    text = _LEADING_NUMBER.sub("", heading or "").strip()
+    if not text:
+        return None
+    if text.isupper():
+        text = text.capitalize()
+    else:
+        text = text[0].upper() + _TITLE_CASE_WORD.sub(lambda m: m.group(1).lower() + m.group(2), text[1:])
+    if len(text) > SUGGESTION_CHARS:
+        text = text[:SUGGESTION_CHARS].rsplit(" ", 1)[0]
+    return text
+
+
+# Parts of a label that are about the label itself, not a topic a person would ask about.
+NOT_TOPICS = frozenset(
+    {
+        "highlights of prescribing information",
+        "full prescribing information: contents",
+        "full prescribing information contents",
+        "recent major changes",
+        "package label",
+        "principal display panel",
+    }
+)
+
+
+def suggestions(passages: list[Passage]) -> list[dict[str, str]]:
+    """Up to two distinct sections from the passages this question's search already returned, best first.
+
+    Only the retrieval's own passages are read, and retrieval only returns passages the person may see,
+    so a suggestion can never name a document they cannot open. No model or embedding call is made.
+    """
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for p in passages:
+        label = suggestion_label(p.heading)
+        if label is None or label.casefold() in seen or label.casefold().rstrip("*") in NOT_TOPICS:
+            continue
+        seen.add(label.casefold())
+        out.append({"label": label, "document_id": str(p.document_id), "document_title": p.document_title})
+        if len(out) == SUGGESTIONS:
+            break
+    return out
+
+
+def searched(found: Retrieval, document_count: int) -> dict[str, int]:
+    return {"documents": document_count, "keyword": found.keyword, "meaning": found.meaning}
 
 
 @dataclass
@@ -210,12 +273,7 @@ def chat(
         # The request's own session (the one that loaded the user). Locking the user row makes the daily
         # cap count and the new question one step, so parallel requests cannot all slip under the cap.
         db.execute(select(User.id).where(User.id == user.id).with_for_update())
-        limit = (
-            user.daily_question_limit
-            if user.daily_question_limit is not None
-            else settings.daily_question_cap
-        )
-        if questions_today(db, user.id) >= limit:
+        if questions_left(db, user, settings) == 0:
             db.commit()  # nothing written; ends the transaction, its lock and its connection
             return _refuse(429, "daily_limit", DAILY_LIMIT, request)
         if body.conversation_id is not None:
@@ -276,7 +334,7 @@ def chat(
 def _search(
     turn: Turn, db: Session, embedder: Embedder, answerer: Answerer, min_similarity: float
 ) -> tuple[Retrieval, int]:
-    """Passages for the question, and how many documents were searched (needed only for a refusal)."""
+    """Passages for the question, and how many documents were searched (shown on passages and refusals)."""
     query, rewrite_usage = answerer.standalone_query(turn.history, turn.question)
     if rewrite_usage is not None:
         turn.usages.append(rewrite_usage)
@@ -285,7 +343,7 @@ def _search(
         db, turn.user, query, vector, min_similarity=min_similarity, document_ids=turn.document_ids
     )
     count = 0
-    if (not found.relevant or not found.passages) and turn.document_ids != []:
+    if turn.document_ids != []:
         count = db.execute(
             select(func.count(Document.id)).where(searchable(turn.user, turn.document_ids))
         ).scalar_one()
@@ -381,20 +439,38 @@ def _stream(
         elif verdict.outcome is moderation.Outcome.DECLINED:
             first_output = time.monotonic()
             record.update(outcome="flagged", content=moderation.DECLINE_TEXT)
-            yield _sse("declined", {"title": moderation.DECLINE_TITLE, "body": moderation.DECLINE_BODY})
+            yield _sse(
+                "declined",
+                {
+                    "title": moderation.DECLINE_TITLE,
+                    "body": moderation.DECLINE_BODY,
+                    "suggestions": suggestions(found.passages),
+                },
+            )
         else:
             stream = answerer.answer(turn.question, found, document_count, turn.history)
             if isinstance(stream, RefusalStream):
                 turn.usages.append(stream.result.usage)
                 first_output = time.monotonic()
                 record.update(outcome="refused", content=stream.result.text)
-                yield _sse("refusal", {"title": stream.title, "body": stream.body})
+                yield _sse(
+                    "refusal",
+                    {
+                        "title": stream.title,
+                        "body": stream.body,
+                        "searched": searched(found, document_count),
+                        "suggestions": suggestions(found.passages),
+                    },
+                )
             else:
                 live = stream
                 passages_count = len(found.passages)
                 yield _sse(
                     "passages",
-                    {"passages": [_passage_out(n, p) for n, p in enumerate(found.passages, start=1)]},
+                    {
+                        "passages": [_passage_out(n, p) for n, p in enumerate(found.passages, start=1)],
+                        "searched": searched(found, document_count),
+                    },
                 )
                 yield _sse("stage", {"stage": "reading"})
                 try:

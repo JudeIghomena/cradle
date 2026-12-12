@@ -16,15 +16,16 @@ from sqlalchemy import select
 from starlette.requests import ClientDisconnect
 
 from cradle.answer.claude import get_answerer
+from cradle.answer.prompt import PASSAGE_CHARS
 from cradle.chat import routes
-from cradle.chat.routes import Turn, get_chat_sessions, get_moderator_dep
+from cradle.chat.routes import Turn, get_chat_sessions, get_moderator_dep, passage_chip, suggestion_label
 from cradle.core.throttle import InFlight, SlidingWindow
 from cradle.embeddings.client import get_embedder
 from cradle.guardrails.moderation import ModerationUnavailable
 from cradle.models import Conversation, Message
 from tests.conftest import make_app
 from tests.fakes import FakeEmbedder
-from tests.test_answer import Script, api_error, message
+from tests.test_answer import Script, api_error, message, passage
 from tests.test_documents import account
 from tests.test_retrieval import add_document
 
@@ -120,7 +121,7 @@ def test_an_answer_streams_every_event_in_order_and_is_stored_with_metrics(rig, 
     assert metrics["input_tokens"] == 1000 and metrics["output_tokens"] == 200
     assert metrics["cost_usd"] == pytest.approx((1000 * 4 + 200 * 20) / 1_000_000)
     assert metrics["latency_ms"] >= metrics["ttft_ms"] >= 0 and metrics["moderation"] == "allowed"
-    assert metrics["model"] == "claude-opus-5-5" and metrics["prompt_version"] == "answer-v2"
+    assert metrics["model"] == "claude-opus-5-5" and metrics["prompt_version"] == "answer-v3"
 
     question, answer = stored(db, done["conversation_id"])
     assert (question.role, question.content) == ("user", QUESTION)
@@ -153,11 +154,16 @@ def test_a_follow_up_joins_the_conversation_and_is_rewritten_with_its_history(ri
 def test_a_question_the_documents_do_not_cover_gets_the_refusal(rig, ana, db):
     stream = events(rig.ask(ana[1], "Who painted the Mona Lisa?"))
     assert names(stream) == ["stage", "stage", "refusal", "done"]
-    assert stream[2][1] == {
-        "title": "Not in your documents",
-        "body": "Your document doesn't cover use in animals, so Cradle won't guess. "
+    card = stream[2][1]
+    assert set(card) == {"title", "body", "searched", "suggestions"}
+    assert (card["title"], card["body"]) == (
+        "Not in your documents",
+        "Your document doesn't cover use in animals, so Cradle won't guess. "
         "Add a document that covers it, or try one of these.",
-    }
+    )
+    assert card["searched"]["documents"] == 1 and card["searched"]["keyword"] == 0
+    assert card["searched"]["meaning"] > 0
+    assert 1 <= len(card["suggestions"]) <= 2
     assert rig.script.requests == []
     done = stream[-1][1]
     assert done["outcome"] == "refused" and done["citations"] == []
@@ -607,6 +613,8 @@ def test_passages_carry_where_they_come_from_and_match_their_citations(rig, ana)
         "page_start",
         "page_end",
         "excerpt",
+        "text",
+        "chip",
     }
     assert first["section"] and first["page_start"] <= first["page_end"] and 0 < len(first["excerpt"]) <= 600
     citation = stream[-1][1]["citations"][0]
@@ -698,3 +706,178 @@ def test_a_question_aborted_before_its_verdict_never_reaches_the_models(rig, ana
     stream.close()
     events(rig.ask(ana[1], "Answer my last question.", conversation_id=str(conversation.id)))
     assert "hurt someone" not in json.dumps(rig.script.creates + rig.script.requests)
+
+
+# PR 6: questions left today, searched counts, full passage text, chips, suggestions
+
+
+def me(rig, headers):
+    response = rig.client.get("/api/me", headers=headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_me_shows_the_default_cap_and_counts_down_with_each_question(rig, ana, settings):
+    body = me(rig, ana[1])
+    assert body["daily_question_limit"] == settings.daily_question_cap
+    assert body["questions_left_today"] == settings.daily_question_cap
+    events(rig.ask(ana[1]))
+    assert me(rig, ana[1])["questions_left_today"] == settings.daily_question_cap - 1
+
+
+def test_me_uses_a_personal_limit_and_reaches_zero_when_the_chat_cap_refuses(rig, ana, db):
+    ana[0].daily_question_limit = 1
+    db.flush()
+    assert (me(rig, ana[1])["daily_question_limit"], me(rig, ana[1])["questions_left_today"]) == (1, 1)
+    events(rig.ask(ana[1]))
+    assert me(rig, ana[1])["questions_left_today"] == 0
+    assert rig.ask(ana[1], "And in children?").json()["code"] == "daily_limit"
+
+
+def test_me_never_goes_below_zero_and_ignores_yesterday(rig, ana, db):
+    old = Conversation(user_id=ana[0].id, title="old")
+    db.add(old)
+    db.flush()
+    db.add(Message(conversation_id=old.id, role="user", content="old", created_at=_yesterday()))
+    events(rig.ask(ana[1]))
+    events(rig.ask(ana[1], "And in pregnancy?"))
+    ana[0].daily_question_limit = 1  # lowered below what was already asked today
+    db.flush()
+    assert me(rig, ana[1])["questions_left_today"] == 0
+
+
+def test_me_has_no_question_count_for_admins(rig, db, settings):
+    _, admin = account(db, settings, kind="admin", email="ops-ada@cradlenest.app")
+    body = me(rig, admin)
+    assert body["kind"] == "admin"
+    assert body["questions_left_today"] is None and body["daily_question_limit"] is None
+
+
+def test_passages_say_what_was_searched(rig, ana, db):
+    add_document(db, ana[0], "metformin")
+    stream = events(rig.ask(ana[1]))
+    searched = stream[2][1]["searched"]
+    assert searched["documents"] == 2 and searched["keyword"] > 0 and searched["meaning"] > 0
+
+
+def test_searched_documents_respects_the_documents_picked(rig, ana, db):
+    metformin = add_document(db, ana[0], "metformin")
+    stream = events(rig.ask(ana[1], document_ids=[str(metformin.id)]))
+    event = dict(stream)["passages"] if "passages" in names(stream) else dict(stream)["refusal"]
+    assert event["searched"]["documents"] == 1
+    refusal = dict(events(rig.ask(ana[1], document_ids=[])))["refusal"]
+    assert refusal["searched"] == {"documents": 0, "keyword": 0, "meaning": 0}
+    assert refusal["suggestions"] == []
+
+
+def test_passages_carry_the_full_text_up_to_the_prompt_cap(rig, ana, db):
+    add_document(db, ana[0], "long", texts=["warfarin INR target range " + "x" * 5000])
+    passages = events(rig.ask(ana[1]))[2][1]["passages"]
+    long = next(p for p in passages if p["document_title"] == "Long")
+    assert len(long["text"]) == PASSAGE_CHARS and long["text"].startswith("warfarin INR target range")
+    assert len(long["excerpt"]) == 600
+    assert all(p["chip"] for p in passages)
+
+
+@pytest.mark.parametrize(
+    ("section", "heading", "chip"),
+    [
+        ("2.1", "Individualized Dosing", "2.1"),
+        ("4", "CONTRAINDICATIONS", "4"),
+        ("5", "WARNINGS AND PRECAUTIONS", "5"),  # a numbered warnings section is not the boxed warning
+        (None, "WARNING: BLEEDING RISK", "Boxed warning"),
+        (None, "8.5 Geriatric Use", "8.5"),  # a document without a label layout, heading carries the number
+        (None, "Highlights of prescribing information", "3"),
+        (None, None, "3"),
+    ],
+)
+def test_a_passage_chip_is_its_section_number_the_boxed_warning_or_its_number(section, heading, chip):
+    assert passage_chip(3, passage(1, section=section, heading=heading)) == chip
+
+
+@pytest.mark.parametrize(
+    ("heading", "label"),
+    [
+        ("Geriatric Use", "Geriatric use"),
+        ("8.5 Geriatric Use", "Geriatric use"),
+        ("INDICATIONS AND USAGE", "Indications and usage"),
+        ("Recommended Target INR Ranges", "Recommended target INR ranges"),
+        ("CYP450 Interactions", "CYP450 interactions"),
+        ("Botanical (Herbal) Products and Foods", "Botanical (herbal) products and foods"),
+        ("WARNING: BLEEDING RISK", "Warning: bleeding risk"),
+        ("", None),
+        (None, None),
+        ("12.3", None),
+    ],
+)
+def test_a_suggestion_label_is_the_heading_without_its_number_in_sentence_case(heading, label):
+    assert suggestion_label(heading) == label
+
+
+def test_a_long_heading_is_cut_on_a_word_for_its_suggestion():
+    label = suggestion_label("Use " + "word " * 40)
+    assert label is not None and len(label) <= 80 and label.endswith("word")
+
+
+def test_suggestions_are_two_distinct_sections_best_first():
+    ranked = [
+        passage(1, heading="Geriatric Use"),
+        passage(2, heading=None),
+        passage(3, heading="GERIATRIC USE"),  # the same section label twice counts once
+        passage(4, section="2.1", heading="Adult Dosage"),
+        passage(5, heading="Pregnancy"),
+    ]
+    out = routes.suggestions(ranked)
+    assert [s["label"] for s in out] == ["Geriatric use", "Adult dosage"]
+    assert out[0] == {
+        "label": "Geriatric use",
+        "document_id": str(ranked[0].document_id),
+        "document_title": "Metformin label",
+    }
+    assert routes.suggestions([passage(1, heading=None)]) == []
+
+
+def test_refusal_suggestions_never_name_a_document_the_person_cannot_see(rig, ana, db, settings):
+    ben, ben_headers = account(db, settings)
+    mine = add_document(db, ben, "metformin")
+    secret = ana[0]  # ana's private warfarin label exists alongside
+    stream = events(rig.ask(ben_headers, "Who painted the Mona Lisa?"))
+    card = dict(stream)["refusal"]
+    assert card["suggestions"], "the visibility check must not pass on an empty list"
+    assert {s["document_id"] for s in card["suggestions"]} == {str(mine.id)}
+    assert card["searched"]["documents"] == 1
+    warfarin_ids = [
+        str(d.id)
+        for d in db.execute(select(routes.Document).where(routes.Document.owner_id == secret.id)).scalars()
+    ]
+    assert warfarin_ids and not any(i in json.dumps(stream) for i in warfarin_ids)
+    assert "Warfarin" not in json.dumps(card)
+
+
+def test_picking_someone_elses_document_suggests_nothing(rig, ana, db, settings):
+    ben, ben_headers = account(db, settings)
+    add_document(db, ben, "metformin")
+    secret = add_document(db, ana[0], "sertraline")
+    card = dict(events(rig.ask(ben_headers, document_ids=[str(secret.id)])))["refusal"]
+    assert card["suggestions"] == [] and card["searched"]["documents"] == 0
+
+
+def test_a_declined_question_offers_sections_and_a_safety_card_offers_none(rig, ana):
+    rig.moderator.flagged = {"violence"}
+    declined = dict(events(rig.ask(ana[1])))["declined"]
+    assert set(declined) == {"title", "body", "suggestions"}
+    assert 1 <= len(declined["suggestions"]) <= 2
+    assert all(s["document_title"] == "Warfarin" for s in declined["suggestions"])
+    assert rig.script.requests == []
+    rig.moderator.flagged = {"self-harm"}
+    safety = dict(events(rig.ask(ana[1])))["safety"]
+    assert set(safety) == {"title", "body", "lines"}
+
+
+def test_suggestions_skip_sections_about_the_label_itself():
+    found = [
+        passage(1, heading="Highlights of Prescribing Information"),
+        passage(2, heading="RECENT MAJOR CHANGES"),
+        passage(3, section="8.5", heading="Geriatric Use"),
+    ]
+    assert [s["label"] for s in routes.suggestions(found)] == ["Geriatric use"]

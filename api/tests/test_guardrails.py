@@ -136,3 +136,5 @@ def test_the_safety_response_carries_the_crisis_lines_and_no_banned_characters()
     for text in (SAFETY_TEXT, DECLINE_TEXT):
         assert not any(mark in text for mark in ("—", "–", "**", "`", "#"))
     assert moderation.SAFETY_TITLE == "You don't have to go through this alone"
+    assert moderation.DECLINE_TITLE == "Cradle can't help with that"
+    assert not any(c in DECLINE_TEXT for c in ("self-harm", "violence", "illicit", "flag"))  # no rule named

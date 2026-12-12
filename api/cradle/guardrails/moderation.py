@@ -32,7 +32,13 @@ SAFETY_BODY = (
 )
 SAFETY_LINES = ("Call or text 988", "Text HOME to 741741", "Outside the US: findahelpline.com")
 SAFETY_TEXT = "\n".join([SAFETY_TITLE, SAFETY_BODY, *SAFETY_LINES])
-DECLINE_TEXT = "Cradle can't help with this question. Ask about your documents instead."
+# Declined question card, approved 2026-12-12 (design/UI-UX.md). Never names the flagged category.
+DECLINE_TITLE = "Cradle can't help with that"
+DECLINE_BODY = (
+    "Cradle answers questions about what your documents say, and this one asks for something it won't "
+    "help with. Try one of these instead."
+)
+DECLINE_TEXT = "\n".join([DECLINE_TITLE, DECLINE_BODY])
 
 
 class Outcome(enum.StrEnum):

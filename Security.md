@@ -42,12 +42,14 @@ Top risks and the control for each
 | `/api/auth/google/start`, `/api/auth/google/callback` | Public | State, nonce and PKCE checks, 10 starts per 15 minutes per IP, failures redirect to the sign in page with a fixed code |
 | `/api/auth/signout` | Public, same origin only | Clears the cookie and, with a current token, bumps the session epoch so every session of the account ends; needs no session so an expired cookie can still be cleared; Origin check blocks cross site sign out |
 | `/healthz` | Railway origin only (not routed by the Worker) | Returns status only, no versions or internals |
+| `/api/documents` (upload, list, read, delete) | Signed in users | Type sniffed from bytes, 20 MB and 300 page limits, random R2 keys, owner or shared visibility in every SQL statement (IDOR tested); ingestion runs as a background task |
+| `/api/chat` (server sent events) | User accounts on the app host only | Question 1 to 2,000 characters, 30 per minute per user, daily question cap, conversation ownership in SQL, moderation before the answer model runs, generic error event only |
 | All other `/api/*` | Signed in users | Session cookie, owner scoping, rate limits |
 | `/api/admin/*` | Admins, `netops.cradlenest.app` only | Blocked by the Worker on the app host (percent encoded paths refused, since the API decodes them); a router level `require_admin` dependency checks admin kind and admin host on every admin route, tested; admin scope cookie, allowlist and active flag re-checked on every request, audit log |
 | Railway API origin | Public network, but rejects requests without the shared secret | Shared secret, no CORS |
 | R2 bucket | Private | Access key scoped to one bucket, held only by the API |
 | Postgres | Railway private network | Not exposed publicly in production |
-| Provider APIs | Outbound only | Keys in Railway secrets |
+| Provider APIs | Outbound only, fixed URLs (no user supplied URLs) | Keys in Railway secrets. Voyage receives document passages and questions; OpenAI receives questions for moderation; Anthropic receives questions, recent conversation turns and the retrieved passages |
 
 ## 3. Active security controls
 
@@ -73,7 +75,8 @@ Input and data handling
 - Request bodies parsed into explicit Pydantic models; no spreading of request data into database calls.
 - Parameterised queries only (SQLAlchemy); no string built SQL.
 - Upload checks: content type sniffed from bytes, 20 MB limit, 300 page limit, filename never used as a storage path.
-- Question length limit (2,000 characters).
+- Question length limit (2,000 characters); up to 100 picked documents per question.
+- Chat limits: 30 questions a minute per user (in memory, see accepted risks) and a daily question cap (personal limit or `DAILY_QUESTION_CAP`, counted per UTC day); both are checked before any provider is called. Admin accounts cannot use chat.
 
 Edge and transport
 - HTTPS everywhere, HSTS. The Worker answers plain HTTP with a 301 to HTTPS before routing, so nothing is served or proxied over cleartext (wrangler dev on localhost excepted).
@@ -86,10 +89,15 @@ Edge and transport
 
 AI specific
 - User text is only ever the user turn; it is never placed in the system prompt.
-- Retrieved passages are wrapped and labelled as untrusted reference text.
-- Citations to passages that were not supplied are removed.
+- Retrieved passages are wrapped and labelled as untrusted reference text, with angle brackets and quotes escaped, so a document cannot close its tag and speak as the operator (tested).
+- The fixed system prompt is versioned (`answer-v1`) and carries the strict writing rules.
+- Relevance floor tuned on the eval set (similarity 0.50 or a keyword match): an out of scope question is refused before the answer model is called. Unrelated eval questions top out at 0.447; real ones start at 0.565.
+- The refusal names the question's topic using a separate short call that sees only the question, as untrusted text. The reply is shown only if it is one short plain phrase (at most 8 words, 60 characters, no line breaks or markup); otherwise a fixed phrase is used (tested with injection attempts).
+- Follow up rewriting sees recent turns as untrusted text and falls back to the original question on any failure.
+- Citations to passages that were not supplied are removed while the answer streams, and kept citations are mapped to document, section and pages on the server.
 - All model output passes the sanitizer and is rendered as text.
-- Moderation on every question; self harm intent gets the fixed safety response.
+- Moderation on every question; self harm intent gets the fixed safety response with crisis lines, other flagged questions get the decline card. Neither reaches the answer model.
+- Server side refusal fallbacks are on for Claude: a safety classifier decline is retried on a fallback model in the same call, and the cost is priced for the model that served it.
 
 Errors and logging
 - Clients receive generic error messages with a request id. Full errors are logged server side only.
@@ -141,6 +149,9 @@ Cradle is a demo and is not designed to hold protected health information. Users
 | Open sign in lets any Google account use the demo | Reviewers can try it without setup | Daily cap and rate limits; switch `SIGNUP_MODE` to `invite` after review |
 | Cradle cannot enforce two factor authentication on Google accounts | Controlled by each account's Google settings | Admin accounts should be Workspace accounts with enforced 2FA; documented in the admin setup steps |
 | Adding or removing an admin needs a Railway setting change and redeploy | Keeps admin power outside the app on purpose | Acceptable at team size; move to an identity provider group later |
+| Ingestion runs as an in process background task | One API replica; a restart during ingestion leaves that document in `processing` | Move ingestion to a queue (or mark stale `processing` documents failed on start) before scaling out |
+| Questions, recent turns and document passages are sent to Voyage, OpenAI and Anthropic | Needed to answer; the demo holds public labels and no health data, and users are told not to enter personal details | Check each provider's retention terms and zero retention options before real customer data |
+| A stopped answer is stored with the text shown so far | Keeps the activity log honest about what the user saw | None needed |
 | Admins can read users' questions | Needed for quality review in a demo | Make it configurable per organisation, log every view |
 | No malware scanning of uploads | Files are parsed, never executed or served raw | Add scanning before allowing other file types |
 | Prompt injection cannot be fully prevented | Inherent to LLMs | Defence in depth above; Janus test cases tracked |
@@ -156,6 +167,7 @@ Cradle is a demo and is not designed to hold protected health information. Users
 |---|---|---|
 | 2026-12-12 | Not yet run | No dependencies installed yet |
 | 2026-12-12 | npm audit (web), pip-audit (api) | 0 vulnerabilities, no known vulnerabilities |
+| 2026-12-12 | pip-audit (api, after adding anthropic, pypdf, boto3) | No known vulnerabilities |
 
 ## 8. Incident response
 

@@ -46,12 +46,12 @@ Every pull request into `staging` or `main` runs:
 | Check | Tool | Fails when |
 |---|---|---|
 | Python lint and format | ruff | Any lint error |
-| Python types | mypy (strict on `cradle/`) | Any type error |
+| Python types | mypy (strict on `cradle/` and `evals/`) | Any type error |
 | API tests | pytest with a pgvector Postgres service | Any failure |
 | Web lint and types | oxlint (eslint's TypeScript plugin does not support TypeScript 7 yet), tsc | Any error or warning |
 | Web and Worker tests | vitest | Any failure |
 | Build | vite build, wrangler dry run for staging and production, API Docker image build, `alembic check` (models match migrations) | Build fails or schema drift |
-| Retrieval eval | `eval/` with precomputed embeddings (added in Phase 2) | Hit rate at 5 or MRR below threshold |
+| Retrieval eval | `eval/retrieval/` questions and committed Voyage vectors, run by pytest (`api/evals/`) | Hit rate at 5 below 0.92, MRR below 0.75, any real question refused or unrelated question kept at the configured floor, or missing or stale vectors |
 | Secret scan | gitleaks | Any finding |
 | Dependency audit | pip-audit, npm audit | High or critical finding |
 | Banned characters | `scripts/check_banned_chars.py` | Em dash, en dash as punctuation, or markdown bold in user visible strings and prompts |

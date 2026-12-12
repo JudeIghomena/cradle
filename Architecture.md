@@ -178,14 +178,15 @@ Drug labels have a strong, numbered structure (1 Indications and usage, 2 Dosage
 - Vector leg: cosine distance on the HNSW index, top 20.
 - Keyword leg: `websearch_to_tsquery` against the generated tsvector, ranked with `ts_rank_cd`, top 20. This leg catches exact terms that embeddings blur: drug names, doses, section numbers, lab values.
 - Fusion: Reciprocal Rank Fusion with k = 60, which needs no score calibration between the two legs. Top 6 passages go to the model.
-- Relevance floor: if neither leg returns a passage above its threshold, Cradle refuses without calling the model. Thresholds are tuned on the eval set.
+- Relevance floor: if the keyword leg finds nothing and no passage reaches cosine similarity 0.50 (`RETRIEVAL_MIN_SIMILARITY`), Cradle refuses without calling the answer model. Tuned on the eval set on 2026-12-12: real questions bottom out at 0.565, unrelated ones top out at 0.447.
 - Visibility filter is part of the SQL, so a user can never retrieve another user's private document.
 
 ### 5.5 Prompt and context management
 - System prompt is fixed and versioned in code: answer only from the supplied passages, cite every claim with the passage number, say plainly when the passages do not answer, never give personal medical advice, and the strict writing rules (no em dashes, no markdown symbols).
 - Passages are placed in the user turn, each wrapped in a tag with its number, document, section and page, and marked as untrusted reference text. Text inside a passage is never treated as an instruction.
 - Context budget: system prompt about 1k tokens, up to 6 passages of about 800 tokens, the question, and the last 2 turns of the conversation trimmed to fit. Total stays under about 8k input tokens to keep cost and latency low.
-- Follow ups: when a conversation has history, a fast Claude model rewrites the latest question into a standalone search query before retrieval. Without this, "what about children?" retrieves nothing useful.
+- Follow ups: when a conversation has history, Claude Sonnet 5.5 rewrites the latest question into a standalone search query before retrieval. Without this, "what about children?" retrieves nothing useful. The same model names the topic for the refusal card.
+- Answers: Claude Opus 5.5 at low effort, streamed, with server side refusal fallbacks. Cost per message is computed from token usage at the serving model's price.
 
 ### 5.6 Citations and output checks
 - The model cites passages as numbers. After generation, citations that point to passages that were not supplied are removed, and each valid citation is mapped to document, section and page for the UI.
@@ -202,7 +203,7 @@ Drug labels have a strong, numbered structure (1 Indications and usage, 2 Dosage
 
 | Role | Considered | Chosen | Why |
 |---|---|---|---|
-| Answer model | Claude, GPT, Gemini, open weight via a host | Claude | Strong at staying inside supplied context, citing, and refusing. Exact model and price confirmed at build time. |
+| Answer model | Claude, GPT, Gemini, open weight via a host | Claude (Opus 5.5 for answers, Sonnet 5.5 for rewrites and refusal topics, chosen by Jude) | Strong at staying inside supplied context, citing, and refusing. Opus 5.5 is $4 in and $20 out per million tokens, Sonnet 5.5 $2 and $10. |
 | Follow up rewriting | Same model, smaller model, simple heuristics | Smaller, faster Claude model | Cheap and fast; heuristics fail on short follow ups. |
 | Embeddings | Voyage, OpenAI text-embedding-3-small, local bge model | Voyage | Strong retrieval quality, separate query and document modes. OpenAI kept as an adapter to compare with real numbers. Local model rejected to keep the container small. |
 | Vector store | pgvector, Cloudflare Vectorize, Pinecone, Chroma | pgvector | Same database as the data and the keyword index; one SQL query can filter by owner. No extra vendor. |
@@ -226,7 +227,7 @@ All routes are under `/api` and require a valid session unless marked public.
 | GET /documents/{id} | user | Status and metadata (owner or shared only) |
 | DELETE /documents/{id} | user | Delete own document |
 | GET /documents/{id}/passages/{chunk_id} | user | Source passage for the viewer |
-| POST /chat | user | Ask; returns server sent events |
+| POST /chat | user | Ask; returns server sent events: stage, passages, token, safety, declined, refusal, error, done |
 | GET /conversations | user | Own history |
 | GET /conversations/{id} | user | Own conversation with messages |
 | GET /admin/overview | admin | Today's numbers |
@@ -269,7 +270,9 @@ Names only. Values live in Railway and Cloudflare secrets and in a local `.env` 
 | VOYAGE_API_KEY | API | Embeddings |
 | OPENAI_API_KEY | API | Moderation and eval judge |
 | R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET | API | File storage, key scoped to one bucket |
-| ANSWER_MODEL, CONDENSE_MODEL, EMBED_MODEL | API | Model names, changeable without code changes |
+| ANSWER_MODEL, REWRITE_MODEL, EMBED_MODEL | API | Model names, changeable without code changes (defaults claude-opus-5-5, claude-sonnet-5-5, voyage-4) |
+| RETRIEVAL_MIN_SIMILARITY | API | Relevance floor (default 0.50, tuned on the eval set) |
+| CHAT_PER_MINUTE | API | Questions per minute per user (default 30) |
 | API_ORIGIN | Worker | Railway URL for the proxy |
 | APP_HOST, ADMIN_HOST | Worker, API | The two public hostnames; used for routing, cookie issuing and Google redirect addresses |
 | GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET | API | Google OpenID Connect client |

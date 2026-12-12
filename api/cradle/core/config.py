@@ -48,6 +48,10 @@ class Settings(BaseSettings):
     # Retrieval relevance floor: the best vector match must reach this cosine similarity, or the keyword
     # leg must match, or Cradle refuses without calling the model. Provisional; tuned on the eval set (2.8).
     retrieval_min_similarity: float = Field(default=0.35, ge=0, le=1)
+    # Answering (Claude). Opus writes answers; Sonnet rewrites follow ups into standalone search queries.
+    anthropic_api_key: SecretStr | None = None
+    answer_model: str = "claude-opus-5-5"
+    rewrite_model: str = "claude-sonnet-5-5"
     # OpenAI: moderation (2.5), the eval judge, and the comparison embedding adapter.
     openai_api_key: SecretStr | None = None
 

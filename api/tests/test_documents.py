@@ -10,25 +10,12 @@ from sqlalchemy import select
 from cradle.auth.sessions import SESSION_COOKIE, issue_session
 from cradle.documents.files import clean_filename
 from cradle.models import AuditLog, Document, User
-from cradle.storage import MemoryStore, get_store
+from cradle.storage import get_store
 from tests.conftest import make_app
 from tests.conftest_env import edge_headers
 
 LABELS = Path(__file__).resolve().parents[2] / "eval" / "labels"
 ADMIN_EMAIL = "ops-ada@cradlenest.app"
-
-
-@pytest.fixture
-def store():
-    return MemoryStore()
-
-
-@pytest.fixture
-def api(db, store):
-    app = make_app(db)
-    app.dependency_overrides[get_store] = lambda: store
-    with TestClient(app) as c:
-        yield c
 
 
 def account(db, settings, kind: str = "user", email: str | None = None) -> tuple[User, dict[str, str]]:

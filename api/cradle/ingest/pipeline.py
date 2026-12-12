@@ -1,0 +1,98 @@
+"""The ingestion job: stored file to searchable passages.
+
+Runs as a FastAPI background task after the upload response, in its own database session. The document
+moves uploaded, processing, then ready or failed; a failure stores a message the user can act on and the
+full error in the logs only. One API replica in this deployment, so in process tasks are enough
+(Security.md, accepted risk); a queue replaces them before scaling out.
+"""
+
+import uuid
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass
+
+from fastapi import Depends
+from sqlalchemy import delete
+from sqlalchemy.orm import Session
+
+from cradle.core.db import session_factory
+from cradle.core.logging import log
+from cradle.embeddings.client import Embedder, EmbeddingError, get_embedder, passage_text
+from cradle.ingest.chunk import chunk_document
+from cradle.ingest.parse import lines_for
+from cradle.models import Chunk, Document
+from cradle.storage import ObjectStore, get_store
+
+NO_TEXT = "No text could be read from this file. Scanned PDFs are not supported yet."
+NOT_SET_UP = "Processing is not set up yet. Delete the file and add it again later."
+EMBED_FAILED = "The search index could not be built. Delete the file and add it again."
+FAILED = "This file could not be processed. Delete it and add it again."
+
+
+class _Refused(Exception):
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+@dataclass
+class Ingestor:
+    sessions: Callable[[], AbstractContextManager[Session]]
+    store: ObjectStore
+    embedder: Embedder | None
+
+    def run(self, document_id: uuid.UUID) -> None:
+        with self.sessions() as db:
+            doc = db.get(Document, document_id)
+            if doc is None:  # deleted before the job started
+                return
+            doc.status, doc.error = "processing", None
+            db.commit()
+            try:
+                count = self._index(db, doc)
+            except _Refused as exc:
+                self._fail(db, doc, exc.message, reason=exc.message)
+            except EmbeddingError as exc:
+                self._fail(db, doc, EMBED_FAILED, reason=str(exc))
+            except Exception as exc:
+                log.exception("ingest.crashed", document_id=str(doc.id))
+                self._fail(db, doc, FAILED, reason=type(exc).__name__)
+            else:
+                log.info("ingest.ready", document_id=str(doc.id), chunks=count)
+
+    def _index(self, db: Session, doc: Document) -> int:
+        if self.embedder is None:
+            raise _Refused(NOT_SET_UP)
+        drafts = chunk_document(lines_for(self.store.get(doc.r2_key), doc.mime_type))
+        if not drafts:
+            raise _Refused(NO_TEXT)
+        vectors = self.embedder.embed_documents([passage_text(d.section, d.heading, d.text) for d in drafts])
+        db.execute(delete(Chunk).where(Chunk.document_id == doc.id))  # a rerun replaces, never duplicates
+        db.add_all(
+            Chunk(
+                document_id=doc.id,
+                ordinal=d.ordinal,
+                section=d.section,
+                heading=d.heading[:300] if d.heading else None,
+                page_start=d.page_start,
+                page_end=d.page_end,
+                text=d.text,
+                token_count=d.token_count,
+                embedding=vector,
+            )
+            for d, vector in zip(drafts, vectors, strict=True)
+        )
+        doc.status, doc.embed_model = "ready", self.embedder.model
+        db.commit()
+        return len(drafts)
+
+    def _fail(self, db: Session, doc: Document, message: str, *, reason: str) -> None:
+        db.rollback()
+        doc.status, doc.error = "failed", message
+        db.commit()
+        log.warning("ingest.failed", document_id=str(doc.id), reason=reason)
+
+
+def get_ingestor(store: ObjectStore = Depends(get_store)) -> Ingestor:
+    """FastAPI dependency; tests replace it with one bound to the test session and a fake embedder."""
+    return Ingestor(sessions=session_factory(), store=store, embedder=get_embedder())

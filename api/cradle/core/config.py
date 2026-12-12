@@ -42,6 +42,12 @@ class Settings(BaseSettings):
     r2_secret_access_key: SecretStr | None = None
     r2_bucket: str | None = None
 
+    # Embeddings (Voyage). Without a key, uploads are stored but marked failed with a clear message.
+    voyage_api_key: SecretStr | None = None
+    embed_model: str = "voyage-4"
+    # OpenAI: moderation (2.5), the eval judge, and the comparison embedding adapter.
+    openai_api_key: SecretStr | None = None
+
     upload_max_bytes: int = Field(default=20 * 1024 * 1024, ge=1)
     upload_max_pages: int = Field(default=300, ge=1)
 

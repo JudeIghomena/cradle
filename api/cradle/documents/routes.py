@@ -8,7 +8,7 @@ user's document is indistinguishable from one that does not exist: both are 404.
 import uuid
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
@@ -21,6 +21,7 @@ from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
 from cradle.core.logging import log
 from cradle.documents.files import FileRefused, check_file, clean_filename, title_from
+from cradle.ingest.pipeline import Ingestor, get_ingestor
 from cradle.models import Document, User
 from cradle.storage import ObjectStore, get_store, new_key
 
@@ -128,14 +129,18 @@ def _store_document(
 
 @router.post("", status_code=201)
 async def upload_document(
+    background: BackgroundTasks,
     file: UploadFile = File(...),
     user: User = Depends(current_user),
     db: Session = Depends(get_db),
     store: ObjectStore = Depends(get_store),
     settings: Settings = Depends(get_settings),
+    ingestor: Ingestor = Depends(get_ingestor),
 ) -> DocumentOut:
     data = await _read_capped(file, settings.upload_max_bytes)
-    return _out(_store_document(data, file.filename, user, "private", db, store, settings), user)
+    doc = _store_document(data, file.filename, user, "private", db, store, settings)
+    background.add_task(ingestor.run, doc.id)  # runs after the response is sent
+    return _out(doc, user)
 
 
 @router.get("")
@@ -192,14 +197,18 @@ def delete_document(
 
 @admin_router.post("/documents", status_code=201)
 async def upload_shared_document(
+    background: BackgroundTasks,
     file: UploadFile = File(...),
     admin: User = Depends(require_admin),
     db: Session = Depends(get_db),
     store: ObjectStore = Depends(get_store),
     settings: Settings = Depends(get_settings),
+    ingestor: Ingestor = Depends(get_ingestor),
 ) -> DocumentOut:
     data = await _read_capped(file, settings.upload_max_bytes)
-    return _out(_store_document(data, file.filename, admin, "shared", db, store, settings), admin)
+    doc = _store_document(data, file.filename, admin, "shared", db, store, settings)
+    background.add_task(ingestor.run, doc.id)  # runs after the response is sent
+    return _out(doc, admin)
 
 
 @admin_router.delete("/documents/{document_id}", status_code=204)

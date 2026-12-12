@@ -27,10 +27,10 @@ def get_engine() -> Engine:
 
 
 @lru_cache
-def _session_factory() -> sessionmaker[Session]:
+def session_factory() -> sessionmaker[Session]:
     return sessionmaker(bind=get_engine(), expire_on_commit=False)
 
 
 def get_db() -> Iterator[Session]:
-    with _session_factory()() as session:
+    with session_factory()() as session:
         yield session

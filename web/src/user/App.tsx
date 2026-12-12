@@ -66,7 +66,7 @@ function SignedIn({ me: first }: { me: Me }) {
   if (path === "/") {
     return (
       <Shell me={me} docs={docs} left={left} title="New question" page="home">
-        <NewQuestion docs={docs} left={left} limit={limit} onAsk={chat.ask} />
+        <NewQuestion docs={docs} left={left} limit={limit} onAsk={chat.ask} busy={chat.running} />
       </Shell>
     );
   }

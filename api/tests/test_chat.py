@@ -162,7 +162,7 @@ def test_a_question_the_documents_do_not_cover_gets_the_refusal(rig, ana, db):
         "Add a document that covers it, or try one of these.",
     )
     assert card["searched"]["documents"] == 1 and card["searched"]["keyword"] == 0
-    assert card["searched"]["meaning"] > 0
+    assert card["searched"]["meaning"] == 0  # a refusal means no vector row cleared the relevance floor
     assert 1 <= len(card["suggestions"]) <= 2
     assert rig.script.requests == []
     done = stream[-1][1]
@@ -881,3 +881,14 @@ def test_suggestions_skip_sections_about_the_label_itself():
         passage(3, section="8.5", heading="Geriatric Use"),
     ]
     assert [s["label"] for s in routes.suggestions(found)] == ["Geriatric use"]
+
+
+def test_declined_suggestions_never_point_at_overdose_or_misuse():
+    found = [
+        passage(1, section="10", heading="Overdosage"),
+        passage(2, section="9.2", heading="Abuse"),
+        passage(3, section="9.3", heading="Dependence"),
+        passage(4, section="8.5", heading="Geriatric Use"),
+    ]
+    assert [s["label"] for s in routes.suggestions(found, declined=True)] == ["Geriatric use"]
+    assert [s["label"] for s in routes.suggestions(found)][:2] == ["Overdosage", "Abuse"]

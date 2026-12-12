@@ -10,6 +10,8 @@ type Props = {
   left: number | null;
   limit: number | null;
   onAsk: (question: string) => void;
+  /** An answer is streaming: starters are disabled until it ends. */
+  busy?: boolean;
 };
 
 /** The "All N documents" chip: a label until the document picker arrives. */
@@ -22,7 +24,7 @@ export function DocumentsChip({ count }: { count: number }) {
   );
 }
 
-export function NewQuestion({ docs, left, limit, onAsk }: Props) {
+export function NewQuestion({ docs, left, limit, onAsk, busy = false }: Props) {
   const ready = docs.filter((d) => d.status === "ready").length;
   const starters = startersFor(docs);
   return (
@@ -51,9 +53,11 @@ export function NewQuestion({ docs, left, limit, onAsk }: Props) {
                   key={s.question}
                   className="card starter lift"
                   href="/"
+                  // An <a> (the approved markup) has no disabled attribute; aria-disabled marks it instead.
+                  aria-disabled={busy || undefined}
                   onClick={(event) => {
                     event.preventDefault();
-                    onAsk(s.question);
+                    if (!busy) onAsk(s.question);
                   }}
                 >
                   <span className="thumb">

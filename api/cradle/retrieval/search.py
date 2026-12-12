@@ -43,7 +43,7 @@ class Retrieval:
     relevant: bool  # False means refuse without calling the model
     latency_ms: int
     keyword: int = 0  # rows the keyword leg found, before fusion
-    meaning: int = 0  # rows the vector leg found, before fusion
+    meaning: int = 0  # vector rows at or above the relevance floor, before fusion
 
 
 def rrf(legs: Sequence[Sequence[uuid.UUID]], k: int = RRF_K) -> dict[uuid.UUID, float]:
@@ -129,5 +129,5 @@ def retrieve(
         relevant,
         round((time.perf_counter() - started) * 1000),
         keyword=len(keyword_ids),
-        meaning=len(vector_rows),
+        meaning=sum(1 for s in similarity.values() if s >= min_similarity),
     )

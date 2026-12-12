@@ -41,6 +41,8 @@ export type TurnError = {
 export type Turn = {
   id: number;
   question: string;
+  /** Documents the question was limited to (a suggestion asks within its own document). */
+  documentIds?: string[];
   status: "running" | "answered" | "refusal" | "declined" | "safety" | "error" | "stopped";
   stage: Stage;
   text: string;

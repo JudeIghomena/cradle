@@ -229,7 +229,7 @@ def test_each_leg_reports_how_many_rows_it_found_before_fusion(db):
     only_other = search(
         db, user, "dose note", document_ids=[add_document(db, user, "x", texts=["Keep dry."]).id]
     )
-    assert (only_other.keyword, only_other.meaning) == (0, 1)  # no keyword match, one vector row
+    assert (only_other.keyword, only_other.meaning) == (0, 0)  # one vector row, below the relevance floor
 
 
 def test_picking_no_documents_reports_no_rows(db):

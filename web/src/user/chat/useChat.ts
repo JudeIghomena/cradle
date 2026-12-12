@@ -15,7 +15,7 @@ export type Chat = {
   turns: Turn[];
   conversationId: string | null;
   running: boolean;
-  ask: (question: string) => void;
+  ask: (question: string, documentIds?: string[]) => void;
   retry: (turnId: number) => void;
   stop: () => void;
   /** Empties the thread for another conversation (or none), stopping any answer. */
@@ -37,14 +37,14 @@ export function useChat({ onConversation, onSettled }: Options = {}): Chat {
     callbacks.current = { onConversation, onSettled };
   });
 
-  const run = useCallback((id: number, question: string) => {
+  const run = useCallback((id: number, question: string, documentIds?: string[]) => {
     const update = (change: (turn: Turn) => Turn) => setTurns((all) => all.map((t) => (t.id === id ? change(t) : t)));
     controller.current?.abort();
     const abort = new AbortController();
     controller.current = abort;
     setRunning(true);
     const asked = conversation.current;
-    void postChat({ question, conversationId: asked }, abort.signal, (event) => {
+    void postChat({ question, conversationId: asked, documentIds }, abort.signal, (event) => {
       if (abort.signal.aborted) return;
       const cid = event.data.conversation_id;
       if (event.event === "stage" && typeof cid === "string" && conversation.current === null) {
@@ -72,12 +72,12 @@ export function useChat({ onConversation, onSettled }: Options = {}): Chat {
   }, []);
 
   const ask = useCallback(
-    (question: string) => {
+    (question: string, documentIds?: string[]) => {
       const text = question.trim();
       if (!text || controller.current) return;
       const id = nextId++;
-      setTurns((all) => [...all, blank(id, text)]);
-      run(id, text);
+      setTurns((all) => [...all, blank(id, text, documentIds)]);
+      run(id, text, documentIds);
     },
     [run],
   );
@@ -86,8 +86,8 @@ export function useChat({ onConversation, onSettled }: Options = {}): Chat {
     (turnId: number) => {
       const turn = latest.current.find((t) => t.id === turnId);
       if (controller.current || !turn) return;
-      setTurns((all) => all.map((t) => (t.id === turnId ? blank(turnId, t.question) : t)));
-      run(turnId, turn.question);
+      setTurns((all) => all.map((t) => (t.id === turnId ? blank(turnId, t.question, t.documentIds) : t)));
+      run(turnId, turn.question, turn.documentIds);
     },
     [run],
   );
@@ -106,6 +106,6 @@ export function useChat({ onConversation, onSettled }: Options = {}): Chat {
   return { turns, conversationId, running, ask, retry, stop, reset };
 }
 
-function blank(id: number, question: string): Turn {
-  return { id, question, status: "running", stage: "sending", text: "", passages: [], cited: [] };
+function blank(id: number, question: string, documentIds?: string[]): Turn {
+  return { id, question, documentIds, status: "running", stage: "sending", text: "", passages: [], cited: [] };
 }

@@ -32,9 +32,9 @@ export function ChatPage({ me, docs, left, chat }: Props) {
     setPicked({ turnId, n });
     if (collapsed) toggle();
   };
-  const ask = (question: string) => {
+  const ask = (question: string, documentIds?: string[]) => {
     setPicked(null);
-    chat.ask(question);
+    chat.ask(question, documentIds);
   };
   const ready = docs.filter((d) => d.status === "ready").length;
   const title = turns[0]?.question ?? "Conversation";
@@ -71,6 +71,7 @@ export function ChatPage({ me, docs, left, chat }: Props) {
             selected={selected}
             onSelect={select}
             onAsk={ask}
+            busy={chat.running}
             onRetry={chat.retry}
             onFollowUp={() => document.getElementById("q")?.focus()}
           />

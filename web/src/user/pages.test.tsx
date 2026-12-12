@@ -3,6 +3,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
+import { NewQuestion } from "./pages/NewQuestion";
 
 const CID = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const ME = {
@@ -170,6 +171,44 @@ describe("new question page", () => {
     expect(await within(panel).findByText("Page 2")).toBeTruthy();
     expect(within(panel).queryByText(/^Page \d+ of \d+$/)).toBeNull();
     expect(screen.getByText("Section 2.1 Adult Dosage, page 2")).toBeTruthy();
+  });
+
+  it("asks a suggestion within its own document, and disables suggestions while an answer streams", async () => {
+    const suggestions = [{ label: "Geriatric use", document_id: "d1", document_title: "Glucophage (metformin)" }];
+    const refusal = [
+      frame("stage", { stage: "checking", conversation_id: CID }),
+      frame("refusal", { title: "Not in your documents", body: "None cover it.", suggestions }),
+      frame("done", { outcome: "refused", citations: [] }),
+    ].join("");
+    let calls = 0;
+    const fetch = serve(() => {
+      calls += 1;
+      if (calls === 1) return new Response(refusal);
+      // The second answer stays open, so the thread is busy.
+      return new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode(frame("stage", { stage: "checking", conversation_id: CID }))) }));
+    });
+    render(<App />);
+    fireEvent.click(await screen.findByText("What is the starting dose of metformin?"));
+    const suggestion = await screen.findByRole("button", { name: "Geriatric use" });
+    expect((suggestion as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(suggestion);
+    await waitFor(() => expect(fetch.mock.calls.filter(([url]) => url === "/api/chat")).toHaveLength(2));
+    const second = fetch.mock.calls.filter(([url]) => url === "/api/chat")[1]!;
+    expect(JSON.parse((second[1] as RequestInit).body as string)).toEqual({
+      question: "What does Glucophage (metformin) say about Geriatric use?",
+      conversation_id: CID,
+      document_ids: ["d1"],
+    });
+    await waitFor(() => expect((screen.getByRole("button", { name: "Geriatric use" }) as HTMLButtonElement).disabled).toBe(true));
+  });
+
+  it("marks starters disabled while an answer streams and ignores their clicks", () => {
+    const onAsk = vi.fn();
+    render(<NewQuestion docs={DOCS} left={18} limit={50} onAsk={onAsk} busy />);
+    const starter = screen.getByText("What is the starting dose of metformin?").closest("a")!;
+    expect(starter.getAttribute("aria-disabled")).toBe("true");
+    fireEvent.click(starter);
+    expect(onAsk).not.toHaveBeenCalled();
   });
 
   it("renders model text as text, never as markup", async () => {

@@ -59,6 +59,14 @@ const START = [frame("stage", { stage: "checking", conversation_id: CID }), fram
 afterEach(() => vi.restoreAllMocks());
 
 describe("readEvents", () => {
+  it("does not split a frame where a CRLF straddles two chunks", async () => {
+    // "\r" ends the first chunk and "\n" starts the second: one line break, not a frame boundary.
+    const chunks = ["event: token\r", '\ndata: {"text":"A"}\r\n\r\n'];
+    const events = [];
+    for await (const e of readEvents(body(chunks))) events.push(e);
+    expect(events).toEqual([{ event: "token", data: { text: "A" } }]);
+  });
+
   it("parses frames split across chunks and skips broken data", async () => {
     const text = frame("stage", { stage: "checking" }) + "event: token\ndata: {broken\n\n" + frame("token", { text: "Hi" });
     const chunks = [text.slice(0, 7), text.slice(7, 40), text.slice(40)];

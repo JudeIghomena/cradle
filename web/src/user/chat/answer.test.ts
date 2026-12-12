@@ -87,6 +87,15 @@ describe("highlight", () => {
 });
 
 describe("panel wording", () => {
+  it("names a passage without a section number by its section label, not the passage number", () => {
+    const highlights = { ...P(3, "3"), section: "Highlights of prescribing information" };
+    const numbered = { ...P(4, "4"), section: "4 Contraindications" };
+    expect(sectionsSummary([highlights])).toBe("Highlights of prescribing information of Glucophage (metformin)");
+    expect(sectionsSummary([numbered, highlights])).toBe(
+      "Section 4 and Highlights of prescribing information of Glucophage (metformin)",
+    );
+  });
+
   it("groups sections by document", () => {
     expect(sectionsSummary(PASSAGES)).toBe("Sections 2.1, 4 and 5.1 of Glucophage (metformin)");
     expect(sectionsSummary([P(1, "2.1"), P(2, "7", "Coumadin (warfarin)")])).toBe(

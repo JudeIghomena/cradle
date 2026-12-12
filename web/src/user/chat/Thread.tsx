@@ -25,7 +25,9 @@ type TurnProps = {
   docs: readonly Doc[];
   selected: Selected;
   onSelect: (turnId: number, n: number) => void;
-  onAsk: (question: string) => void;
+  onAsk: (question: string, documentIds?: string[]) => void;
+  /** An answer is streaming: suggestion buttons are disabled until it ends. */
+  busy: boolean;
   onRetry: (turnId: number) => void;
   onFollowUp: () => void;
 };
@@ -154,12 +156,17 @@ function Answer({ turn, docs, selected, onSelect, onFollowUp }: TurnProps) {
   );
 }
 
-function Suggestions({ items, docs, onAsk }: { items: Suggestion[]; docs: readonly Doc[]; onAsk: TurnProps["onAsk"] }) {
+function Suggestions({ items, docs, onAsk, busy }: { items: Suggestion[]; docs: readonly Doc[]; onAsk: TurnProps["onAsk"]; busy: boolean }) {
   if (!items.length) return null;
   return (
     <div className="suggest">
       {items.map((s, i) => (
-        <button key={`${s.document_id}:${s.label}`} type="button" onClick={() => onAsk(`What does ${s.document_title} say about ${s.label}?`)}>
+        <button
+          key={`${s.document_id}:${s.label}`}
+          type="button"
+          disabled={busy}
+          onClick={() => onAsk(`What does ${s.document_title} say about ${s.label}?`, [s.document_id])}
+        >
           <span className="thumb">
             <PageSvg hl={(i * 2 + 3) % 8} tone={toneOf(s.document_id, docs)} />
           </span>
@@ -276,7 +283,7 @@ function Stopped({ turn }: { turn: Turn }) {
 }
 
 export function TurnView(props: TurnProps) {
-  const { turn, docs, onAsk } = props;
+  const { turn, docs, onAsk, busy } = props;
   return (
     <article className="turn">
       <div className="q">
@@ -290,7 +297,7 @@ export function TurnView(props: TurnProps) {
           <div>
             <h3 className="h3">{turn.notice.title}</h3>
             <p>{turn.notice.body}</p>
-            <Suggestions items={turn.notice.suggestions} docs={docs} onAsk={onAsk} />
+            <Suggestions items={turn.notice.suggestions} docs={docs} onAsk={onAsk} busy={busy} />
           </div>
         </div>
       )}
@@ -302,7 +309,7 @@ export function TurnView(props: TurnProps) {
           <div>
             <h3 className="h3">{turn.notice.title}</h3>
             <p>{turn.notice.body}</p>
-            <Suggestions items={turn.notice.suggestions} docs={docs} onAsk={onAsk} />
+            <Suggestions items={turn.notice.suggestions} docs={docs} onAsk={onAsk} busy={busy} />
           </div>
         </div>
       )}

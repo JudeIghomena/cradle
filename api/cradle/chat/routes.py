@@ -171,7 +171,12 @@ NOT_TOPICS = frozenset(
 )
 
 
-def suggestions(passages: list[Passage]) -> list[dict[str, str]]:
+# Sections never offered after a declined question: the question asked for harm, so a one click chip
+# toward overdose or misuse would point back at what was just declined.
+_DECLINE_UNSAFE = re.compile(r"overdos|abuse|dependence|misuse|poison|toxicity|lethal", re.IGNORECASE)
+
+
+def suggestions(passages: list[Passage], *, declined: bool = False) -> list[dict[str, str]]:
     """Up to two distinct sections from the passages this question's search already returned, best first.
 
     Only the retrieval's own passages are read, and retrieval only returns passages the person may see,
@@ -181,7 +186,11 @@ def suggestions(passages: list[Passage]) -> list[dict[str, str]]:
     seen: set[str] = set()
     for p in passages:
         label = suggestion_label(p.heading)
-        if label is None or label.casefold() in seen or label.casefold().rstrip("*") in NOT_TOPICS:
+        if label is None or label.casefold().rstrip("*") in NOT_TOPICS:
+            continue
+        if declined and _DECLINE_UNSAFE.search(label):
+            continue
+        if label.casefold() in seen:  # one chip per topic, so the list never shows the same label twice
             continue
         seen.add(label.casefold())
         out.append({"label": label, "document_id": str(p.document_id), "document_title": p.document_title})
@@ -444,7 +453,7 @@ def _stream(
                 {
                     "title": moderation.DECLINE_TITLE,
                     "body": moderation.DECLINE_BODY,
-                    "suggestions": suggestions(found.passages),
+                    "suggestions": suggestions(found.passages, declined=True),
                 },
             )
         else:

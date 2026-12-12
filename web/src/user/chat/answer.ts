@@ -197,17 +197,33 @@ export function list(items: readonly string[]): string {
   return `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
 }
 
-/** "Sections 2.1, 4 and 5.1 of Glucophage", grouped by document in the order the passages came. */
+/**
+ * True when the chip is a real section number taken from the section label ("2.1" from "2.1 Adult dosage").
+ * The API falls back to the passage number when a heading has no number; that chip is not a section.
+ */
+export function hasSectionNumber(passage: Passage): boolean {
+  const chip = chipOf(passage);
+  if (!/^\d+(\.\d+)*$/.test(chip)) return true; // "Boxed warning" and other named chips
+  return passage.section === chip || passage.section.startsWith(`${chip} `);
+}
+
+/**
+ * "Sections 2.1, 4 and 5.1 of Glucophage", grouped by document in the order the passages came. A passage
+ * without a section number is named by its section label ("Highlights of prescribing information").
+ */
 export function sectionsSummary(passages: readonly Passage[]): string {
-  const groups = new Map<string, string[]>();
+  const groups = new Map<string, { chips: string[]; labels: string[] }>();
   for (const p of passages) {
-    const chips = groups.get(p.document_title) ?? [];
-    const chip = chipOf(p);
-    if (!chips.includes(chip)) chips.push(chip);
-    groups.set(p.document_title, chips);
+    const group = groups.get(p.document_title) ?? { chips: [], labels: [] };
+    const [items, item] = hasSectionNumber(p) ? [group.chips, chipOf(p)] : [group.labels, p.section];
+    if (!items.includes(item)) items.push(item);
+    groups.set(p.document_title, group);
   }
   return [...groups]
-    .map(([title, chips]) => `${chips.length === 1 ? "Section" : "Sections"} ${list(chips)} of ${title}`)
+    .map(([title, { chips, labels }]) => {
+      const numbered = chips.length ? [`${chips.length === 1 ? "Section" : "Sections"} ${list(chips)}`] : [];
+      return `${list([...numbered, ...labels])} of ${title}`;
+    })
     .join("; ");
 }
 

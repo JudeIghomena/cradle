@@ -29,7 +29,9 @@ export async function* readEvents(body: ReadableStream<Uint8Array>): AsyncGenera
   try {
     for (;;) {
       const { done, value } = await reader.read();
-      buffer += decoder.decode(value, { stream: !done }).replace(/\r\n?/g, "\n");
+      // Line endings are normalised on the joined buffer: a "\r" ending one chunk may pair with a "\n"
+      // starting the next, so a trailing "\r" waits for the next chunk (or the end) before it counts.
+      buffer = (buffer + decoder.decode(value, { stream: !done })).replace(/\r\n/g, "\n").replace(done ? /\r/g : /\r(?!$)/g, "\n");
       let cut: number;
       while ((cut = buffer.indexOf("\n\n")) !== -1) {
         const frame = parse(buffer.slice(0, cut));
@@ -107,14 +109,14 @@ export function refused(status: number, body: { error?: unknown; code?: unknown 
   return { kind: "failed", code, title: FAILED_TITLE, message, retry: status >= 500 };
 }
 
-export type Ask = { question: string; conversationId: string | null };
+export type Ask = { question: string; conversationId: string | null; documentIds?: string[] };
 
 /**
  * Sends one question and feeds every event to onEvent. Resolves to the error card to show when the request
  * was refused or the stream ended with no final event, else null. An abort rejects with the AbortError.
  */
 export async function postChat(
-  { question, conversationId }: Ask,
+  { question, conversationId, documentIds }: Ask,
   signal: AbortSignal,
   onEvent: (event: ChatEvent) => void,
 ): Promise<TurnError | null> {
@@ -124,7 +126,11 @@ export async function postChat(
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json", Accept: "text/event-stream" },
-      body: JSON.stringify(conversationId ? { question, conversation_id: conversationId } : { question }),
+      body: JSON.stringify({
+        question,
+        ...(conversationId ? { conversation_id: conversationId } : {}),
+        ...(documentIds?.length ? { document_ids: documentIds } : {}),
+      }),
       signal,
     });
   } catch (error) {

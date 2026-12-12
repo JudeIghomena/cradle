@@ -81,6 +81,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - run: npm run check:build
       - name: Dependency audit (high and critical fail)
         run: npm audit --audit-level=high
       - name: Worker bundles for both environments

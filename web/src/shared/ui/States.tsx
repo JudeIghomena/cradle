@@ -5,7 +5,7 @@ import { Icon, Panda, useBodyClass } from "./primitives";
 import "../styles/states.css";
 
 /** Inside the signed in shell, in place of the page body. */
-export function NotFound({ text, action, home = "/" }: { text: string; action: string; home?: string }) {
+export function NotFound({ text, action }: { text: string; action: string }) {
   return (
     <div className="state-page">
       <div className="card state">
@@ -14,7 +14,7 @@ export function NotFound({ text, action, home = "/" }: { text: string; action: s
         <div className="h3">This page is not here</div>
         <p>{text}</p>
         <div className="row">
-          <button className="btn btn-secondary btn-sm" type="button" onClick={() => window.location.assign(home)}>
+          <button className="btn btn-secondary btn-sm" type="button" onClick={() => window.location.assign("/")}>
             {action}
           </button>
         </div>

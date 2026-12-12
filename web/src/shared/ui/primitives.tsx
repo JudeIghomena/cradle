@@ -172,7 +172,7 @@ export function SignInNotice({
 function savedPanes(storageKey: string): string[] {
   try {
     const value: unknown = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
-    return Array.isArray(value) ? value.filter((c): c is string => typeof c === "string") : [];
+    return Array.isArray(value) ? (value as string[]) : [];
   } catch {
     return [];
   }

@@ -3,7 +3,8 @@
 
 export type Scope = "user" | "admin";
 
-const ADMIN_API = /^\/api\/admin(\/|$)/;
+// Any spelling that starts with /api/admin and is not a longer word counts (/api/admin;x, /API/admin).
+const ADMIN_API = /^\/api\/admin(?![a-z0-9_-])/i;
 const ADMIN_HOST_API = [/^\/api\/auth\//, /^\/api\/me$/, ADMIN_API];
 // Never forwarded to the API: headers the Worker sets itself (a client could spoof them), the browser's
 // Host (the API is reached on its own origin), and Cloudflare's own hop headers.
@@ -46,6 +47,8 @@ export function apiAllowed(scope: Scope, path: string): boolean {
   if (path.includes("%")) return false;
   // Same for empty segments: /api//admin is not /api/admin to these rules. No API path has one.
   if (path.includes("//")) return false;
+  // Matrix style parameters (/api/admin;x) mean nothing to the API; refuse rather than reason about them.
+  if (path.includes(";")) return false;
   if (scope === "user") return !ADMIN_API.test(path);
   return ADMIN_HOST_API.some((rule) => rule.test(path));
 }

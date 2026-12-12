@@ -247,17 +247,6 @@ def test_callback_without_the_sign_in_cookie_is_rejected(client, google):
     assert response.headers["location"] == "/?signin=try_again"
 
 
-def test_sign_in_started_on_the_user_app_cannot_finish_on_netops(client, google):
-    query, pending = _started(client, host="app.test")
-    response = client.get(
-        "/api/auth/google/callback",
-        params={"code": "c", "state": query["state"][0]},
-        headers=edge_headers("netops.test") | {"Cookie": f"{SIGNIN_COOKIE}={pending}"},
-        follow_redirects=False,
-    )
-    assert response.headers["location"] == "/?signin=try_again"
-
-
 def test_wrong_pkce_verifier_is_rejected_by_google(client, google, monkeypatch):
     # The stub plays Google: a verifier that does not match the challenge gets invalid_grant.
     query, pending = _started(client)

@@ -214,10 +214,10 @@ describe("security headers", () => {
 });
 
 describe("phase 1 gate", () => {
-  it("redirects plain HTTP to HTTPS, keeping the path and query, without calling the API", async () => {
+  it("redirects plain HTTP to HTTPS, keeping the path, query and method, without calling the API", async () => {
     const calls = mockApi();
     const response = await call("http://app.test/api/auth/google/start?x=1");
-    expect(response.status).toBe(301);
+    expect(response.status).toBe(308);
     expect(response.headers.get("Location")).toBe("https://app.test/api/auth/google/start?x=1");
     expect(calls).toHaveLength(0);
   });
@@ -244,5 +244,22 @@ describe("phase 1 gate", () => {
     }
     const reached = calls.map((c) => new URL(c.url).pathname);
     expect(reached.filter((p) => p.toLowerCase().replace(/\/+/g, "/").startsWith("/api/admin"))).toEqual([]);
+  });
+
+  it("answers an unknown host with 404 before any redirect", async () => {
+    expect((await call("http://evil.localhost/")).status).toBe(404);
+  });
+
+  it("does not serve the app shell to a POST to /", async () => {
+    const response = await call("https://app.test/", { method: "POST", headers: { Origin: "https://app.test" } });
+    expect(await response.text()).not.toContain("user");
+  });
+
+  it("refuses matrix parameters and lookalike admin paths on the user host", async () => {
+    const calls = mockApi();
+    for (const path of ["/api/admin;x/users", "/api/me;x", "/api/admin..", "/API/ADMIN/users"]) {
+      expect((await call(`https://app.test${path}`, { headers: { Accept: "application/json" } })).status).toBe(404);
+    }
+    expect(calls).toHaveLength(0);
   });
 });

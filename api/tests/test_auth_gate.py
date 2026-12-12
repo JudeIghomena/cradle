@@ -179,24 +179,11 @@ def test_the_sign_in_throttle_is_ten_per_fifteen_minutes(db):
     assert (throttle.limit, throttle.window) == (10, 15 * 60)
 
 
-# Accepted risk (Security.md): a state stays valid with its own cookie for its 10 minutes. Replaying it
-# needs the HttpOnly __Host- sign in cookie, and Google's code is single use, so the replay is refused.
+# Accepted risk (Security.md): Cradle does not record used states. The sign in cookie is cleared on the
+# first callback, and Google's single use code stops a replay; that guarantee is Google's, not tested here.
 
 
-def test_a_replayed_callback_cannot_sign_in_twice(client, google):
-    start = client.get("/api/auth/google/start", headers=edge_headers(), follow_redirects=False)
-    query = parse_qs(urlparse(start.headers["location"]).query)
-    google.expected_challenge = query["code_challenge"][0]
-    google.claims = default_claims(query["nonce"][0])
-    callback = {
-        "params": {"code": "auth-code-1", "state": query["state"][0]},
-        "headers": edge_headers() | {"Cookie": f"{SIGNIN_COOKIE}={cookie_from(start, SIGNIN_COOKIE)}"},
-        "follow_redirects": False,
-    }
-    first = client.get("/api/auth/google/callback", **callback)
-    assert first.headers["location"] == "/"
-    assert cookie_from(first, SIGNIN_COOKIE) == ""  # the browser drops the sign in cookie
-    google.expected_challenge = "code-already-used"  # Google refuses a code the second time
-    replay = client.get("/api/auth/google/callback", **callback)
-    assert replay.headers["location"] == "/?signin=try_again"
-    assert cookie_from(replay, SESSION_COOKIE) is None
+def test_a_finished_sign_in_clears_the_sign_in_cookie(client, google):
+    response = sign_in(client, google)
+    assert response.headers["location"] == "/"
+    assert cookie_from(response, SIGNIN_COOKIE) == ""

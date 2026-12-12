@@ -152,6 +152,18 @@ describe("proxy", () => {
     expect(calls[0]!.redirect).toBe("manual");
   });
 
+  it("never shows the browser a redirect to the API's own origin", async () => {
+    // Grand Masters phase 2: a slash redirect named the Railway origin in its Location.
+    for (const leaked of ["http://api.internal.test/api/documents?x=1", "https://API.internal.test:8443/api/documents"]) {
+      mockApi(new Response(null, { status: 307, headers: { Location: leaked } }));
+      const response = await call("https://app.test/api/documents/");
+      expect(response.status).toBe(307);
+      const location = response.headers.get("Location")!;
+      expect(location).not.toContain("internal");
+      expect(location.startsWith("https://app.test/api/documents")).toBe(true);
+    }
+  });
+
   it("returns a generic 502 when the API is unreachable", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new Error("connect ECONNREFUSED 10.1.2.3"))));
     vi.spyOn(console, "error").mockImplementation(() => {});
@@ -169,25 +181,37 @@ describe("proxy", () => {
   });
 });
 
+const SIGNED_IN = { Cookie: "theme=dark; __Host-cradle_session=abc" };
+
 describe("request size", () => {
   it("refuses a body declared larger than an upload can be, without calling the API", async () => {
     const calls = mockApi();
-    const big = { method: "POST", headers: { "Content-Length": String(22 * 1024 * 1024) }, body: "x" };
+    const big = { method: "POST", headers: { ...SIGNED_IN, "Content-Length": String(22 * 1024 * 1024) }, body: "x" };
     const response = await call("https://app.test/api/documents", big);
     expect(response.status).toBe(413);
     expect(calls).toHaveLength(0);
   });
 
-  it("refuses an upload that does not say how large it is", async () => {
+  it("refuses an upload that does not say how large it is with 411", async () => {
     const calls = mockApi();
-    const response = await call("https://app.test/api/documents", { method: "POST" });
-    expect(response.status).toBe(413);
+    const response = await call("https://app.test/api/documents", { method: "POST", headers: SIGNED_IN });
+    expect(response.status).toBe(411);
+    expect(((await response.json()) as { error: string }).error).toContain("did not say how large");
+    expect(calls).toHaveLength(0);
+  });
+
+  it("refuses a chunked upload with 411, even when it also claims a length", async () => {
+    const calls = mockApi();
+    const headers = { ...SIGNED_IN, "Transfer-Encoding": "gzip, chunked", "Content-Length": "10" };
+    expect((await call("https://app.test/api/documents", { method: "POST", headers })).status).toBe(411);
+    const admin = { ...SIGNED_IN, "Transfer-Encoding": "chunked" };
+    expect((await call("https://netops.test/api/admin/documents", { method: "POST", headers: admin })).status).toBe(411);
     expect(calls).toHaveLength(0);
   });
 
   it("lets an upload that declares a normal size through", async () => {
     const calls = mockApi();
-    const init = { method: "POST", headers: { "Content-Length": "0" } };
+    const init = { method: "POST", headers: { ...SIGNED_IN, "Content-Length": "0" } };
     const response = await call("https://app.test/api/documents", init);
     expect(response.status).toBe(200);
     expect(calls).toHaveLength(1);
@@ -196,6 +220,35 @@ describe("request size", () => {
   it("does not ask other API calls to declare a size", async () => {
     mockApi();
     expect((await call("https://app.test/api/auth/signout", { method: "POST" })).status).not.toBe(413);
+  });
+});
+
+describe("signed out uploads", () => {
+  // Grand Masters phase 2: a signed out upload reached the API's form parser before its sign in check.
+  it("are refused with 401 before the API sees the body, on both hosts", async () => {
+    const calls = mockApi();
+    const sized = { "Content-Length": "100" };
+    for (const url of ["https://app.test/api/documents", "https://netops.test/api/admin/documents"]) {
+      const response = await call(url, { method: "POST", headers: sized, body: "x".repeat(100) });
+      expect(response.status).toBe(401);
+      expect(await response.json()).toMatchObject({ error: "Sign in to continue." });
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("are refused when the session cookie is empty or only a look alike", async () => {
+    const calls = mockApi();
+    for (const cookie of ["__Host-cradle_session=", "x__Host-cradle_session=abc", "__Host-cradle_signin=abc"]) {
+      const headers = { Cookie: cookie, "Content-Length": "0" };
+      expect((await call("https://app.test/api/documents", { method: "POST", headers })).status).toBe(401);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it("do not affect reading the library", async () => {
+    const calls = mockApi();
+    expect((await call("https://app.test/api/documents")).status).toBe(200);
+    expect(calls).toHaveLength(1);
   });
 });
 
@@ -229,6 +282,20 @@ describe("security headers", () => {
       expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
       expect(response.headers.get("X-Powered-By")).toBeNull();
     }
+  });
+
+  it("drop headers that say what serves the API", async () => {
+    // Grand Masters phase 2.
+    mockApi(
+      new Response("{}", {
+        status: 200,
+        headers: { "X-Railway-Edge": "railway/us-east4", "X-Railway-Request-Id": "abc", "X-Hikari-Pool": "p1" },
+      }),
+    );
+    const response = await call("https://app.test/api/me");
+    expect(response.status).toBe(200);
+    for (const name of response.headers.keys()) expect(name).not.toMatch(/^x-(railway|hikari)/i);
+    expect(response.headers.get("X-Request-Id")).not.toBeNull();
   });
 
   it("keep the admin console out of search engines", async () => {

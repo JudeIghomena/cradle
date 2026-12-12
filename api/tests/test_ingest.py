@@ -165,4 +165,39 @@ def test_plain_text_without_structure_splits_at_paragraphs():
 def test_a_table_line_longer_than_a_passage_is_still_kept():
     row = "x" * (TARGET_CHARS + 100)
     chunks = chunk_document(_lines("intro.", row, "end."))
-    assert any(row in c.text for c in chunks)
+    kept = "".join(line for c in chunks for line in c.text.splitlines() if set(line) == {"x"})
+    assert kept == row  # every character, in order, cut into passages that fit
+    assert all(len(c.text) <= TARGET_CHARS + OVERLAP_CHARS for c in chunks)
+
+
+def test_a_document_that_is_one_huge_line_becomes_passages_near_the_target_size():
+    # Grand Masters phase 2: a 200,000 character single line used to become one passage, and every
+    # question that retrieved it sent all of it to the answer model.
+    words = ("warfarin dose " * 15_000).strip()
+    chunks = chunk_document([Line(4, words)])
+    assert len(chunks) > 50
+    assert all(len(c.text) <= TARGET_CHARS for c in chunks)
+    assert all(c.page_start == c.page_end == 4 for c in chunks)
+    assert all(not c.text.startswith(" ") and not c.text.endswith(" ") for c in chunks)  # cut at spaces
+    assert " ".join(c.text for c in chunks) == words
+
+
+def test_a_huge_line_with_no_spaces_is_cut_hard():
+    chunks = chunk_document([Line(1, "y" * 10_000)])
+    assert [len(c.text) for c in chunks] == [TARGET_CHARS, TARGET_CHARS, TARGET_CHARS, 400]
+
+
+def test_a_huge_boxed_warning_line_gives_a_capped_heading():
+    lines = _label(
+        "WARNING: " + "B" * 200_000, "Bleeding can be fatal.", "1 INDICATIONS AND USAGE", "For adults."
+    )
+    chunks = chunk_document(lines)
+    assert all(len(c.heading or "") <= 300 for c in chunks)
+    assert "WARNING: BBB" in {(c.heading or "")[:12] for c in chunks}
+
+
+def test_a_long_boxed_warning_line_keeps_its_text_searchable():
+    lines = _label(
+        "WARNING: " + "bleeding risk " * 100 + "TAILWORD", "1 INDICATIONS AND USAGE", "For adults."
+    )
+    assert any("TAILWORD" in c.text for c in chunk_document(lines))

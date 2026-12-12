@@ -27,10 +27,10 @@ Top risks and the control for each
 | Reading another user's documents or chats (IDOR) | Owner filter in every SQL query, IDOR tests for every resource. |
 | User reaching admin functions | Role check on every admin route in the API (not just hidden UI), tests for each route. |
 | Bypassing edge protections by calling Railway directly | API requires the Worker's shared secret header, compared in constant time. |
-| Malicious uploads | Content sniffing (not file names), size and page limits (oversized bodies refused at the Worker by declared length), files stored under random keys in a private bucket, parsed with a pure Python library in the thread pool (never on the event loop), never executed or served raw. |
+| Malicious uploads | Content sniffing (not file names), and a `.pdf`, `.txt`, `.md` or `.markdown` name must agree with the bytes; size and page limits (oversized bodies refused at the Worker by declared length; signed out and chunked uploads refused at the Worker before the API parses the form), files stored under random keys in a private bucket, parsed with a pure Python library in the thread pool (never on the event loop), never executed or served raw. |
 | Prompt injection from chat or documents | Passages marked as untrusted reference text, fixed system prompt, citations validated, output sanitized, answers rendered as text. Tested by Janus. |
 | Cross site scripting | No HTML rendering of model or user content, strict CSP, React escaping by default. |
-| Cost exhaustion | Chat limit 30 per minute per user and two answers at once, input length limit, capped context, refusal without calling the answer model when nothing relevant is found (one short Sonnet call names the topic), upload limits and a passage cap per document. |
+| Cost exhaustion | Chat limit 30 per minute per user and two answers at once, input length limit, capped context (passages cut near 3,200 characters at ingestion, even from a file with no line breaks, and each passage capped at 4,000 characters and 4,800 bytes after escaping in the prompt), a stopped answer closes the model stream at once, refusal without calling the answer model when nothing relevant is found (one short Sonnet call names the topic), upload limits and a passage cap per document. |
 | One account starving the API (database pool) | Connections are held only for short steps (checks, retrieval, the final save), never while a provider works; pool of 10 plus 10 with a 10 second wait; two streams at once per user. |
 | Secret leakage | No secrets in code or git; gitleaks in CI; secrets only in Railway and Cloudflare; keys never pass through the AI assistant. |
 | Harmful use (self harm) | Moderation on every question, fixed safety response with crisis lines, model not called. |
@@ -43,11 +43,11 @@ Top risks and the control for each
 | `/api/auth/google/start`, `/api/auth/google/callback` | Public | State, nonce and PKCE checks, 10 starts per 15 minutes per IP, failures redirect to the sign in page with a fixed code |
 | `/api/auth/signout` | Public, same origin only | Clears the cookie and, with a current token, bumps the session epoch so every session of the account ends; needs no session so an expired cookie can still be cleared; Origin check blocks cross site sign out |
 | `/healthz` | Railway origin only (not routed by the Worker) | Returns status only, no versions or internals |
-| `/api/documents` (upload, list, read, delete) | Signed in users | Type sniffed from bytes, 20 MB and 300 page limits, random R2 keys, owner or shared visibility in every SQL statement (IDOR tested); ingestion runs as a background task |
+| `/api/documents` (upload, list, read, delete) | Signed in users | Type sniffed from bytes and checked against a known extension; uploads without a session cookie (401), chunked or without a declared length (411) refused at the Worker; 20 MB and 300 page limits, random R2 keys, owner or shared visibility in every SQL statement (IDOR tested); ingestion runs as a background task |
 | `/api/chat` (server sent events) | User accounts on the app host only | Question 1 to 2,000 characters, 30 per minute per user, daily question cap, conversation ownership in SQL, moderation before the answer model runs, generic error event only |
 | All other `/api/*` | Signed in users | Session cookie, owner scoping, rate limits |
 | `/api/admin/*` | Admins, `netops.cradlenest.app` only | Blocked by the Worker on the app host (percent encoded paths refused, since the API decodes them); a router level `require_admin` dependency checks admin kind and admin host on every admin route, tested; admin scope cookie, allowlist and active flag re-checked on every request, audit log |
-| Railway API origin | Public network, but rejects requests without the shared secret | Shared secret, no CORS |
+| Railway API origin | Public network, but rejects requests without the shared secret | Shared secret, no CORS. Never named to the browser: no trailing slash redirects, any `Location` naming the API host is rewritten to the public host by the Worker, and `X-Railway-*` and `X-Hikari-*` headers are removed |
 | R2 bucket | Private | Access key scoped to one bucket, held only by the API |
 | Postgres | Railway private network | Not exposed publicly in production |
 | Provider APIs | Outbound only, fixed URLs (no user supplied URLs) | Keys in Railway secrets. Voyage receives document passages and questions; OpenAI receives questions for moderation; Anthropic receives questions, recent conversation turns and the retrieved passages |
@@ -75,7 +75,7 @@ Authorization
 Input and data handling
 - Request bodies parsed into explicit Pydantic models; no spreading of request data into database calls.
 - Parameterised queries only (SQLAlchemy); no string built SQL.
-- Upload checks: content type sniffed from bytes, 20 MB limit (bodies declaring more than 21 MB are refused at the Worker), 300 page limit, filename never used as a storage path.
+- Upload checks: content type sniffed from bytes, and refused (422) when a `.pdf` name holds no PDF or a `.txt`, `.md` or `.markdown` name holds a PDF; other names are decided by the bytes alone. 20 MB limit (bodies declaring more than 21 MB are refused at the Worker), 300 page limit, filename never used as a storage path. The Worker refuses an upload with no session cookie (401) and one sent chunked or without a declared length (411) before it reaches the API, whose form parser runs before the sign in check.
 - Upload limits: 10 uploads an hour per account, 50 private documents per user, 2,000 passages per document (a longer document fails with a clear message before any embedding call). Upload routes run in the thread pool, so parsing and storage never block other requests.
 - NUL characters are dropped from questions and extracted text (Postgres text cannot hold them), so they cannot cause a server error.
 - Question length limit (2,000 characters); up to 100 picked documents per question.
@@ -88,7 +88,8 @@ Edge and transport
 - Fonts and photos are self hosted, so the CSP needs no third party origins. The theme is set by an external `theme.js`, not an inline script.
 - `dangerouslySetInnerHTML` is used only for the Lucide icon paths and the panda SVG, which are constants in `web/src/shared/ui/assets.ts`. No user, API or model text is ever passed to it.
 - The `?signin=` code on the sign in pages selects one of two fixed notices; any other value is ignored, and the code is removed from the address bar after reading.
-- `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, no `X-Powered-By` or server version headers.
+- `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, no `X-Powered-By`, `Server`, `X-Railway-*` or `X-Hikari-*` headers.
+- The API never redirects a wrong trailing slash (`redirect_slashes=False`, so it is a 404), and the Worker rewrites any `Location` that names the API's host (compared by hostname, any scheme or port) to the same path on the public host. Relative and third party locations, such as the Google sign in redirect, pass unchanged.
 - Same origin API through the Worker, so no CORS allowlist is needed. Unsafe methods also check the `Origin` header.
 
 AI specific
@@ -98,6 +99,8 @@ AI specific
 - Relevance floor tuned on the eval set (similarity 0.50 or a keyword match): an out of scope question is refused before the answer model is called. Unrelated eval questions top out at 0.447; real ones start at 0.565.
 - The refusal names the question's topic using a separate short call that sees only the question, as untrusted text. The reply is shown only if it is one short plain phrase (at most 8 words, 60 characters, no line breaks or markup); otherwise a fixed phrase is used (tested with injection attempts).
 - Follow up rewriting sees recent turns as untrusted text and falls back to the original question on any failure.
+- Passage size is bounded twice: the chunker cuts any line longer than 3,200 characters (at a space where it can, keeping the page), and the answer prompt caps each passage at 4,000 characters and then at 4,800 UTF-8 bytes after escaping (escaping can grow "&" or "<" five times, and rare characters cost several tokens each; tokens rarely outnumber bytes), so neither an old passage nor a crafted one can swell a prompt. The largest real label passage is about 3,250 bytes, so the byte cap never cuts one. Boxed warning headings are capped at 300 characters; a longer warning line also stays in the passage text so it remains searchable. The follow up rewrite and topic calls send no passages.
+- When the browser stops an answer or goes away, the response closes the answer generator as soon as Starlette ends it (not when the garbage collector finds it): the Anthropic stream is closed first, so output stops being billed, then the shown text is saved as stopped with estimated tokens and the answer slot is released (tested through the full ASGI stack with the collector off).
 - Citations to passages that were not supplied are removed while the answer streams, and kept citations are mapped to document, section and pages on the server.
 - All model output passes the sanitizer and is rendered as text.
 - Moderation on every question; self harm intent gets the fixed safety response with crisis lines, other flagged questions get the decline card. Neither reaches the answer model, then or later: only turns moderation cleared enter the history sent with follow ups.
@@ -149,7 +152,7 @@ Cradle is a demo and is not designed to hold protected health information. Users
 |---|---|---|
 | Moderation fails open if OpenAI is unavailable | Availability of a document assistant over a rare outage; the answer model still refuses medical advice | Fail closed for questions that match a small self harm keyword list; alert on moderation errors |
 | Rate limits, chat concurrency and login throttle are in memory | One API replica in this deployment | Redis before scaling out |
-| Upload size is checked from the declared length only | FastAPI parses a form before sign in is checked, so uploads that declare no length, or more than 21 MB, are refused by the Worker and again by the API before parsing. A client that declares a small length and sends more is cut off by the server at the declared length | Stream the multipart body with a hard cap if other clients are supported |
+| Upload size is checked from the declared length only, and the Worker checks only that a session cookie is present | FastAPI parses a form before sign in is checked, so uploads that carry no session cookie, are chunked, declare no length, or declare more than 21 MB are refused by the Worker (the length checks again by the API) before parsing. A forged or expired cookie still passes the Worker, so such a client can make the API parse up to the declared 21 MB before its 401. A client that declares a small length and sends more is cut off by the server at the declared length | Stream the multipart body with a hard cap, or check the session before parsing, if other clients are supported |
 | Depends on Google availability for sign in | Simplest strong option for a 24 hour build | Add Microsoft Entra ID as a second provider for client organisations |
 | Open sign in lets any Google account use the demo | Reviewers can try it without setup | Daily cap and rate limits; switch `SIGNUP_MODE` to `invite` after review |
 | Cradle cannot enforce two factor authentication on Google accounts | Controlled by each account's Google settings | Admin accounts should be Workspace accounts with enforced 2FA; documented in the admin setup steps |
@@ -157,6 +160,9 @@ Cradle is a demo and is not designed to hold protected health information. Users
 | Ingestion runs as an in process background task | One API replica; a restart during ingestion leaves that document in `processing` | Move ingestion to a queue (or mark stale `processing` documents failed on start) before scaling out |
 | Questions, recent turns and document passages are sent to Voyage, OpenAI and Anthropic | Needed to answer; the demo holds public labels and no health data, and users are told not to enter personal details | Check each provider's retention terms and zero retention options before real customer data |
 | A stopped answer is stored with the text shown so far | Keeps the activity log honest about what the user saw | None needed |
+| A stop is acted on between tokens, not inside a blocked read | The model stream is closed as soon as Starlette ends the response, but a worker thread already waiting for the next token (in practice the wait for the first token) finishes that wait first. Closing the HTTP stream from another thread mid read was judged riskier than that short wait | Revisit if time to first token grows long |
+| A crafted document can still cost more per question than a real label | Passages are capped in bytes, not tokens, so text built from characters that cost a token each byte can reach about four times a normal question (about 29,000 input tokens at most, six passages), bounded by the chat and daily limits | Count tokens before the answer call and trim to a budget |
+| Passages stored before the long line cut keep their size in the database | The prompt cap (4,000 characters per passage) bounds their cost; re-ingesting the document re-chunks it | Re-ingest any document with a passage over 4,000 characters |
 | Admins can read users' questions | Needed for quality review in a demo | Make it configurable per organisation, log every view |
 | No malware scanning of uploads | Files are parsed, never executed or served raw | Add scanning before allowing other file types |
 | Prompt injection cannot be fully prevented | Inherent to LLMs | Defence in depth above; Janus test cases tracked |
@@ -229,3 +235,16 @@ Abuse of the chat endpoint (cost spike)
 11. Pin base images by digest (python, uv, pgvector) and scan the API image with trivy in CI.
 12. Build the Worker in a job without deploy secrets (or with `npm ci --ignore-scripts`) and pass the bundle to the deploy job.
 13. Repository settings: require SHA pinned actions and allow only selected actions.
+
+## 11. Grand Masters findings
+
+Phase 2 (RAG engine), tested on staging, fixed on branch `fix/phase-2-grand-masters`. Each fix has a test that fails when the fix is removed.
+
+| Severity | Finding | Fix |
+|---|---|---|
+| High | Cost amplification: a document that is one 200,000 character line became one passage, and a question that retrieved it sent about 79,000 input tokens to Opus | `ingest/chunk.py` cuts any line longer than `TARGET_CHARS` (3,200) at a space in the back half of the window, or hard if there is none, keeping the page and section; normal documents chunk exactly as before (same 272 passages on the five labels). `answer/prompt.py` caps each passage at `PASSAGE_CHARS` (4,000) and, after escaping, at `PASSAGE_BYTES` (4,800 UTF-8 bytes; review found escaping could grow a capped passage five times). Boxed warning headings capped at 300 characters, with the full line kept in the passage |
+| Medium | Origin leak: `GET /api/documents/` answered 307 with `Location: http://<Railway origin>/api/documents` | `redirect_slashes=False` on the FastAPI app (a wrong slash is a 404); the Worker rewrites any `Location` naming the API host to the same path on the request's own host, and drops one it cannot parse |
+| Low | A stopped answer kept its answer slot and the model kept writing until the stream ended | `AnswerResponse` closes the answer generator in the response's own `finally`, shielded and in the thread pool, so the stopped branch runs at once; that branch closes the Anthropic stream (`AnswerStream.close`) before saving and releasing the slot |
+| Low | A signed out upload with chunked encoding reached FastAPI's multipart parser before sign in was checked | The Worker refuses uploads to `/api/documents` and `/api/admin/documents` with no `__Host-cradle_session` cookie (401), and chunked or unsized ones (411), before proxying; the API keeps its own size refusal |
+| Low | A text file named `.pdf` was stored as `text/plain` | `documents/files.py` refuses (422) a `.pdf` name without PDF bytes, and a `.txt`, `.md` or `.markdown` name with PDF bytes |
+| Info | Platform headers (`X-Railway-*`) reached the browser | The Worker removes response headers whose names start with `x-railway` or `x-hikari` along with `Server` and `X-Powered-By` |

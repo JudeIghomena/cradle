@@ -11,6 +11,15 @@ from collections.abc import Sequence
 from cradle.retrieval.search import Passage
 
 HISTORY_CHARS = 1500
+# The chunker keeps passages under about 3,600 characters (TARGET_CHARS plus the repeated sentence). This
+# cap sits above that, so it never cuts a normal passage, but bounds what one stored passage can add to
+# a prompt even if it was made before the chunker cut long lines.
+PASSAGE_CHARS = 4000
+# The same bound after escaping, in UTF-8 bytes: escaping can grow a passage of "&" or "<" five times,
+# and rare characters cost several tokens each, so the cap that reaches the model is on escaped bytes
+# (tokens rarely outnumber bytes). The largest real label passage is about 3,250 bytes.
+PASSAGE_BYTES = 4800
+_PARTIAL_ENTITY = re.compile(r"&[a-z#0-9]*$")
 # Citation numbers in an earlier answer point at that answer's passages, not this one's, so they are removed.
 _OLD_CITATION = re.compile(r"\s*\[\s*\d[\d,\s]*\]")
 
@@ -43,6 +52,15 @@ def _escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
+def _bounded(text: str) -> str:
+    escaped = _escape(text[:PASSAGE_CHARS])
+    data = escaped.encode()
+    if len(data) <= PASSAGE_BYTES:
+        return escaped
+    # Cut on a character boundary, and never leave half an entity such as "&am" at the end.
+    return _PARTIAL_ENTITY.sub("", data[:PASSAGE_BYTES].decode("utf-8", "ignore"))
+
+
 def _pages(passage: Passage) -> str:
     if passage.page_start == passage.page_end:
         return str(passage.page_start)
@@ -68,7 +86,8 @@ def _earlier(history: Sequence[tuple[str, str]]) -> str:
 def user_turn(question: str, passages: Sequence[Passage], history: Sequence[tuple[str, str]] = ()) -> str:
     blocks = [
         f'<passage number="{n}" document="{_escape(p.document_title)}" '
-        f'section="{_escape(section_label(p))}" pages="{_pages(p)}">\n{_escape(p.text)}\n</passage>'
+        f'section="{_escape(section_label(p))}" pages="{_pages(p)}">\n'
+        f"{_bounded(p.text)}\n</passage>"
         for n, p in enumerate(passages, start=1)
     ]
     return _earlier(history) + (

@@ -10,21 +10,25 @@ metrics, including answers cut short by the browser.
 Events: stage, passages, token, safety, declined, refusal, error, done. Data is always one JSON object.
 """
 
+import inspect
 import json
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+import anyio
 from fastapi import APIRouter, Depends, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from starlette.types import Receive, Scope, Send
 
 from cradle.answer.claude import Answerer, AnswerFailed, AnswerStream, RefusalStream, get_answerer
 from cradle.answer.pricing import Usage
@@ -142,6 +146,35 @@ class Turn:
     usages: list[Usage] = field(default_factory=list)
 
 
+class AnswerResponse(StreamingResponse):
+    """The event stream, closed the moment the response ends, however it ends.
+
+    When the browser goes away Starlette cancels the task sending the body and abandons the generator.
+    Left alone it would be closed only when the garbage collector found it, and until then the model
+    keeps writing (and billing) and the person's answer slot stays taken. Closing it here runs the
+    generator's stopped branch at once: the model stream is closed, what was shown is saved, and the
+    slot is released. No worker thread is inside the generator by then (Starlette waits for the one
+    running next() before the cancel takes effect), and after a normal finish closing does nothing.
+    """
+
+    def __init__(self, frames: Generator[bytes], release: Callable[[], None], **kwargs: Any) -> None:
+        super().__init__(frames, **kwargs)
+        self._frames = frames
+        self._release = release
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):  # finish the cleanup even though the task is cancelled
+                if inspect.getgeneratorstate(self._frames) == inspect.GEN_CREATED:
+                    # Cancelled before the first frame: closing runs none of its code, so free the slot here.
+                    self._frames.close()
+                    self._release()
+                else:
+                    await run_in_threadpool(self._frames.close)  # the save is blocking work
+
+
 @router.post("/chat", response_model=None)
 def chat(
     body: ChatIn,
@@ -153,7 +186,7 @@ def chat(
     embedder: Embedder | None = Depends(get_embedder),
     answerer: Answerer | None = Depends(get_answerer),
     moderator: moderation.Moderator | None = Depends(get_moderator_dep),
-) -> StreamingResponse | JSONResponse:
+) -> AnswerResponse | JSONResponse:
     started = time.monotonic()
     if user.kind != "user":  # chat is for user accounts on the app host; admins never reach it
         return _refuse(404, "not_found", "Not found", request)
@@ -227,8 +260,9 @@ def chat(
             started=started,
             release=lambda: in_flight.release(key, ticket),
         )
-        response = StreamingResponse(
+        response = AnswerResponse(
             _stream(turn, sessions, embedder, answerer, moderator),
+            turn.release,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
         )
@@ -264,7 +298,7 @@ def _stream(
     embedder: Embedder,
     answerer: Answerer,
     moderator: moderation.Moderator | None,
-) -> Iterator[bytes]:
+) -> Generator[bytes]:
     settings = get_settings()
     record: dict[str, Any] = {"outcome": None, "content": "", "citations": [], "extra": {}}
     first_output: float | None = None
@@ -412,11 +446,17 @@ def _stream(
             },
         )
     except GeneratorExit:
-        # The browser stopped the answer (or went away). Keep what was shown, marked as stopped.
+        # The browser stopped the answer (or went away). Stop the model first, so it bills no further,
+        # then keep what was shown, marked as stopped.
         count_answer_usage()
         record["extra"]["stopped"] = True
         if record["outcome"] is None:  # cut off mid answer; a card already sent keeps its outcome
             record.update(outcome="error", content="".join(parts))
+        if live is not None:
+            try:
+                live.close()
+            except Exception:  # the save and the release below must still run
+                log.exception("chat.close_failed")
         raise
     except Exception:
         log.exception("chat.failed")

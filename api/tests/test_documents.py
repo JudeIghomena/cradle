@@ -103,6 +103,31 @@ def test_the_type_is_decided_by_content_not_name(api, db, settings, store, name,
     assert store.objects == {} and db.execute(select(Document)).first() is None
 
 
+@pytest.mark.parametrize(
+    ("name", "data", "says"),
+    [
+        ("label.pdf", b"Plain words, not a PDF at all.\n", "says PDF"),
+        ("LABEL.PDF", b"# Markdown pretending\n", "says PDF"),
+        ("notes.txt", PDF, "says text"),
+        ("notes.md", PDF, "says text"),
+    ],
+    ids=["text-named-pdf", "upper-case-pdf", "pdf-named-txt", "pdf-named-md"],
+)
+def test_a_name_that_disagrees_with_the_bytes_is_refused(api, db, settings, store, name, data, says):
+    # Grand Masters phase 2: a text file named .pdf used to be stored as text/plain.
+    _, headers = account(db, settings)
+    response = upload(api, headers, name, data)
+    assert response.status_code == 422 and says in response.json()["error"]
+    assert store.objects == {} and db.execute(select(Document)).first() is None
+
+
+@pytest.mark.parametrize(("name", "mime"), [("label", "application/pdf"), ("label.bin", "application/pdf")])
+def test_a_name_without_a_known_extension_is_decided_by_its_bytes(api, db, settings, name, mime):
+    _, headers = account(db, settings)
+    response = upload(api, headers, name, PDF)
+    assert response.status_code == 201 and response.json()["mime_type"] == mime
+
+
 def test_a_damaged_pdf_is_refused(api, db, settings):
     _, headers = account(db, settings)
     response = upload(api, headers, "broken.pdf", b"%PDF-1.7\n" + b"x" * 200)

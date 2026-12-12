@@ -33,6 +33,7 @@ class SessionClaims:
     user_id: uuid.UUID
     scope: Scope
     epoch: int
+    expires_at: datetime
 
 
 def issue_session(user_id: uuid.UUID, scope: Scope, epoch: int, settings: Settings) -> tuple[str, int]:
@@ -65,7 +66,8 @@ def read_session(token: str, settings: Settings) -> SessionClaims | None:
         return None
     if not isinstance(epoch, int) or isinstance(epoch, bool):
         return None
-    return SessionClaims(user_id=user_id, scope=claims["scope"], epoch=epoch)
+    expires_at = datetime.fromtimestamp(claims["exp"], UTC)
+    return SessionClaims(user_id=user_id, scope=claims["scope"], epoch=epoch, expires_at=expires_at)
 
 
 def set_session_cookie(response: Response, token: str, max_age: int) -> None:

@@ -81,6 +81,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - run: npm run check:build
       - name: Dependency audit (high and critical fail)
         run: npm audit --audit-level=high
       - name: Worker bundles for both environments
@@ -91,6 +92,9 @@ jobs:
 
   checks:
     name: Secrets and banned characters
+    permissions:
+      contents: read
+      pull-requests: read # gitleaks lists the pull request's commits
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -11,7 +11,8 @@
     "worker:dev": "wrangler dev",
     "worker:deploy": "wrangler deploy",
     "types": "wrangler types --strict-vars=false worker/worker-configuration.d.ts",
-    "lint": "oxlint --deny-warnings"
+    "lint": "oxlint --deny-warnings",
+    "check:build": "node scripts/check-build.mjs"
   },
   "dependencies": {
     "@fontsource-variable/hanken-grotesk": "^5.3.1",

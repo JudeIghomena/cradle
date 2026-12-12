@@ -1,13 +1,23 @@
 // React versions of the mockup helpers in design/mockups/ui.js. Each renders the same markup the mockup
 // produced, so the approved CSS applies unchanged.
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState, useSyncExternalStore } from "react";
 import { ICONS, type PandaMood, pandaSvg } from "./assets";
 
 /** <i data-lucide="name" data-size="18"> in the mockups. */
-export function Icon({ name, size = 18, stroke = 2 }: { name: string; size?: number; stroke?: number }) {
+export function Icon({
+  name,
+  size = 18,
+  stroke = 2,
+  className,
+}: {
+  name: string;
+  size?: number;
+  stroke?: number;
+  className?: string;
+}) {
   return (
     <svg
-      className={`lucide lucide-${name}`}
+      className={className ? `lucide lucide-${name} ${className}` : `lucide lucide-${name}`}
       width={size}
       height={size}
       viewBox="0 0 24 24"
@@ -40,9 +50,16 @@ function currentTheme(): "light" | "dark" {
   return document.documentElement.dataset.theme === "dark" ? "dark" : "light";
 }
 
+// Every switch on the page follows <html data-theme>, so the app bar and top bar switches stay in step.
+function onThemeChange(notify: () => void): () => void {
+  const observer = new MutationObserver(notify);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  return () => observer.disconnect();
+}
+
 /** The sky switch (sun and moon) from the mockups. theme.js has already applied the saved choice. */
 export function ThemeSwitch({ className = "sky-switch corner-switch" }: { className?: string }) {
-  const [theme, setTheme] = useState(currentTheme);
+  const theme = useSyncExternalStore(onThemeChange, currentTheme);
   const toggle = () => {
     const next = theme === "dark" ? "light" : "dark";
     document.documentElement.dataset.theme = next;
@@ -51,7 +68,6 @@ export function ThemeSwitch({ className = "sky-switch corner-switch" }: { classN
     } catch {
       // Private mode: the choice lasts for this page only.
     }
-    setTheme(next);
   };
   return (
     <button
@@ -156,4 +172,36 @@ export function SignInNotice({
       </div>
     </div>
   );
+}
+
+/** The collapsed panes saved for one app; anything unexpected in storage counts as none. */
+function savedPanes(storageKey: string): string[] {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
+    return Array.isArray(value) ? (value as string[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * A collapsible pane (data-toggle in the mockups): toggles a class such as "side-collapsed" on <body>
+ * and remembers the choice on this device.
+ */
+export function useCollapsed(cls: string, key: string): [boolean, () => void] {
+  const storageKey = `cradle-panes:${key}`;
+  const [collapsed, setCollapsed] = useState(() => savedPanes(storageKey).includes(cls));
+  // Before the first paint, so a remembered collapsed rail does not open wide and animate shut.
+  useLayoutEffect(() => {
+    document.body.classList.toggle(cls, collapsed);
+    // Other panes of the same app share this key: change only this one.
+    const others = savedPanes(storageKey).filter((c) => c !== cls);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(collapsed ? [...others, cls] : others));
+    } catch {
+      // Private mode: remembered for this page only.
+    }
+    return () => document.body.classList.remove(cls);
+  }, [cls, collapsed, storageKey]);
+  return [collapsed, () => setCollapsed((c) => !c)];
 }

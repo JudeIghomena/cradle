@@ -219,8 +219,8 @@ All routes are under `/api` and require a valid session unless marked public.
 |---|---|---|
 | GET /auth/google/start | public | Start Google sign in (scope set by the host) |
 | GET /auth/google/callback | public | Finish Google sign in, set the session cookie |
-| POST /auth/logout | user | Clear the session |
-| GET /auth/me | user | Current user and role |
+| POST /auth/signout | public, same origin | Clears the cookie; with a current token, bumps the session epoch so every session of the account ends |
+| GET /me | user | Current user: id, name, email, kind and session_expires_at (shown in the account card) |
 | GET /documents | user | Own and shared documents |
 | POST /documents | user | Upload (private) |
 | GET /documents/{id} | user | Status and metadata (owner or shared only) |
@@ -245,6 +245,7 @@ All routes are under `/api` and require a valid session unless marked public.
 - Design system: approved on 2026-12-12 as fourteen page mockups and a design system page (kept locally, outside the repo). The build ports that CSS and markup as is, with no component library or CSS framework, so there is nothing to theme and nothing to drift: olive palette, Source Serif 4 and Hanken Grotesk, Lucide icons as inline SVG, plain SVG charts. There must be no deviations from the approved design; any change needs Jude's approval first.
 - User app pages: sign in, chat (thread, composer, live work panel and source passage), new question, search, library, history.
 - Admin console pages: sign in, overview, users, questions, answer quality, library, activity log, person activity.
+- Routing and shells: signed in routing is client side, with no router library. `/` shows the home page and any other path shows Page not found inside the shell; a failed session check shows the server error page without the shell. The netops shell and its error page are lazy chunks, so netops.css never loads on the sign in page. The account card (popover on desktop, sheet on phones) shows the session end time and signs out every session. A collapsed rail is remembered in localStorage (`cradle-panes:*`), UI state only.
 - State: server state through a small fetch wrapper; the chat stream is read with `fetch` and a stream reader so the session cookie is sent.
 
 ## 9. Observability

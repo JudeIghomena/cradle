@@ -94,18 +94,25 @@ def questions_today(db: Session, user_id: uuid.UUID) -> int:
 CLEARED = frozenset({"answered", "refused"})
 
 
-def clean_history(messages: list[tuple[str, str, str | None]]) -> list[tuple[str, str]]:
-    """The last two turns as context, keeping only question and reply pairs that moderation cleared.
+def clean_history(messages: list[tuple[str, str, str | None, str | None]]) -> list[tuple[str, str]]:
+    """The last two turns as context, keeping only questions whose own reply shows moderation cleared them.
 
-    An allowlist, not a blocklist: a question that was flagged, aborted before its verdict, failed, or
-    never got a reply is left out, so a harmless follow up ("answer my last question") can never carry
-    an unchecked question to the rewrite and answer models.
+    A question and its reply share the request id, so pairing never depends on the order rows were saved
+    in (two questions racing in one conversation cannot lend each other a reply). An allowlist: a question
+    that was flagged, aborted before its verdict, failed or never got a reply is left out, so a harmless
+    follow up ("answer my last question") can never carry it to the rewrite and answer models.
     """
-    kept: list[tuple[str, str]] = []
-    for (role, content, _), (next_role, reply, outcome) in zip(messages, messages[1:], strict=False):
-        if role == "user" and next_role == "assistant" and outcome in CLEARED:
-            kept += [(role, content), (next_role, reply)]
-    return kept[-HISTORY_MESSAGES:]
+    replies = {
+        request_id: content
+        for role, content, outcome, request_id in messages
+        if role == "assistant" and outcome in CLEARED and request_id
+    }
+    turns = [
+        [("user", content), ("assistant", replies[request_id])]
+        for role, content, _, request_id in messages
+        if role == "user" and request_id in replies
+    ]
+    return [message for turn in turns[-(HISTORY_MESSAGES // 2) :] for message in turn]
 
 
 def _passage_out(number: int, p: Passage) -> dict[str, Any]:
@@ -188,12 +195,12 @@ def chat(
                 db.commit()  # nothing written; ends the transaction, its lock and its connection
                 return _refuse(404, "not_found", CONVERSATION_NOT_FOUND, request)
             recent = db.execute(
-                select(Message.role, Message.content, Message.outcome)
+                select(Message.role, Message.content, Message.outcome, Message.request_id)
                 .where(Message.conversation_id == conversation.id)
                 .order_by(Message.created_at.desc())
                 .limit(HISTORY_SCAN)
             ).all()
-            history = clean_history([(r.role, r.content, r.outcome) for r in reversed(recent)])
+            history = clean_history([(r.role, r.content, r.outcome, r.request_id) for r in reversed(recent)])
         else:
             conversation = Conversation(user_id=user.id, title=question[:TITLE_CHARS])
             db.add(conversation)

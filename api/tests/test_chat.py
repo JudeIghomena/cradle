@@ -479,27 +479,28 @@ def test_a_follow_up_never_carries_a_blocked_question_to_the_models(rig, ana, db
 
 def test_clean_history_drops_blocked_turns_and_keeps_two_clean_ones():
     msgs = [
-        ("user", "q1", None),
-        ("assistant", "a1", "answered"),
-        ("user", "bad", None),
-        ("assistant", "card", "flagged"),
-        ("user", "q2", None),
-        ("assistant", "a2", "answered"),
-        ("user", "q3", None),
-        ("assistant", "a3", "refused"),
+        ("user", "q1", None, "r1"),
+        ("assistant", "a1", "answered", "r1"),
+        ("user", "bad", None, "r2"),
+        ("assistant", "card", "flagged", "r2"),
+        ("user", "q2", None, "r3"),
+        ("assistant", "a2", "answered", "r3"),
+        ("user", "q3", None, "r4"),
+        ("assistant", "a3", "refused", "r4"),
     ]
-    assert routes.clean_history(msgs) == [
-        ("user", "q2"),
-        ("assistant", "a2"),
-        ("user", "q3"),
-        ("assistant", "a3"),
+    assert [text for _, text in routes.clean_history(msgs)] == ["q2", "a2", "q3", "a3"]
+    assert [text for _, text in routes.clean_history(msgs[:6])] == ["q1", "a1", "q2", "a2"]
+
+
+def test_racing_questions_cannot_borrow_each_others_reply():
+    # B asked first, A (flagged) asked while B ran, B's refusal saved before A's card.
+    msgs = [
+        ("user", "clean B", None, "rb"),
+        ("user", "blocked A", None, "ra"),
+        ("assistant", "refusal B", "refused", "rb"),
+        ("assistant", "card A", "flagged", "ra"),
     ]
-    assert routes.clean_history(msgs[:6]) == [
-        ("user", "q1"),
-        ("assistant", "a1"),
-        ("user", "q2"),
-        ("assistant", "a2"),
-    ]
+    assert routes.clean_history(msgs) == [("user", "clean B"), ("assistant", "refusal B")]
 
 
 def test_a_disconnect_as_a_card_is_sent_keeps_its_outcome(rig, ana, db):
@@ -519,10 +520,14 @@ def test_a_disconnect_as_a_card_is_sent_keeps_its_outcome(rig, ana, db):
 
 @pytest.mark.parametrize("ending", ["no reply", "error", "flagged"])
 def test_only_turns_moderation_cleared_enter_the_history(ending):
-    msgs = [("user", "q1", None), ("assistant", "a1", "answered"), ("user", "blocked?", None)]
+    msgs = [
+        ("user", "q1", None, "r1"),
+        ("assistant", "a1", "answered", "r1"),
+        ("user", "blocked?", None, "r2"),
+    ]
     if ending != "no reply":
-        msgs.append(("assistant", "partial", ending))
-    msgs += [("user", "q2", None), ("assistant", "a2", "refused")]
+        msgs.append(("assistant", "partial", ending, "r2"))
+    msgs += [("user", "q2", None, "r3"), ("assistant", "a2", "refused", "r3")]
     texts = [text for _, text in routes.clean_history(msgs)]
     assert texts == ["q1", "a1", "q2", "a2"] and "blocked?" not in texts
 

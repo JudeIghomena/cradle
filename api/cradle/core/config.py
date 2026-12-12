@@ -48,7 +48,9 @@ class Settings(BaseSettings):
     embed_model: str = "voyage-4"
     # Retrieval relevance floor: the best vector match must reach this cosine similarity, or the keyword
     # leg must match, or Cradle refuses without calling the model. Provisional; tuned on the eval set (2.8).
-    retrieval_min_similarity: float = Field(default=0.35, ge=0, le=1)
+    # Tuned on the eval set (2026-12-12, voyage-4): real questions bottom out at 0.565, unrelated ones top out
+    # at 0.447 (a drug none of the labels cover). 0.50 sits in the gap.
+    retrieval_min_similarity: float = Field(default=0.50, ge=0, le=1)
     # Answering (Claude). Opus writes answers; Sonnet rewrites follow ups into standalone search queries.
     anthropic_api_key: SecretStr | None = None
     answer_model: str = "claude-opus-5-5"

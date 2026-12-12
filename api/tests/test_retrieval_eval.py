@@ -21,13 +21,13 @@ def real_vectors_or_skip() -> None:
 
 def test_retrieval_quality_meets_the_minimums(db):
     real_vectors_or_skip()
-    report = retrieval.run(db, retrieval.seed(db))
     floor = get_settings().retrieval_min_similarity
+    report = retrieval.run(db, retrieval.seed(db), floors=sorted({*retrieval.FLOORS, floor}))
     text = retrieval.render(report, floor)
     print("\n" + text)
     assert report.hit_rate >= retrieval.MIN_HIT_RATE, text
     assert report.mrr >= retrieval.MIN_MRR, text
-    kept, refused = retrieval.run(db, retrieval.seed(db), floors=(floor,)).floors[floor]
+    kept, refused = report.floors[floor]
     assert kept >= retrieval.MIN_IN_SCOPE_KEPT, text
     assert refused >= retrieval.MIN_OUT_OF_SCOPE_REFUSED, text
 

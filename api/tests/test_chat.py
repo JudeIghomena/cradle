@@ -132,7 +132,7 @@ def test_an_answer_streams_every_event_in_order_and_is_stored_with_metrics(rig, 
 
 def test_a_follow_up_joins_the_conversation_and_is_rewritten_with_its_history(rig, ana, db):
     first = events(rig.ask(ana[1]))[-1][1]
-    rig.script.create_result = message(model="claude-sonnet-5-5", text="warfarin INR target in pregnancy")
+    rig.script.create_result = message(model="claude-sonnet-5-5", text="warfarin pregnancy")
     second = events(rig.ask(ana[1], "And in pregnancy?", conversation_id=first["conversation_id"]))[-1][1]
     assert second["conversation_id"] == first["conversation_id"]
     rewrite = rig.script.creates[-1]["messages"][0]["content"]

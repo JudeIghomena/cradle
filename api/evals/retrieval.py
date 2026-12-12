@@ -34,9 +34,10 @@ VECTORS = ROOT / "retrieval" / "vectors.json.gz"
 HIT_AT = 5
 FLOORS = (0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6)
 
-# CI fails below these. Set from the first Voyage run with headroom for small changes (see Implementation.md).
-MIN_HIT_RATE = 0.85
-MIN_MRR = 0.65
+# CI fails below these. First Voyage run (2026-12-12, voyage-4): hit rate 1.000, MRR 0.803. The minimums
+# leave room for two misses, not for a real regression.
+MIN_HIT_RATE = 0.92
+MIN_MRR = 0.75
 MIN_OUT_OF_SCOPE_REFUSED = 1.0
 MIN_IN_SCOPE_KEPT = 1.0
 

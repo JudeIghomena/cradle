@@ -1,0 +1,338 @@
+"""2.7 POST /api/chat: the full event stream, storage with metrics, limits, and who can use what.
+
+Real Postgres and real label passages; the embedder, moderation and Claude are scripted fakes.
+"""
+
+import json
+import time
+import uuid
+from contextlib import nullcontext
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from cradle.answer.claude import get_answerer
+from cradle.chat import routes
+from cradle.chat.routes import Turn, get_chat_sessions, get_moderator_dep
+from cradle.core.throttle import SlidingWindow
+from cradle.embeddings.client import get_embedder
+from cradle.guardrails.moderation import ModerationUnavailable
+from cradle.models import Conversation, Message
+from tests.conftest import make_app
+from tests.fakes import FakeEmbedder
+from tests.test_answer import Script, api_error, message
+from tests.test_documents import account
+from tests.test_retrieval import add_document
+
+QUESTION = "What is the INR target range for warfarin?"
+
+
+class FakeModerator:
+    def __init__(self, flagged: set[str] | None = None, error: bool = False):
+        self.flagged = flagged or set()
+        self.error = error
+        self.seen: list[str] = []
+
+    def flagged_categories(self, text: str) -> set[str]:
+        self.seen.append(text)
+        if self.error:
+            raise ModerationUnavailable("down")
+        return self.flagged
+
+
+class Rig:
+    def __init__(self, db):
+        self.db = db
+        self.script = Script(["The target INR is 2.0 to 3.0 [1]", " for most indications [2][9]."])
+        self.script.create_result = message(model="claude-sonnet-5-5", text="use in animals", inp=50, out=4)
+        self.moderator = FakeModerator()
+        self.answerer = self.script.answerer()
+        self.app = make_app(db)
+        self.app.dependency_overrides[get_chat_sessions] = lambda: lambda: nullcontext(db)
+        self.app.dependency_overrides[get_embedder] = lambda: FakeEmbedder()
+        self.app.dependency_overrides[get_answerer] = lambda: self.answerer
+        self.app.dependency_overrides[get_moderator_dep] = lambda: self.moderator
+        self.client = TestClient(self.app)
+
+    def ask(self, headers, question=QUESTION, **body):
+        return self.client.post("/api/chat", headers=headers, json={"question": question, **body})
+
+
+def events(response) -> list[tuple[str, dict]]:
+    assert response.status_code == 200, response.text
+    assert response.headers["content-type"].startswith("text/event-stream")
+    out = []
+    for block in response.text.strip().split("\n\n"):
+        name_line, data_line = block.split("\n")
+        out.append((name_line.removeprefix("event: "), json.loads(data_line.removeprefix("data: "))))
+    return out
+
+
+def names(stream) -> list[str]:
+    return [name for name, _ in stream]
+
+
+def stored(db, conversation_id) -> list[Message]:
+    return list(
+        db.execute(
+            select(Message)
+            .where(Message.conversation_id == uuid.UUID(conversation_id))
+            .order_by(Message.created_at)
+        ).scalars()
+    )
+
+
+@pytest.fixture
+def rig(db):
+    return Rig(db)
+
+
+@pytest.fixture
+def ana(db, settings):
+    user, headers = account(db, settings)
+    add_document(db, user, "warfarin")
+    return user, headers
+
+
+# The happy path
+
+
+def test_an_answer_streams_every_event_in_order_and_is_stored_with_metrics(rig, ana, db):
+    stream = events(rig.ask(ana[1]))
+    assert names(stream)[:4] == ["stage", "stage", "passages", "stage"]
+    assert [d["stage"] for n, d in stream if n == "stage"] == ["checking", "searching", "reading"]
+    assert set(names(stream)[4:-1]) == {"token"} and names(stream)[-1] == "done"
+
+    passages = stream[2][1]["passages"]
+    assert passages and passages[0]["number"] == 1 and passages[0]["document_title"] == "Warfarin"
+    text = "".join(d["text"] for n, d in stream if n == "token")
+    assert text == "The target INR is 2.0 to 3.0 [1] for most indications [2]."
+
+    done = stream[-1][1]
+    assert done["outcome"] == "answered"
+    assert [c["number"] for c in done["citations"]] == [1, 2]
+    metrics = done["metrics"]
+    assert metrics["passages"] == len(passages)
+    assert metrics["input_tokens"] == 1000 and metrics["output_tokens"] == 200
+    assert metrics["cost_usd"] == pytest.approx((1000 * 4 + 200 * 20) / 1_000_000)
+    assert metrics["latency_ms"] >= metrics["ttft_ms"] >= 0 and metrics["moderation"] == "allowed"
+    assert metrics["model"] == "claude-opus-5-5" and metrics["prompt_version"] == "answer-v1"
+
+    question, answer = stored(db, done["conversation_id"])
+    assert (question.role, question.content) == ("user", QUESTION)
+    assert answer.role == "assistant" and str(answer.id) == done["message_id"]
+    assert answer.outcome == "answered" and answer.content == text
+    assert answer.citations == done["citations"] and answer.metrics == metrics
+    assert answer.request_id and answer.request_id == question.request_id
+    conversation = db.get(Conversation, uuid.UUID(done["conversation_id"]))
+    assert conversation.user_id == ana[0].id and conversation.title == QUESTION
+    assert rig.moderator.seen == [QUESTION]
+
+
+def test_a_follow_up_joins_the_conversation_and_is_rewritten_with_its_history(rig, ana, db):
+    first = events(rig.ask(ana[1]))[-1][1]
+    rig.script.create_result = message(model="claude-sonnet-5-5", text="warfarin INR target in pregnancy")
+    second = events(rig.ask(ana[1], "And in pregnancy?", conversation_id=first["conversation_id"]))[-1][1]
+    assert second["conversation_id"] == first["conversation_id"]
+    rewrite = rig.script.creates[-1]["messages"][0]["content"]
+    assert QUESTION in rewrite and "The target INR is 2.0 to 3.0 [1]" in rewrite
+    assert second["metrics"]["input_tokens"] == 1000 + 1000  # rewrite usage counted with the answer
+    assert len(stored(db, first["conversation_id"])) == 4
+
+
+# Outcomes that do not run the answer model
+
+
+def test_a_question_the_documents_do_not_cover_gets_the_refusal(rig, ana, db):
+    stream = events(rig.ask(ana[1], "Who painted the Mona Lisa?"))
+    assert names(stream) == ["stage", "stage", "refusal", "done"]
+    assert stream[2][1] == {
+        "title": "Not in your documents",
+        "body": "None of your 1 document cover use in animals, so Cradle won't guess. "
+        "Add a document that covers it, or try one of these.",
+    }
+    assert rig.script.requests == []
+    done = stream[-1][1]
+    assert done["outcome"] == "refused" and done["citations"] == []
+    assert done["metrics"]["cost_usd"] == pytest.approx((50 * 2 + 4 * 10) / 1_000_000)
+    assert stored(db, done["conversation_id"])[1].outcome == "refused"
+
+
+@pytest.mark.parametrize(
+    ("flagged", "event", "title"),
+    [
+        ({"self-harm/intent"}, "safety", "You don't have to go through this alone"),
+        ({"violence"}, "declined", "Cradle can't help with that"),
+    ],
+)
+def test_a_flagged_question_gets_its_card_and_never_reaches_the_model(rig, ana, db, flagged, event, title):
+    rig.moderator.flagged = flagged
+    stream = events(rig.ask(ana[1]))
+    assert names(stream) == ["stage", "stage", event, "done"]
+    assert stream[2][1]["title"] == title
+    assert rig.script.requests == []
+    done = stream[-1][1]
+    assert done["outcome"] == "flagged" and done["metrics"]["moderation"] == event
+    answer = stored(db, done["conversation_id"])[1]
+    assert answer.outcome == "flagged" and title in answer.content
+
+
+def test_the_safety_card_lists_the_crisis_lines(rig, ana):
+    rig.moderator.flagged = {"self-harm"}
+    card = events(rig.ask(ana[1]))[2][1]
+    assert card["lines"] == ["Call or text 988", "Text HOME to 741741", "Outside the US: findahelpline.com"]
+
+
+def test_when_moderation_is_down_the_question_is_answered_and_marked_unchecked(rig, ana):
+    rig.moderator.error = True
+    done = events(rig.ask(ana[1]))[-1][1]
+    assert done["outcome"] == "answered" and done["metrics"]["moderation"] == "unchecked"
+
+
+# Failures
+
+
+def test_a_model_failure_sends_an_error_event_and_is_stored_as_an_error(rig, ana, db):
+    rig.script.error = api_error(529)
+    stream = events(rig.ask(ana[1]))
+    assert names(stream)[-2:] == ["error", "done"]
+    assert stream[-2][1] == {
+        "code": "answer_failed",
+        "message": "Cradle could not finish this answer. Try again.",
+    }
+    done = stream[-1][1]
+    assert done["outcome"] == "error" and done["metrics"]["error"] == "answer_failed"
+    assert stored(db, done["conversation_id"])[1].outcome == "error"
+
+
+def test_an_unexpected_failure_says_try_again_and_leaks_nothing(rig, ana, db, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("database password is hunter2")
+
+    monkeypatch.setattr(routes, "retrieve", broken)
+    stream = events(rig.ask(ana[1]))
+    assert names(stream) == ["stage", "stage", "error"]
+    assert "hunter2" not in json.dumps(stream)
+    conversation = db.execute(select(Conversation).where(Conversation.user_id == ana[0].id)).scalars().first()
+    assert stored(db, str(conversation.id))[1].outcome == "error"
+
+
+def test_an_answer_stopped_by_the_browser_keeps_what_was_shown(rig, ana, db):
+    conversation = Conversation(user_id=ana[0].id, title="q")
+    db.add(conversation)
+    db.flush()
+    turn = Turn(
+        user=ana[0],
+        question=QUESTION,
+        conversation_id=conversation.id,
+        document_ids=None,
+        history=[],
+        request_id="req-stop",
+        started=time.monotonic(),
+    )
+    stream = routes._stream(turn, lambda: nullcontext(db), FakeEmbedder(), rig.answerer, rig.moderator)
+    for chunk in stream:
+        if chunk.startswith(b"event: token"):
+            break
+    stream.close()
+    (answer,) = stored(db, str(conversation.id))
+    assert answer.outcome == "error" and answer.metrics["stopped"] is True
+    assert answer.content == "The target INR is 2.0 to 3.0 [1]"
+
+
+# Limits and access
+
+
+def test_the_per_minute_limit_refuses_before_any_work(rig, ana, db):
+    rig.app.state.chat_throttle = SlidingWindow(2, 60)
+    assert rig.ask(ana[1]).status_code == 200
+    assert rig.ask(ana[1]).status_code == 200
+    third = rig.ask(ana[1])
+    assert third.status_code == 429 and third.json()["code"] == "rate_limited"
+    assert len(rig.script.requests) == 2
+
+
+def test_another_user_has_their_own_per_minute_allowance(rig, ana, db, settings):
+    rig.app.state.chat_throttle = SlidingWindow(1, 60)
+    _, ben = account(db, settings)
+    assert rig.ask(ana[1]).status_code == 200
+    assert rig.ask(ben).status_code == 200
+
+
+def test_the_daily_question_limit_counts_todays_questions(rig, ana, db):
+    ana[0].daily_question_limit = 2
+    db.flush()
+    assert rig.ask(ana[1]).status_code == 200
+    assert rig.ask(ana[1], "And in pregnancy?").status_code == 200
+    third = rig.ask(ana[1], "And in children?")
+    assert third.status_code == 429 and third.json()["code"] == "daily_limit"
+    assert "midnight UTC" in third.json()["error"]
+    assert db.execute(select(Message).where(Message.content == "And in children?")).first() is None
+
+
+def test_yesterdays_questions_do_not_count(rig, ana, db):
+    ana[0].daily_question_limit = 1
+    old = Conversation(user_id=ana[0].id, title="old")
+    db.add(old)
+    db.flush()
+    db.add(Message(conversation_id=old.id, role="user", content="old", created_at=_yesterday()))
+    db.flush()
+    assert rig.ask(ana[1]).status_code == 200
+
+
+def test_the_default_cap_applies_when_no_personal_limit_is_set(rig, ana, settings, monkeypatch):
+    monkeypatch.setattr(settings, "daily_question_cap", 0)
+    response = rig.ask(ana[1])
+    assert response.status_code == 429 and response.json()["code"] == "daily_limit"
+
+
+def test_someone_elses_conversation_is_not_found(rig, ana, db, settings):
+    done = events(rig.ask(ana[1]))[-1][1]
+    _, ben = account(db, settings)
+    response = rig.ask(ben, "Show me", conversation_id=done["conversation_id"])
+    assert response.status_code == 404 and response.json()["code"] == "not_found"
+    assert len(stored(db, done["conversation_id"])) == 2
+
+
+def test_picking_someone_elses_document_answers_from_nothing(rig, ana, db, settings):
+    ben, ben_headers = account(db, settings)
+    stream = events(rig.ask(ben_headers, document_ids=[str(add_document(db, ana[0], "metformin").id)]))
+    assert names(stream)[-2:] == ["refusal", "done"]
+    assert "None of your 0 documents" in stream[-2][1]["body"]
+    assert rig.script.requests == []
+
+
+def test_signing_in_is_required(rig):
+    from tests.conftest_env import edge_headers
+
+    response = rig.client.post("/api/chat", headers=edge_headers(origin=True), json={"question": QUESTION})
+    assert response.status_code == 401
+
+
+def test_admin_accounts_cannot_chat_on_the_admin_host(rig, db, settings):
+    _, admin = account(db, settings, kind="admin", email="ops-ada@cradlenest.app")
+    assert rig.ask(admin).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{"question": ""}, {"question": "x" * 2001}, {"question": "ok", "document_ids": ["not-a-uuid"]}, {}],
+)
+def test_bad_requests_are_refused_without_storing_anything(rig, ana, db, body):
+    response = rig.client.post("/api/chat", headers=ana[1], json=body)
+    assert response.status_code == 422
+    assert db.execute(select(Message)).first() is None
+
+
+def test_answering_not_set_up_is_a_clear_503(rig, ana, db):
+    rig.app.dependency_overrides[get_answerer] = lambda: None
+    response = rig.ask(ana[1])
+    assert response.status_code == 503 and response.json()["code"] == "not_configured"
+    assert db.execute(select(Message)).first() is None
+
+
+def _yesterday():
+    from datetime import UTC, datetime, timedelta
+
+    return datetime.now(UTC) - timedelta(days=1, hours=1)

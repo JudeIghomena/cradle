@@ -31,6 +31,7 @@ class Settings(BaseSettings):
     admin_emails: Annotated[frozenset[str], NoDecode] = frozenset()
     signup_mode: Literal["open", "invite"] = "open"
     daily_question_cap: int = Field(default=50, ge=0, le=10_000)
+    chat_per_minute: int = Field(default=30, ge=1, le=1000)
 
     user_session_hours: int = 2  # same as admins (Jude, 2026-12-12)
     admin_session_hours: int = 2

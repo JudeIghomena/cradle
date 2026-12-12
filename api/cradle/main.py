@@ -11,6 +11,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from cradle.admin import router as admin_router
 from cradle.auth.routes import router as auth_router
+from cradle.chat.routes import router as chat_router
 from cradle.core.config import get_settings
 from cradle.core.db import get_engine
 from cradle.core.edge import (
@@ -56,8 +57,10 @@ def create_app() -> FastAPI:
     configure_logging()
     app = FastAPI(title="Cradle API", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.auth_throttle = SlidingWindow(get_settings().auth_attempts_per_window, 15 * 60)
+    app.state.chat_throttle = SlidingWindow(get_settings().chat_per_minute, 60)
     app.include_router(auth_router)
     app.include_router(documents_router)
+    app.include_router(chat_router)
     app.include_router(admin_router)
 
     @app.middleware("http")

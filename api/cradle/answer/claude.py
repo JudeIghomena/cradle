@@ -182,7 +182,9 @@ class RefusalStream:
     """Same interface as AnswerStream for a question the documents do not cover. No answer call."""
 
     def __init__(self, document_count: int, topic: str, usage: Usage, cost_usd: float):
-        self._text = f"{REFUSAL_TITLE}\n{refusal_body(document_count, topic)}"
+        self.title = REFUSAL_TITLE
+        self.body = refusal_body(document_count, topic)
+        self._text = f"{self.title}\n{self.body}"
         self.result = AnswerResult(
             text=self._text,
             citations=[],

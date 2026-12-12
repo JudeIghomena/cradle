@@ -15,6 +15,7 @@ from fastapi import Depends
 from sqlalchemy import delete
 from sqlalchemy.orm import Session
 
+from cradle.core.config import get_settings
 from cradle.core.db import session_factory
 from cradle.core.logging import log
 from cradle.embeddings.client import Embedder, EmbeddingError, get_embedder, passage_text
@@ -24,6 +25,7 @@ from cradle.models import Chunk, Document
 from cradle.storage import ObjectStore, get_store
 
 NO_TEXT = "No text could be read from this file. Scanned PDFs are not supported yet."
+TOO_LONG = "This document is too long to search ({limit} passages at most). Split it into smaller files."
 NOT_SET_UP = "Processing is not set up yet. Delete the file and add it again later."
 EMBED_FAILED = "The search index could not be built. Delete the file and add it again."
 FAILED = "This file could not be processed. Delete it and add it again."
@@ -66,6 +68,9 @@ class Ingestor:
         drafts = chunk_document(lines_for(self.store.get(doc.r2_key), doc.mime_type))
         if not drafts:
             raise _Refused(NO_TEXT)
+        limit = get_settings().chunks_per_document
+        if len(drafts) > limit:  # bounds the paid embedding calls and storage one upload can cause
+            raise _Refused(TOO_LONG.format(limit=limit))
         vectors = self.embedder.embed_documents([passage_text(d.section, d.heading, d.text) for d in drafts])
         db.execute(delete(Chunk).where(Chunk.document_id == doc.id))  # a rerun replaces, never duplicates
         db.add_all(

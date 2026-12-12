@@ -169,6 +169,23 @@ describe("proxy", () => {
   });
 });
 
+describe("request size", () => {
+  it("refuses a body declared larger than an upload can be, without calling the API", async () => {
+    const calls = mockApi();
+    const big = { method: "POST", headers: { "Content-Length": String(22 * 1024 * 1024) }, body: "x" };
+    const response = await call("https://app.test/api/documents", big);
+    expect(response.status).toBe(413);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("lets a normal upload through", async () => {
+    const calls = mockApi();
+    const response = await call("https://app.test/api/documents", { method: "POST" });
+    expect(response.status).toBe(200);
+    expect(calls).toHaveLength(1);
+  });
+});
+
 describe("rate limit", () => {
   it("keys the limit by host scope and client IP, and answers 429 when exceeded", async () => {
     const calls = mockApi();

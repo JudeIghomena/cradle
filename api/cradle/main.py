@@ -23,7 +23,7 @@ from cradle.core.edge import (
     scope_for_host,
 )
 from cradle.core.logging import configure_logging, log
-from cradle.core.throttle import SlidingWindow
+from cradle.core.throttle import InFlight, SlidingWindow
 from cradle.documents.routes import router as documents_router  # also adds the admin document routes
 
 PUBLIC_PATHS = frozenset({"/healthz"})
@@ -58,6 +58,8 @@ def create_app() -> FastAPI:
     app = FastAPI(title="Cradle API", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.auth_throttle = SlidingWindow(get_settings().auth_attempts_per_window, 15 * 60)
     app.state.chat_throttle = SlidingWindow(get_settings().chat_per_minute, 60)
+    app.state.chat_in_flight = InFlight(get_settings().chat_concurrent)
+    app.state.upload_throttle = SlidingWindow(get_settings().uploads_per_hour, 60 * 60)
     app.include_router(auth_router)
     app.include_router(documents_router)
     app.include_router(chat_router)

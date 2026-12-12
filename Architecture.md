@@ -116,7 +116,7 @@ sequenceDiagram
   participant C as Claude
 
   B->>API: POST /api/chat (question, conversation id)
-  API-->>B: event stage = checking
+  API-->>B: event stage = checking (with the conversation id)
   par safety check
     API->>M: moderate question
   and retrieval
@@ -131,7 +131,7 @@ sequenceDiagram
     API-->>B: event refusal, done (no model call)
   else
     API-->>B: event passages (for the work panel)
-    API->>C: system prompt + passages + question (streamed)
+    API->>C: system prompt + last 2 turns + passages + question (streamed)
     C-->>API: tokens
     API-->>B: event token (sanitized)
     API->>API: validate citations, compute metrics
@@ -184,7 +184,7 @@ Drug labels have a strong, numbered structure (1 Indications and usage, 2 Dosage
 ### 5.5 Prompt and context management
 - System prompt is fixed and versioned in code: answer only from the supplied passages, cite every claim with the passage number, say plainly when the passages do not answer, never give personal medical advice, and the strict writing rules (no em dashes, no markdown symbols).
 - Passages are placed in the user turn, each wrapped in a tag with its number, document, section and page, and marked as untrusted reference text. Text inside a passage is never treated as an instruction.
-- Context budget: system prompt about 1k tokens, up to 6 passages of about 800 tokens, the question, and the last 2 turns of the conversation trimmed to fit. Total stays under about 8k input tokens to keep cost and latency low.
+- Context budget: system prompt about 1k tokens, up to 6 passages of about 800 tokens, the question, and the last 2 turns of the conversation (each trimmed to 1,500 characters, escaped, marked untrusted, old citation numbers removed). Total stays under about 8k input tokens to keep cost and latency low.
 - Follow ups: when a conversation has history, Claude Sonnet 5.5 rewrites the latest question into a standalone search query before retrieval. Without this, "what about children?" retrieves nothing useful. The same model names the topic for the refusal card.
 - Answers: Claude Opus 5.5 at low effort, streamed, with server side refusal fallbacks. Cost per message is computed from token usage at the serving model's price.
 
@@ -227,7 +227,7 @@ All routes are under `/api` and require a valid session unless marked public.
 | GET /documents/{id} | user | Status and metadata (owner or shared only) |
 | DELETE /documents/{id} | user | Delete own document |
 | GET /documents/{id}/passages/{chunk_id} | user | Source passage for the viewer |
-| POST /chat | user | Ask; returns server sent events: stage, passages, token, safety, declined, refusal, error, done |
+| POST /chat | user | Ask; returns server sent events: stage (the first carries the conversation id), passages, token, safety, declined, refusal, error, done. Refused before streaming with 429 `rate_limited`, `busy` (two answers already running) or `daily_limit` |
 | GET /conversations | user | Own history |
 | GET /conversations/{id} | user | Own conversation with messages |
 | GET /admin/overview | admin | Today's numbers |
@@ -273,6 +273,8 @@ Names only. Values live in Railway and Cloudflare secrets and in a local `.env` 
 | ANSWER_MODEL, REWRITE_MODEL, EMBED_MODEL | API | Model names, changeable without code changes (defaults claude-opus-5-5, claude-sonnet-5-5, voyage-4) |
 | RETRIEVAL_MIN_SIMILARITY | API | Relevance floor (default 0.50, tuned on the eval set) |
 | CHAT_PER_MINUTE | API | Questions per minute per user (default 30) |
+| CHAT_CONCURRENT | API | Answers streaming at once per user (default 2) |
+| UPLOADS_PER_HOUR, DOCUMENTS_PER_USER, CHUNKS_PER_DOCUMENT | API | Upload limits (defaults 10, 50, 2,000) |
 | API_ORIGIN | Worker | Railway URL for the proxy |
 | APP_HOST, ADMIN_HOST | Worker, API | The two public hostnames; used for routing, cookie issuing and Google redirect addresses |
 | GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET | API | Google OpenID Connect client |

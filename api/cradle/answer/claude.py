@@ -28,6 +28,7 @@ REWRITE_MAX_TOKENS = 300
 TOPIC_MAX_TOKENS = 300
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 HISTORY_TURNS = 6
+ANSWER_HISTORY_MESSAGES = 4  # the last two turns, as context for what the question refers to
 HISTORY_CHARS = 1500
 REWRITE_PROMPT = (
     "Rewrite the person's latest question as one standalone search query for their documents, using "
@@ -50,11 +51,12 @@ TOPIC_PROMPT = (
 
 
 def refusal_body(document_count: int, topic: str = FALLBACK_TOPIC) -> str:
-    noun = "document" if document_count == 1 else "documents"
-    return (
-        f"None of your {document_count} {noun} cover {topic}, so Cradle won't guess. "
-        "Add a document that covers it, or try one of these."
+    covered = (
+        f"Your document doesn't cover {topic}"
+        if document_count == 1
+        else f"None of your {document_count} documents cover {topic}"
     )
+    return f"{covered}, so Cradle won't guess. Add a document that covers it, or try one of these."
 
 
 def clean_topic(text: str) -> str | None:
@@ -105,6 +107,9 @@ class ModelStream(Protocol):
 
     def get_final_message(self) -> Any: ...
 
+    @property
+    def current_message_snapshot(self) -> Any: ...
+
 
 StreamOpener = Callable[[dict[str, Any]], AbstractContextManager[ModelStream]]
 
@@ -146,13 +151,24 @@ class AnswerStream:
         self._request = request
         self._passages = passages
         self._model = model
+        self._live: ModelStream | None = None
         self.result: AnswerResult | None = None
+
+    def usage_so_far(self) -> Usage | None:
+        """Tokens of an answer that failed or was stopped before its final message, so cost is not lost."""
+        if self.result is not None:
+            return self.result.usage
+        try:
+            return _usage(self._live.current_message_snapshot) if self._live is not None else None
+        except Exception:  # no message_start yet, or a stream without a snapshot
+            return None
 
     def __iter__(self) -> Iterator[str]:
         sanitizer = StreamSanitizer(len(self._passages))
         parts: list[str] = []
         try:
             with self._open(self._request) as stream:
+                self._live = stream
                 for piece in stream.text_stream:
                     clean = sanitizer.feed(piece)
                     if clean:
@@ -208,7 +224,11 @@ class Answerer:
         self.rewrite_model = rewrite_model
 
     def answer(
-        self, question: str, retrieval: Retrieval, document_count: int
+        self,
+        question: str,
+        retrieval: Retrieval,
+        document_count: int,
+        history: Sequence[tuple[str, str]] = (),
     ) -> "AnswerStream | RefusalStream":
         """Stream an answer, or the refusal when retrieval found nothing relevant (no answer call then)."""
         if not retrieval.relevant or not retrieval.passages:
@@ -221,7 +241,9 @@ class Answerer:
             "max_tokens": ANSWER_MAX_TOKENS,
             # Fixed system prompt first, marked for caching (a no-op while it is under the model's minimum).
             "system": [{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
-            "messages": [{"role": "user", "content": user_turn(question, passages)}],
+            "messages": [
+                {"role": "user", "content": user_turn(question, passages, history[-ANSWER_HISTORY_MESSAGES:])}
+            ],
             "output_config": {"effort": "low"},
             "betas": [FALLBACK_BETA],
             "fallbacks": "default",

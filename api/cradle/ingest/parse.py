@@ -19,7 +19,8 @@ _DEBRIS = re.compile(r"^[\d\s*]*$")
 
 
 def _clean(raw: str) -> str:
-    return _SPACES.sub(" ", raw).strip()
+    # NUL is dropped: some PDFs extract it, and Postgres text cannot store it.
+    return _SPACES.sub(" ", raw.replace("\x00", "")).strip()
 
 
 def pdf_lines(data: bytes) -> list[Line]:

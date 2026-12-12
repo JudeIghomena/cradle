@@ -1,9 +1,11 @@
 """POST /api/chat: one question in, server sent events out (Architecture.md section 3.3).
 
-Checks that can fail fast (sign in, per minute rate, daily question cap, conversation ownership, services
-configured) run before the stream opens and return a normal JSON error. Inside the stream the safety check
-runs alongside retrieval; the answer model runs only once both are done and the question is allowed.
-Every question and every outcome is stored with its metrics, including answers cut short by the browser.
+Checks that can fail fast (sign in, per minute rate, answers already running, daily question cap,
+conversation ownership, services configured) run before the stream opens and return a normal JSON error.
+Inside the stream the safety check runs alongside retrieval; the answer model runs only once both are done
+and the question is allowed. Database connections are held only for short steps (the checks, retrieval,
+the final save), never while a provider is working. Every question and every outcome is stored with its
+metrics, including answers cut short by the browser.
 
 Events: stage, passages, token, safety, declined, refusal, error, done. Data is always one JSON object.
 """
@@ -24,24 +26,27 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from cradle.answer.claude import Answerer, AnswerFailed, RefusalStream, get_answerer
+from cradle.answer.claude import Answerer, AnswerFailed, AnswerStream, RefusalStream, get_answerer
 from cradle.answer.pricing import Usage
+from cradle.answer.prompt import section_label
 from cradle.auth.deps import current_user
 from cradle.core.config import Settings, get_settings
-from cradle.core.db import session_factory
+from cradle.core.db import get_db, session_factory
 from cradle.core.logging import log
+from cradle.documents.access import searchable
 from cradle.embeddings.client import Embedder, get_embedder
 from cradle.guardrails import moderation
 from cradle.models import Conversation, Document, Message, User
-from cradle.retrieval.search import Passage, Retrieval, _searchable, retrieve
+from cradle.retrieval.search import Passage, Retrieval, retrieve
 
 router = APIRouter(prefix="/api")
 
-HISTORY_MESSAGES = 4  # the last two turns feed the follow up rewrite
+HISTORY_MESSAGES = 4  # the last two turns feed the follow up rewrite and the answer
 EXCERPT_CHARS = 600
 TITLE_CHARS = 200
 
 TOO_FAST = "Too many questions in a minute. Wait a moment, then ask again."
+BUSY = "Wait for your current answer to finish, then ask again."
 DAILY_LIMIT = "You have used all of today's questions. They reset at midnight UTC."
 NOT_SET_UP = "Answering is not set up yet. Try again later."
 CONVERSATION_NOT_FOUND = "Conversation not found."
@@ -89,7 +94,7 @@ def _passage_out(number: int, p: Passage) -> dict[str, Any]:
         "number": number,
         "document_id": str(p.document_id),
         "document_title": p.document_title,
-        "section": " ".join(part for part in (p.section, p.heading) if part),
+        "section": section_label(p),
         "page_start": p.page_start,
         "page_end": p.page_end,
         "excerpt": p.text[:EXCERPT_CHARS],
@@ -107,6 +112,7 @@ class Turn:
     history: list[tuple[str, str]]
     request_id: str
     started: float
+    release: Callable[[], None] = lambda: None
     usages: list[Usage] = field(default_factory=list)
 
 
@@ -115,6 +121,7 @@ def chat(
     body: ChatIn,
     request: Request,
     user: User = Depends(current_user),
+    db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     sessions: Sessions = Depends(get_chat_sessions),
     embedder: Embedder | None = Depends(get_embedder),
@@ -129,17 +136,28 @@ def chat(
     if embedder is None or answerer is None:
         log.error("chat.not_configured", embedder=embedder is not None, answerer=answerer is not None)
         return _refuse(503, "not_configured", NOT_SET_UP, request)
-    question = body.question.strip()
+    # Postgres text cannot hold NUL, so it is dropped here rather than failing the insert.
+    question = body.question.replace("\x00", "").strip()
     if not question:
         return _refuse(422, "invalid", "Type a question first.", request)
 
-    with sessions() as db:
+    in_flight = request.app.state.chat_in_flight
+    key = str(user.id)
+    ticket = in_flight.acquire(key)
+    if ticket is None:
+        return _refuse(429, "busy", BUSY, request)
+    handed_off = False
+    try:
+        # The request's own session (the one that loaded the user). Locking the user row makes the daily
+        # cap count and the new question one step, so parallel requests cannot all slip under the cap.
+        db.execute(select(User.id).where(User.id == user.id).with_for_update())
         limit = (
             user.daily_question_limit
             if user.daily_question_limit is not None
             else settings.daily_question_cap
         )
         if questions_today(db, user.id) >= limit:
+            db.commit()  # nothing written; ends the transaction, its lock and its connection
             return _refuse(429, "daily_limit", DAILY_LIMIT, request)
         if body.conversation_id is not None:
             conversation = db.execute(
@@ -148,6 +166,7 @@ def chat(
                 )
             ).scalar_one_or_none()
             if conversation is None:
+                db.commit()  # nothing written; ends the transaction, its lock and its connection
                 return _refuse(404, "not_found", CONVERSATION_NOT_FOUND, request)
             recent = db.execute(
                 select(Message.role, Message.content)
@@ -169,28 +188,35 @@ def chat(
                 request_id=request.state.request_id,
             )
         )
+        # Ends the transaction, which hands the connection back to the pool before the stream starts.
         db.commit()
-        conversation_id = conversation.id
 
-    turn = Turn(
-        user=user,
-        question=question,
-        conversation_id=conversation_id,
-        document_ids=body.document_ids,
-        history=history,
-        request_id=request.state.request_id,
-        started=started,
-    )
-    return StreamingResponse(
-        _stream(turn, sessions, embedder, answerer, moderator),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
-    )
+        turn = Turn(
+            user=user,
+            question=question,
+            conversation_id=conversation.id,
+            document_ids=body.document_ids,
+            history=history,
+            request_id=request.state.request_id,
+            started=started,
+            release=lambda: in_flight.release(key, ticket),
+        )
+        response = StreamingResponse(
+            _stream(turn, sessions, embedder, answerer, moderator),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+        )
+        handed_off = True
+        return response
+    finally:
+        if not handed_off:
+            in_flight.release(key, ticket)
 
 
 def _search(
     turn: Turn, db: Session, embedder: Embedder, answerer: Answerer, min_similarity: float
 ) -> tuple[Retrieval, int]:
+    """Passages for the question, and how many documents were searched (needed only for a refusal)."""
     query, rewrite_usage = answerer.standalone_query(turn.history, turn.question)
     if rewrite_usage is not None:
         turn.usages.append(rewrite_usage)
@@ -198,11 +224,10 @@ def _search(
     found = retrieve(
         db, turn.user, query, vector, min_similarity=min_similarity, document_ids=turn.document_ids
     )
-    if turn.document_ids is not None and not turn.document_ids:
-        count = 0
-    else:
+    count = 0
+    if (not found.relevant or not found.passages) and turn.document_ids != []:
         count = db.execute(
-            select(func.count(Document.id)).where(_searchable(turn.user, turn.document_ids))
+            select(func.count(Document.id)).where(searchable(turn.user, turn.document_ids))
         ).scalar_one()
     return found, count
 
@@ -220,13 +245,23 @@ def _stream(
     passages_count = 0
     retrieval_ms = 0
     parts: list[str] = []
+    live: AnswerStream | None = None
+    answer_usage: list[Usage] = []  # at most one: the answer call, whole or partial
+
+    def count_answer_usage() -> None:
+        """Bill the tokens of an answer that failed or was stopped (the final message never came)."""
+        if live is not None and not answer_usage:
+            usage = live.usage_so_far()
+            if usage is not None:
+                answer_usage.append(usage)
 
     def save(db: Session) -> uuid.UUID:
+        usages = turn.usages + answer_usage
         totals = {
-            "input_tokens": sum(u.input_tokens for u in turn.usages),
-            "output_tokens": sum(u.output_tokens for u in turn.usages),
-            "cache_read_tokens": sum(u.cache_read_tokens for u in turn.usages),
-            "cost_usd": round(sum(u.cost_usd(answerer.answer_model) for u in turn.usages), 6),
+            "input_tokens": sum(u.input_tokens for u in usages),
+            "output_tokens": sum(u.output_tokens for u in usages),
+            "cache_read_tokens": sum(u.cache_read_tokens for u in usages),
+            "cost_usd": round(sum(u.cost_usd(answerer.answer_model) for u in usages), 6),
         }
         now = time.monotonic()
         metrics = {
@@ -253,102 +288,121 @@ def _stream(
 
     saved = False
     try:
-        yield _sse("stage", {"stage": "checking"})
-        with sessions() as db, ThreadPoolExecutor(max_workers=1) as pool:
+        # The conversation id comes first, so a new chat is never lost even if the stream fails.
+        yield _sse("stage", {"stage": "checking", "conversation_id": str(turn.conversation_id)})
+        with ThreadPoolExecutor(max_workers=1) as pool:
             safety = pool.submit(moderation.check, moderator, turn.question)
             yield _sse("stage", {"stage": "searching"})
             search_started = time.monotonic()
             try:
-                found, document_count = _search(
-                    turn, db, embedder, answerer, settings.retrieval_min_similarity
-                )
+                with sessions() as db:  # closed before any answer call starts
+                    found, document_count = _search(
+                        turn, db, embedder, answerer, settings.retrieval_min_similarity
+                    )
             except Exception:
                 safety.cancel()
                 raise
             retrieval_ms = int((time.monotonic() - search_started) * 1000)
             verdict = safety.result()
-            record["extra"]["moderation"] = verdict.outcome.value
+        record["extra"]["moderation"] = verdict.outcome.value
 
-            if verdict.outcome is moderation.Outcome.SAFETY:
+        if verdict.outcome is moderation.Outcome.SAFETY:
+            first_output = time.monotonic()
+            record.update(outcome="flagged", content=moderation.SAFETY_TEXT)
+            yield _sse(
+                "safety",
+                {
+                    "title": moderation.SAFETY_TITLE,
+                    "body": moderation.SAFETY_BODY,
+                    "lines": list(moderation.SAFETY_LINES),
+                },
+            )
+        elif verdict.outcome is moderation.Outcome.DECLINED:
+            first_output = time.monotonic()
+            record.update(outcome="flagged", content=moderation.DECLINE_TEXT)
+            yield _sse("declined", {"title": moderation.DECLINE_TITLE, "body": moderation.DECLINE_BODY})
+        else:
+            stream = answerer.answer(turn.question, found, document_count, turn.history)
+            if isinstance(stream, RefusalStream):
+                turn.usages.append(stream.result.usage)
                 first_output = time.monotonic()
-                record.update(outcome="flagged", content=moderation.SAFETY_TEXT)
-                yield _sse(
-                    "safety",
-                    {
-                        "title": moderation.SAFETY_TITLE,
-                        "body": moderation.SAFETY_BODY,
-                        "lines": list(moderation.SAFETY_LINES),
-                    },
-                )
-            elif verdict.outcome is moderation.Outcome.DECLINED:
-                first_output = time.monotonic()
-                record.update(outcome="flagged", content=moderation.DECLINE_TEXT)
-                yield _sse("declined", {"title": moderation.DECLINE_TITLE, "body": moderation.DECLINE_BODY})
+                record.update(outcome="refused", content=stream.result.text)
+                yield _sse("refusal", {"title": stream.title, "body": stream.body})
             else:
-                stream = answerer.answer(turn.question, found, document_count)
-                if isinstance(stream, RefusalStream):
-                    turn.usages.append(stream.result.usage)
-                    first_output = time.monotonic()
-                    record.update(outcome="refused", content=stream.result.text)
-                    yield _sse("refusal", {"title": stream.title, "body": stream.body})
+                live = stream
+                passages_count = len(found.passages)
+                yield _sse(
+                    "passages",
+                    {"passages": [_passage_out(n, p) for n, p in enumerate(found.passages, start=1)]},
+                )
+                yield _sse("stage", {"stage": "reading"})
+                try:
+                    for piece in stream:
+                        if first_output is None:
+                            first_output = time.monotonic()
+                        parts.append(piece)
+                        yield _sse("token", {"text": piece})
+                except AnswerFailed as exc:
+                    log.error("chat.answer_failed", reason=str(exc))
+                    count_answer_usage()
+                    record.update(outcome="error", content="".join(parts))
+                    record["extra"]["error"] = "answer_failed"
+                    yield _sse("error", {"code": "answer_failed", "message": FAILED})
                 else:
-                    passages_count = len(found.passages)
-                    yield _sse(
-                        "passages",
-                        {"passages": [_passage_out(n, p) for n, p in enumerate(found.passages, start=1)]},
+                    result = stream.result
+                    assert result is not None
+                    answer_usage.append(result.usage)
+                    record["extra"].update(
+                        model=result.usage.model,
+                        prompt_version=result.prompt_version,
+                        stop_reason=result.stop_reason,
                     )
-                    yield _sse("stage", {"stage": "reading"})
-                    try:
-                        for piece in stream:
-                            if first_output is None:
-                                first_output = time.monotonic()
-                            parts.append(piece)
-                            yield _sse("token", {"text": piece})
-                    except AnswerFailed as exc:
-                        log.error("chat.answer_failed", reason=str(exc))
-                        record.update(outcome="error", content="".join(parts))
-                        record["extra"]["error"] = "answer_failed"
-                        yield _sse("error", {"code": "answer_failed", "message": FAILED})
+                    if result.stop_reason == "refusal" or not result.text:
+                        # Declined by a safety classifier even after the fallback, or nothing usable came
+                        # back: an error, not an answer, whatever partial text was shown.
+                        log.warning("chat.no_answer", stop_reason=result.stop_reason)
+                        record.update(outcome="error", content=result.text)
+                        record["extra"]["error"] = "no_answer"
+                        yield _sse("error", {"code": "no_answer", "message": FAILED})
                     else:
-                        result = stream.result
-                        assert result is not None
-                        turn.usages.append(result.usage)
                         record.update(
                             outcome="answered",
                             content=result.text,
                             citations=[vars(c) for c in result.citations],
                         )
-                        record["extra"].update(
-                            model=result.usage.model,
-                            prompt_version=result.prompt_version,
-                            grounded=result.grounded,
-                        )
+                        record["extra"]["grounded"] = result.grounded
+        with sessions() as db:
             message_id = save(db)
-            saved = True
-            yield _sse(
-                "done",
-                {
-                    "conversation_id": str(turn.conversation_id),
-                    "message_id": str(message_id),
-                    "outcome": record["outcome"],
-                    "citations": record["citations"],
-                    "metrics": record["metrics"],
-                },
-            )
+        saved = True
+        yield _sse(
+            "done",
+            {
+                "conversation_id": str(turn.conversation_id),
+                "message_id": str(message_id),
+                "outcome": record["outcome"],
+                "citations": record["citations"],
+                "metrics": record["metrics"],
+            },
+        )
     except GeneratorExit:
         # The browser stopped the answer (or went away). Keep what was shown, marked as stopped.
+        count_answer_usage()
         record.update(outcome="error", content="".join(parts) or record["content"])
         record["extra"]["stopped"] = True
         raise
     except Exception:
         log.exception("chat.failed")
+        count_answer_usage()
         record.update(outcome="error", content="".join(parts))
         record["extra"]["error"] = "failed"
         yield _sse("error", {"code": "failed", "message": FAILED})
     finally:
-        if not saved and record["outcome"] is not None:
-            try:
-                with sessions() as db:
-                    save(db)
-            except Exception:
-                log.exception("chat.save_failed")
+        try:
+            if not saved and record["outcome"] is not None:
+                try:
+                    with sessions() as db:
+                        save(db)
+                except Exception:
+                    log.exception("chat.save_failed")
+        finally:
+            turn.release()

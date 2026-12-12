@@ -201,3 +201,28 @@ def test_admin_shares_a_document_that_every_user_sees_but_cannot_delete(api, db,
 def test_a_user_cannot_use_the_shared_upload(api, db, settings):
     _, ben = account(db, settings)
     assert upload(api, ben, "a.txt", b"x", "/api/admin/documents").status_code in (401, 403)
+
+
+# Review fixes: upload limits
+
+
+def test_uploads_are_limited_per_hour(api, db, settings):
+    from cradle.core.throttle import SlidingWindow
+
+    api.app.state.upload_throttle = SlidingWindow(1, 3600)
+    _, ana = account(db, settings)
+    assert upload(api, ana, "a.txt", b"one").status_code == 201
+    second = upload(api, ana, "b.txt", b"two")
+    assert second.status_code == 429 and "an hour" in second.json()["error"]
+    _, ben = account(db, settings)
+    assert upload(api, ben, "c.txt", b"three").status_code == 201  # each user has their own allowance
+
+
+def test_a_user_can_keep_a_limited_number_of_documents(api, db, settings, monkeypatch):
+    monkeypatch.setattr(settings, "documents_per_user", 1)
+    _, ana = account(db, settings)
+    first = upload(api, ana, "a.txt", b"one")
+    refused = upload(api, ana, "b.txt", b"two")
+    assert refused.status_code == 409 and "up to 1 documents" in refused.json()["error"]
+    api.delete(f"/api/documents/{first.json()['id']}", headers=ana)
+    assert upload(api, ana, "b.txt", b"two").status_code == 201

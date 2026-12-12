@@ -11,10 +11,10 @@ import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
-from sqlalchemy.sql.elements import ColumnElement
 
+from cradle.documents.access import searchable
 from cradle.models import Chunk, Document, User
 
 LEG_LIMIT = 20
@@ -44,17 +44,6 @@ class Retrieval:
     latency_ms: int
 
 
-def _searchable(user: User, document_ids: Sequence[uuid.UUID] | None) -> ColumnElement[bool]:
-    """Ready documents the user may see; optionally only the ones they picked."""
-    rule = and_(
-        Document.status == "ready",
-        or_(Document.owner_id == user.id, Document.visibility == "shared"),
-    )
-    if document_ids is not None:
-        rule = and_(rule, Document.id.in_(list(document_ids)))
-    return rule
-
-
 def rrf(legs: Sequence[Sequence[uuid.UUID]], k: int = RRF_K) -> dict[uuid.UUID, float]:
     scores: dict[uuid.UUID, float] = {}
     for leg in legs:
@@ -76,7 +65,7 @@ def retrieve(
     started = time.perf_counter()
     if document_ids is not None and not document_ids:
         return Retrieval([], False, 0)
-    visible = _searchable(user, document_ids)
+    visible = searchable(user, document_ids)
 
     # Without this the HNSW scan stops after ef_search candidates and the visibility filter can leave
     # fewer than LEG_LIMIT rows (pgvector 0.8 iterative scans). Scoped to this transaction only.

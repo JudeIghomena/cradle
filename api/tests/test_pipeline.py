@@ -267,3 +267,32 @@ def test_no_key_means_no_embedder(monkeypatch, settings):
         assert get_embedder() is None
     finally:
         get_embedder.cache_clear()
+
+
+# Review fixes: bounded work per upload, NUL bytes
+
+
+def test_a_document_with_too_many_passages_is_failed_before_embedding(db, settings, monkeypatch):
+    monkeypatch.setattr(settings, "chunks_per_document", 1)
+    user, _ = account(db, settings)
+    objects = MemoryStore()
+    doc = _doc(
+        db, user.id, objects, b"# Dosage\nTake 500 mg.\n\n# Warnings\nWatch the kidneys.\n", "text/markdown"
+    )
+    embedder = FakeEmbedder()
+    _ingestor(db, objects, embedder).run(doc.id)
+    db.refresh(doc)
+    assert (doc.status, doc.error) == ("failed", pipeline.TOO_LONG.format(limit=1))
+    assert embedder.document_calls == [] and _chunks(db, doc) == 0
+
+
+def test_nul_characters_in_extracted_text_are_dropped(db, settings):
+    user, _ = account(db, settings)
+    objects = MemoryStore()
+    doc = _doc(db, user.id, objects, b"Take 500\x00 mg daily.")
+    _ingestor(db, objects, FakeEmbedder()).run(doc.id)
+    db.refresh(doc)
+    assert doc.status == "ready"
+    assert (
+        db.execute(select(Chunk.text).where(Chunk.document_id == doc.id)).scalar_one() == "Take 500 mg daily."
+    )

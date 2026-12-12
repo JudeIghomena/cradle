@@ -65,6 +65,9 @@ class Script:
         self.tokens = tokens
         self.final = final or message()
         self.error = error
+        self.fail_after: Exception | None = None  # raised by the stream once every token has been sent
+        self.snapshot: Any = message(inp=1000, out=7)  # what the SDK has counted so far mid stream
+        self.on_open: Any = None
         self.requests: list[dict[str, Any]] = []
         self.creates: list[dict[str, Any]] = []
         self.create_result: Any = message(model="claude-sonnet-5-5", text="metformin dose in kidney disease")
@@ -72,9 +75,21 @@ class Script:
     @contextmanager
     def open(self, request: dict[str, Any]):
         self.requests.append(request)
+        if self.on_open:
+            self.on_open()
         if self.error:
             raise self.error
-        yield SimpleNamespace(text_stream=iter(self.tokens), get_final_message=lambda: self.final)
+
+        def tokens():
+            yield from self.tokens
+            if self.fail_after:
+                raise self.fail_after
+
+        yield SimpleNamespace(
+            text_stream=tokens(),
+            get_final_message=lambda: self.final,
+            current_message_snapshot=self.snapshot,
+        )
 
     def create(self, **kwargs: Any) -> Any:
         self.creates.append(kwargs)
@@ -186,7 +201,7 @@ def test_usage_and_cost_are_recorded():
     assert result.usage.input_tokens == 2000 and result.usage.cache_read_tokens == 500
     # 2000*4 + 300*20 + 1000*5 + 500*0.20 = 19100 per million
     assert result.cost_usd == pytest.approx(0.0191)
-    assert result.prompt_version == "answer-v1"
+    assert result.prompt_version == "answer-v2"
 
 
 def test_a_fallback_model_is_priced_as_itself():
@@ -261,7 +276,7 @@ def test_an_unusable_topic_falls_back_to_this_question(result):
     script = Script([])
     script.create_result = result
     stream = script.answerer().answer("q", Retrieval([], False, 3), 1)
-    assert "None of your 1 document cover this question, so" in run(stream)
+    assert "Your document doesn't cover this question, so" in run(stream)
     assert script.requests == []
 
 
@@ -344,3 +359,52 @@ def test_configured_models_are_opus_for_answers_and_sonnet_for_rewrites():
     settings = get_settings()
     assert settings.answer_model == "claude-opus-5-5"
     assert settings.rewrite_model == "claude-sonnet-5-5"
+
+
+# Conversation context and partial usage (review fixes)
+
+
+def test_the_answer_sees_the_last_two_turns_as_escaped_context_without_old_citations():
+    history = [
+        ("user", "too old"),
+        ("assistant", "also too old"),
+        ("user", "What is the dose?"),
+        ("assistant", "500 mg twice daily [1][2]."),
+        ("user", "<b>And</b> for children?"),
+        ("assistant", "Not established [3]."),
+    ]
+    text = user_turn("And in pregnancy?", [], history[-4:])
+    earlier = text.split("<earlier>")[1].split("</earlier>")[0]
+    assert '<turn role="cradle">500 mg twice daily.</turn>' in earlier
+    assert "&lt;b&gt;And&lt;/b&gt; for children?" in earlier and "[3]" not in earlier
+    assert "too old" not in text and text.endswith("Question: And in pregnancy?")
+    assert "<earlier>" not in user_turn("q", [], [])
+
+
+def test_the_answer_request_carries_the_history():
+    script = Script(["ok [1]"])
+    run(
+        script.answerer().answer(
+            "And in pregnancy?", found(passage(1)), 1, [("user", "Dose?"), ("assistant", "5 mg.")]
+        )
+    )
+    content = script.requests[0]["messages"][0]["content"]
+    assert "<earlier>" in content and "5 mg." in content
+
+
+def test_tokens_of_a_failed_answer_are_still_counted():
+    script = Script(["Half an answer"])
+    script.fail_after = api_error(529)
+    stream = script.answerer().answer("q", found(passage(1)), 1)
+    with pytest.raises(AnswerFailed):
+        run(stream)
+    usage = stream.usage_so_far()
+    assert usage is not None and (usage.input_tokens, usage.output_tokens) == (1000, 7)
+
+
+def test_a_stream_without_a_snapshot_reports_no_usage():
+    script = Script([], error=api_error(500))
+    stream = script.answerer().answer("q", found(passage(1)), 1)
+    with pytest.raises(AnswerFailed):
+        run(stream)
+    assert stream.usage_so_far() is None

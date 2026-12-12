@@ -8,11 +8,10 @@ user's document is indistinguishable from one that does not exist: both are 404.
 import uuid
 from datetime import datetime
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import or_, select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from sqlalchemy.sql.elements import ColumnElement
 
 from cradle import audit
 from cradle.admin import router as admin_router
@@ -20,6 +19,7 @@ from cradle.auth.deps import current_user, require_admin
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
 from cradle.core.logging import log
+from cradle.documents.access import visible_to
 from cradle.documents.files import FileRefused, check_file, clean_filename, title_from
 from cradle.ingest.pipeline import Ingestor, get_ingestor
 from cradle.models import Document, User
@@ -29,6 +29,8 @@ router = APIRouter(prefix="/api/documents")
 
 LIST_LIMIT = 200
 NOT_FOUND = "Document not found."
+TOO_MANY_UPLOADS = "Too many uploads in an hour. Try again later."
+DOCUMENT_LIMIT = "You can keep up to {limit} documents. Delete one to add another."
 
 
 class DocumentOut(BaseModel):
@@ -61,13 +63,8 @@ def _out(doc: Document, user: User) -> DocumentOut:
     )
 
 
-def visible_to(user: User) -> ColumnElement[bool]:
-    """The one visibility rule, reused by retrieval: the user's own documents plus shared ones."""
-    return or_(Document.owner_id == user.id, Document.visibility == "shared")
-
-
-async def _read_capped(upload: UploadFile, limit: int) -> bytes:
-    data = await upload.read(limit + 1)
+def _read_capped(upload: UploadFile, limit: int) -> bytes:
+    data = upload.file.read(limit + 1)
     if len(data) > limit:
         raise HTTPException(413, f"The file is larger than {limit // (1024 * 1024)} MB.")
     return data
@@ -127,8 +124,16 @@ def _store_document(
     return doc
 
 
+def _upload_allowed(request: Request, owner: User) -> None:
+    if not request.app.state.upload_throttle.allow(str(owner.id)):
+        raise HTTPException(429, TOO_MANY_UPLOADS)
+
+
+# Upload routes are plain functions, so FastAPI runs them in its thread pool: PDF parsing, the R2 write and
+# the database work never block the event loop that every other request shares.
 @router.post("", status_code=201)
-async def upload_document(
+def upload_document(
+    request: Request,
     background: BackgroundTasks,
     file: UploadFile = File(...),
     user: User = Depends(current_user),
@@ -137,7 +142,13 @@ async def upload_document(
     settings: Settings = Depends(get_settings),
     ingestor: Ingestor = Depends(get_ingestor),
 ) -> DocumentOut:
-    data = await _read_capped(file, settings.upload_max_bytes)
+    _upload_allowed(request, user)
+    kept = db.execute(
+        select(func.count(Document.id)).where(Document.owner_id == user.id, Document.visibility == "private")
+    ).scalar_one()
+    if kept >= settings.documents_per_user:
+        raise HTTPException(409, DOCUMENT_LIMIT.format(limit=settings.documents_per_user))
+    data = _read_capped(file, settings.upload_max_bytes)
     doc = _store_document(data, file.filename, user, "private", db, store, settings)
     background.add_task(ingestor.run, doc.id)  # runs after the response is sent
     return _out(doc, user)
@@ -196,7 +207,8 @@ def delete_document(
 
 
 @admin_router.post("/documents", status_code=201)
-async def upload_shared_document(
+def upload_shared_document(
+    request: Request,
     background: BackgroundTasks,
     file: UploadFile = File(...),
     admin: User = Depends(require_admin),
@@ -205,7 +217,8 @@ async def upload_shared_document(
     settings: Settings = Depends(get_settings),
     ingestor: Ingestor = Depends(get_ingestor),
 ) -> DocumentOut:
-    data = await _read_capped(file, settings.upload_max_bytes)
+    _upload_allowed(request, admin)
+    data = _read_capped(file, settings.upload_max_bytes)
     doc = _store_document(data, file.filename, admin, "shared", db, store, settings)
     background.add_task(ingestor.run, doc.id)  # runs after the response is sent
     return _out(doc, admin)

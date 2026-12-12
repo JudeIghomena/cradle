@@ -22,15 +22,16 @@ Top risks and the control for each
 |---|---|
 | Account takeover | No passwords: Google sign in only, so password guessing and credential stuffing do not apply. Google provides two factor authentication and suspicious login detection. |
 | Forged or replayed sign in (login CSRF, code injection) | OpenID Connect with `state`, `nonce` and PKCE; ID token signature, issuer, audience, expiry and `email_verified` checked. |
-| Open sign in abused for cost | Daily question cap per user, chat rate limit, admins can disable accounts, `SIGNUP_MODE=invite` switch. |
+| Open sign in abused for cost | Daily question cap per user (counted under a row lock, so parallel requests cannot slip past it), chat rate limit, two answers at once per user, upload limits (10 an hour, 50 documents, 2,000 passages per document), admins can disable accounts, `SIGNUP_MODE=invite` switch. |
 | Session forgery | JWT HS256 with the algorithm pinned on verify, long random secret, short expiry, httpOnly Secure SameSite=Strict cookie. |
 | Reading another user's documents or chats (IDOR) | Owner filter in every SQL query, IDOR tests for every resource. |
 | User reaching admin functions | Role check on every admin route in the API (not just hidden UI), tests for each route. |
 | Bypassing edge protections by calling Railway directly | API requires the Worker's shared secret header, compared in constant time. |
-| Malicious uploads | Content sniffing (not file names), size and page limits, files stored under random keys in a private bucket, parsed with a pure Python library, never executed or served raw. |
+| Malicious uploads | Content sniffing (not file names), size and page limits (oversized bodies refused at the Worker by declared length), files stored under random keys in a private bucket, parsed with a pure Python library in the thread pool (never on the event loop), never executed or served raw. |
 | Prompt injection from chat or documents | Passages marked as untrusted reference text, fixed system prompt, citations validated, output sanitized, answers rendered as text. Tested by Janus. |
 | Cross site scripting | No HTML rendering of model or user content, strict CSP, React escaping by default. |
-| Cost exhaustion | Chat limit 30 per minute per user, input length limit, capped context, refusal without a model call when nothing relevant is found. |
+| Cost exhaustion | Chat limit 30 per minute per user and two answers at once, input length limit, capped context, refusal without calling the answer model when nothing relevant is found (one short Sonnet call names the topic), upload limits and a passage cap per document. |
+| One account starving the API (database pool) | Connections are held only for short steps (checks, retrieval, the final save), never while a provider works; pool of 10 plus 10 with a 10 second wait; two streams at once per user. |
 | Secret leakage | No secrets in code or git; gitleaks in CI; secrets only in Railway and Cloudflare; keys never pass through the AI assistant. |
 | Harmful use (self harm) | Moderation on every question, fixed safety response with crisis lines, model not called. |
 
@@ -74,9 +75,12 @@ Authorization
 Input and data handling
 - Request bodies parsed into explicit Pydantic models; no spreading of request data into database calls.
 - Parameterised queries only (SQLAlchemy); no string built SQL.
-- Upload checks: content type sniffed from bytes, 20 MB limit, 300 page limit, filename never used as a storage path.
+- Upload checks: content type sniffed from bytes, 20 MB limit (bodies declaring more than 21 MB are refused at the Worker), 300 page limit, filename never used as a storage path.
+- Upload limits: 10 uploads an hour per account, 50 private documents per user, 2,000 passages per document (a longer document fails with a clear message before any embedding call). Upload routes run in the thread pool, so parsing and storage never block other requests.
+- NUL characters are dropped from questions and extracted text (Postgres text cannot hold them), so they cannot cause a server error.
 - Question length limit (2,000 characters); up to 100 picked documents per question.
-- Chat limits: 30 questions a minute per user (in memory, see accepted risks) and a daily question cap (personal limit or `DAILY_QUESTION_CAP`, counted per UTC day); both are checked before any provider is called. Admin accounts cannot use chat.
+- Chat limits: 30 questions a minute per user and two answers streaming at once (both in memory, see accepted risks), and a daily question cap (personal limit or `DAILY_QUESTION_CAP`, counted per UTC day under a lock on the user row); all are checked before any provider is called. Admin accounts cannot use chat.
+- Order of work: the follow up rewrite and the query embedding run alongside moderation, so a flagged question still reaches Sonnet and Voyage (never Opus). This keeps answers fast; nothing from those calls is shown for a flagged question.
 
 Edge and transport
 - HTTPS everywhere, HSTS. The Worker answers plain HTTP with a 301 to HTTPS before routing, so nothing is served or proxied over cleartext (wrangler dev on localhost excepted).
@@ -101,7 +105,7 @@ AI specific
 
 Errors and logging
 - Clients receive generic error messages with a request id. Full errors are logged server side only.
-- Logs never contain passwords, tokens, cookies, API keys or full document text. User ids are logged, not emails.
+- Logs never contain passwords, tokens, cookies, API keys or full document text. User ids are logged, not emails. The database engine hides bound parameters, so a failed query never logs question or passage text.
 
 Supply chain and CI
 - Dependencies pinned by lock files (uv.lock, package-lock.json).
@@ -116,7 +120,7 @@ Supply chain and CI
 | API1 Broken object level authorization | Mitigated | Owner scoping in SQL, IDOR tests per resource |
 | API2 Broken authentication | Mitigated | Google OpenID Connect with PKCE, state and nonce; pinned JWT; short sessions |
 | API3 Broken object property level authorization | Mitigated | Explicit response models; no internal fields (Google subject id, limits) returned to other users |
-| API4 Unrestricted resource consumption | Mitigated | Rate limits, upload and question limits, capped context |
+| API4 Unrestricted resource consumption | Mitigated | Chat rate and concurrency limits, daily cap, upload rate, document and passage limits, body size refused at the edge, short database connection use |
 | API5 Broken function level authorization | Mitigated | Router level admin check on every `/api/admin` route plus the Worker block on the user host (encoded paths included), both tested |
 | API6 Unrestricted access to sensitive business flows | Partly | Chat limits per user; no per organisation quotas yet |
 | API7 Server side request forgery | Not applicable | The API never fetches user supplied URLs |
@@ -144,7 +148,8 @@ Cradle is a demo and is not designed to hold protected health information. Users
 | Item | Why accepted | Plan |
 |---|---|---|
 | Moderation fails open if OpenAI is unavailable | Availability of a document assistant over a rare outage; the answer model still refuses medical advice | Fail closed for questions that match a small self harm keyword list; alert on moderation errors |
-| Rate limits and login throttle are in memory | One API replica in this deployment | Redis before scaling out |
+| Rate limits, chat concurrency and login throttle are in memory | One API replica in this deployment | Redis before scaling out |
+| An upload without a declared length is read in full before the 20 MB check | Browsers always send the length, and the Worker refuses declared oversize; Cloudflare's own request size limit bounds the rest | Stream the multipart body with a hard cap if other clients are supported |
 | Depends on Google availability for sign in | Simplest strong option for a 24 hour build | Add Microsoft Entra ID as a second provider for client organisations |
 | Open sign in lets any Google account use the demo | Reviewers can try it without setup | Daily cap and rate limits; switch `SIGNUP_MODE` to `invite` after review |
 | Cradle cannot enforce two factor authentication on Google accounts | Controlled by each account's Google settings | Admin accounts should be Workspace accounts with enforced 2FA; documented in the admin setup steps |

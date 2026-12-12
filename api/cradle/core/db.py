@@ -23,7 +23,14 @@ def sqlalchemy_url(url: str) -> str:
 
 @lru_cache
 def get_engine() -> Engine:
-    return create_engine(sqlalchemy_url(get_settings().database_url), pool_pre_ping=True, pool_size=5)
+    return create_engine(
+        sqlalchemy_url(get_settings().database_url),
+        pool_pre_ping=True,
+        pool_size=10,
+        max_overflow=10,
+        pool_timeout=10,  # fail a request after 10 s instead of queueing it for 30
+        hide_parameters=True,  # errors and logs never carry bound values (question or document text)
+    )
 
 
 @lru_cache

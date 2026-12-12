@@ -4,7 +4,7 @@
 // It proxies /api to the Railway API on the same origin (so no CORS), adds the shared secret, the
 // public host, the client IP and a request id, applies a burst rate limit, and sets security headers.
 
-import { apiAllowed, NOT_FORWARDED, type Scope, scopeFor, SECURITY_HEADERS } from "./edge";
+import { apiAllowed, bodyTooLarge, NOT_FORWARDED, type Scope, scopeFor, SECURITY_HEADERS } from "./edge";
 
 const SIGN_IN_FLOW = /^\/api\/auth\/google\/(start|callback)$/;
 const LOCAL_HOSTS = /^(127\.0\.0\.1|(.+\.)?localhost)$/;
@@ -80,6 +80,8 @@ export default {
     if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
       if (!apiAllowed(scope, url.pathname)) {
         response = json(404, "Not found", requestId);
+      } else if (bodyTooLarge(request)) {
+        response = json(413, "The file is larger than 20 MB.", requestId);
       } else {
         const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
         const { success } = await env.API_LIMITER.limit({ key: `${scope}:${ip}` });

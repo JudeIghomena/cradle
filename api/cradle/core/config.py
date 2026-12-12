@@ -32,6 +32,12 @@ class Settings(BaseSettings):
     signup_mode: Literal["open", "invite"] = "open"
     daily_question_cap: int = Field(default=50, ge=0, le=10_000)
     chat_per_minute: int = Field(default=30, ge=1, le=1000)
+    # Answers streaming at once per user; each holds provider calls and, briefly, database connections.
+    chat_concurrent: int = Field(default=2, ge=1, le=20)
+    # Uploads cost parsing, storage and paid embeddings, so they are limited like questions.
+    uploads_per_hour: int = Field(default=10, ge=1, le=1000)
+    documents_per_user: int = Field(default=50, ge=1, le=10_000)
+    chunks_per_document: int = Field(default=2000, ge=10, le=100_000)
 
     user_session_hours: int = 2  # same as admins (Jude, 2026-12-12)
     admin_session_hours: int = 2

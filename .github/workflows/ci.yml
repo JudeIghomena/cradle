@@ -1,0 +1,105 @@
+# Every pull request into staging or main, and every push to them, must pass all of this.
+name: CI
+
+on:
+  pull_request:
+    branches: [staging, main]
+  push:
+    branches: [staging, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api:
+    name: API (lint, types, tests, migrations, audit, image)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: cradle
+          POSTGRES_PASSWORD: cradle-ci-only
+          POSTGRES_DB: cradle_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U cradle" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TEST_DATABASE_URL: postgresql://cradle:cradle-ci-only@localhost:5432/cradle_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.13"
+          enable-cache: true
+      - run: uv sync --frozen
+      - name: Lint and format
+        run: uv run ruff check . && uv run ruff format --check .
+      - name: Types (strict)
+        run: uv run mypy cradle
+      - name: Tests (rebuilds the database from empty with the real migrations)
+        run: uv run pytest -q
+      - name: Models match migrations
+        run: |
+          export ENVIRONMENT=test DATABASE_URL="$TEST_DATABASE_URL" APP_HOST=app.test ADMIN_HOST=netops.test \
+            GOOGLE_CLIENT_ID=ci.apps.googleusercontent.com ADMIN_EMAILS=ci@example.test SIGNUP_MODE=open
+          JWT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')" \
+          PROXY_SHARED_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(48))')" \
+          GOOGLE_CLIENT_SECRET="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')" \
+            uv run alembic check
+      - name: Dependency audit
+        run: uv run pip-audit
+      - name: Production image builds
+        run: docker build --tag cradle-api:ci .
+
+  web:
+    name: Web and Worker (lint, types, tests, build, audit)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Dependency audit (high and critical fail)
+        run: npm audit --audit-level=high
+      - name: Worker bundles for both environments
+        run: |
+          for env in staging production; do
+            npx wrangler deploy --dry-run --env "$env" --var API_ORIGIN:https://api.example.test --outdir "/tmp/worker-$env"
+          done
+
+  checks:
+    name: Secrets and banned characters
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Banned characters in user visible text
+        run: python3 -I scripts/check_banned_chars.py
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

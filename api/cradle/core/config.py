@@ -1,0 +1,58 @@
+"""Settings read from the environment. Values live in Railway variables and a local .env, never in code."""
+
+from functools import lru_cache
+from typing import Annotated, Literal
+
+from pydantic import Field, SecretStr, field_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    environment: Literal["local", "test", "staging", "production"] = "local"
+    database_url: str
+
+    # Signs session JWTs and the short lived sign in cookie.
+    jwt_secret: SecretStr = Field(min_length=32)
+    # Proves a request came through the Cloudflare Worker.
+    proxy_shared_secret: SecretStr = Field(min_length=32)
+
+    # Public hostnames. The host a request arrives on decides user or admin scope.
+    app_host: str
+    admin_host: str
+
+    google_client_id: str
+    # Sign in attempts allowed per client IP in each 15 minute window.
+    auth_attempts_per_window: int = Field(default=10, ge=1, le=1000)
+    google_client_secret: SecretStr
+
+    # Dedicated admin Google accounts. Changed in Railway, never from the console.
+    admin_emails: Annotated[frozenset[str], NoDecode] = frozenset()
+    signup_mode: Literal["open", "invite"] = "open"
+    daily_question_cap: int = Field(default=50, ge=0, le=10_000)
+
+    user_session_hours: int = 2  # same as admins (Jude, 2026-12-12)
+    admin_session_hours: int = 2
+
+    @field_validator("admin_emails", mode="before")
+    @classmethod
+    def _split_emails(cls, value: object) -> frozenset[str]:
+        if isinstance(value, str):
+            return frozenset(e.strip().lower() for e in value.split(",") if e.strip())
+        if isinstance(value, (set, frozenset, list, tuple)):
+            return frozenset(str(e).strip().lower() for e in value)
+        raise ValueError("ADMIN_EMAILS must be a comma separated list")
+
+    @field_validator("app_host", "admin_host")
+    @classmethod
+    def _bare_host(cls, value: str) -> str:
+        value = value.strip().lower()
+        if "/" in value or not value:
+            raise ValueError("host must be a bare hostname, optionally with a port")
+        return value
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

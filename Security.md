@@ -1,0 +1,208 @@
+# Security
+
+Cradle handles user accounts, uploaded documents and questions that can touch on health. This document is the honest record of what could go wrong, what protects against it, and what is knowingly left open. It is updated whenever a route, dependency or attack surface is added.
+
+## 1. Threat model
+
+Assets
+- User accounts and sessions, admin accounts above all.
+- Uploaded documents (may be confidential to the uploader).
+- Questions and answers (may reveal what a user is worried about).
+- Provider API keys and the session signing key (direct financial and access impact).
+
+Actors
+- Anonymous internet users probing the public origin.
+- Signed in users trying to reach other users' data or admin functions.
+- Authors of malicious documents trying to steer the model (indirect prompt injection).
+- Automated abuse: credential stuffing, scraping, cost exhaustion through the chat endpoint.
+
+Top risks and the control for each
+
+| Risk | Control |
+|---|---|
+| Account takeover | No passwords: Google sign in only, so password guessing and credential stuffing do not apply. Google provides two factor authentication and suspicious login detection. |
+| Forged or replayed sign in (login CSRF, code injection) | OpenID Connect with `state`, `nonce` and PKCE; ID token signature, issuer, audience, expiry and `email_verified` checked. |
+| Open sign in abused for cost | Daily question cap per user, chat rate limit, admins can disable accounts, `SIGNUP_MODE=invite` switch. |
+| Session forgery | JWT HS256 with the algorithm pinned on verify, long random secret, short expiry, httpOnly Secure SameSite=Strict cookie. |
+| Reading another user's documents or chats (IDOR) | Owner filter in every SQL query, IDOR tests for every resource. |
+| User reaching admin functions | Role check on every admin route in the API (not just hidden UI), tests for each route. |
+| Bypassing edge protections by calling Railway directly | API requires the Worker's shared secret header, compared in constant time. |
+| Malicious uploads | Content sniffing (not file names), size and page limits, files stored under random keys in a private bucket, parsed with a pure Python library, never executed or served raw. |
+| Prompt injection from chat or documents | Passages marked as untrusted reference text, fixed system prompt, citations validated, output sanitized, answers rendered as text. Tested by Janus. |
+| Cross site scripting | No HTML rendering of model or user content, strict CSP, React escaping by default. |
+| Cost exhaustion | Chat limit 30 per minute per user, input length limit, capped context, refusal without a model call when nothing relevant is found. |
+| Secret leakage | No secrets in code or git; gitleaks in CI; secrets only in Railway and Cloudflare; keys never pass through the AI assistant. |
+| Harmful use (self harm) | Moderation on every question, fixed safety response with crisis lines, model not called. |
+
+## 2. Attack surface map
+
+| Surface | Exposure | Protection |
+|---|---|---|
+| Worker static assets on `cradlenest.app` and `netops.cradlenest.app` | Public | Security headers, immutable hashed assets; the admin bundle is served only on the admin host |
+| `/api/auth/google/start`, `/api/auth/google/callback` | Public | State, nonce and PKCE checks, 10 starts per 15 minutes per IP, failures redirect to the sign in page with a fixed code |
+| `/api/auth/signout` | Public, same origin only | Clears the cookie; needs no session so an expired cookie can still be cleared; Origin check blocks cross site sign out |
+| `/healthz` | Railway origin only (not routed by the Worker) | Returns status only, no versions or internals |
+| All other `/api/*` | Signed in users | Session cookie, owner scoping, rate limits |
+| `/api/admin/*` | Admins, `netops.cradlenest.app` only | Blocked by the Worker on the app host (percent encoded paths refused, since the API decodes them); a router level `require_admin` dependency checks admin kind and admin host on every admin route, tested; admin scope cookie, allowlist and active flag re-checked on every request, audit log |
+| Railway API origin | Public network, but rejects requests without the shared secret | Shared secret, no CORS |
+| R2 bucket | Private | Access key scoped to one bucket, held only by the API |
+| Postgres | Railway private network | Not exposed publicly in production |
+| Provider APIs | Outbound only | Keys in Railway secrets |
+
+## 3. Active security controls
+
+Authentication and sessions
+- Google OpenID Connect only. Authorization code flow with PKCE (code exchange with httpx, ID token verified with PyJWT against Google's published keys); `state` and `nonce` bound to a short lived signed cookie; ID token verified against Google's keys with issuer, audience, expiry, nonce and `email_verified` checks.
+- Users are keyed by Google subject id, not email, so a changed email cannot take over another account.
+- Cradle stores no passwords, so the bcrypt rules in the global standard do not apply.
+- Sessions are JWTs signed with HS256; `algorithms=["HS256"]` is pinned on every verify so `alg: none` and algorithm confusion fail.
+- Session cookie: httpOnly, Secure, SameSite=Strict, path `/`. The sign in cookie (state, nonce, PKCE verifier) is httpOnly, Secure, SameSite=Lax, signed, and expires after 10 minutes, because it must survive the redirect back from Google. User and admin sessions both last 2 hours. Every token carries the account's session epoch, checked on each request; sign out bumps it, which ends that session and every other session of the account on the server, so a copied token stops working at sign out. Only a still current token can bump the epoch.
+- Sign in is throttled to 10 attempts per 15 minutes per client IP (in memory, see accepted risks). Refused sign ins are written to the audit log with the reason; the browser only sees a generic code.
+- Sign up mode is a setting: `open` (any verified Google account becomes a user, with a daily question cap) or `invite` (only invited emails).
+- Admin accounts are separate, dedicated Google accounts (one per person) listed in `ADMIN_EMAILS`, a Railway setting. They cannot sign in on the user host, and user accounts cannot sign in on the admin host. There is no way to grant admin from inside the app, so a compromised admin session cannot create new admins.
+- Shared admin logins are not supported: every admin action in the audit log names one person.
+- The admin console lives on its own host (`netops.cradlenest.app`). The host, not the browser, sets the sign in scope. Session cookies are host only, so a user session never reaches the admin host and an admin session never leaves it. Admin sessions expire after 2 hours, and every admin request re-checks the allowlist and the account's active flag.
+- Optional extra layer for production: Cloudflare Access in front of `netops.cradlenest.app`, limited to named admin emails, so the admin host is invisible to everyone else.
+
+Authorization
+- Every protected route depends on the auth dependency; a test enumerates routes and fails if one is unprotected by accident.
+- Admin routes additionally require an admin account and an admin scope session.
+- Owner scoping lives in SQL (`WHERE id = :id AND owner_id = :user`), never in application filtering after the fact.
+
+Input and data handling
+- Request bodies parsed into explicit Pydantic models; no spreading of request data into database calls.
+- Parameterised queries only (SQLAlchemy); no string built SQL.
+- Upload checks: content type sniffed from bytes, 20 MB limit, 300 page limit, filename never used as a storage path.
+- Question length limit (2,000 characters).
+
+Edge and transport
+- HTTPS everywhere, HSTS.
+- CSP restricted to self; no inline scripts. Google sign in is a top level redirect, so no Google scripts run on our pages.
+- Fonts and photos are self hosted, so the CSP needs no third party origins. The theme is set by an external `theme.js`, not an inline script.
+- `dangerouslySetInnerHTML` is used only for the Lucide icon paths and the panda SVG, which are constants in `web/src/shared/ui/assets.ts`. No user, API or model text is ever passed to it.
+- The `?signin=` code on the sign in pages selects one of two fixed notices; any other value is ignored, and the code is removed from the address bar after reading.
+- `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, no `X-Powered-By` or server version headers.
+- Same origin API through the Worker, so no CORS allowlist is needed. Unsafe methods also check the `Origin` header.
+
+AI specific
+- User text is only ever the user turn; it is never placed in the system prompt.
+- Retrieved passages are wrapped and labelled as untrusted reference text.
+- Citations to passages that were not supplied are removed.
+- All model output passes the sanitizer and is rendered as text.
+- Moderation on every question; self harm intent gets the fixed safety response.
+
+Errors and logging
+- Clients receive generic error messages with a request id. Full errors are logged server side only.
+- Logs never contain passwords, tokens, cookies, API keys or full document text. User ids are logged, not emails.
+
+Supply chain and CI
+- Dependencies pinned by lock files (uv.lock, package-lock.json).
+- CI runs gitleaks, pip-audit and npm audit (high and critical fail the build).
+- GitHub Actions use least privilege permissions (`contents: read`), every third party action is pinned to a full commit SHA, and checkouts do not keep the token (`persist-credentials: false`).
+- Deploy secrets (Cloudflare token and account, proxy secret) live in the `staging` and `production` GitHub environments; production should require Jude's approval as an environment reviewer. Without them the deploy job skips instead of failing.
+- Branch protection: pull request and passing checks required on `staging` and `main`.
+
+## 4. OWASP API Security Top 10 (2023) status
+
+| Item | Status | Notes |
+|---|---|---|
+| API1 Broken object level authorization | Mitigated | Owner scoping in SQL, IDOR tests per resource |
+| API2 Broken authentication | Mitigated | Google OpenID Connect with PKCE, state and nonce; pinned JWT; short sessions |
+| API3 Broken object property level authorization | Mitigated | Explicit response models; no internal fields (Google subject id, limits) returned to other users |
+| API4 Unrestricted resource consumption | Mitigated | Rate limits, upload and question limits, capped context |
+| API5 Broken function level authorization | Mitigated | Router level admin check on every `/api/admin` route plus the Worker block on the user host (encoded paths included), both tested |
+| API6 Unrestricted access to sensitive business flows | Partly | Chat limits per user; no per organisation quotas yet |
+| API7 Server side request forgery | Not applicable | The API never fetches user supplied URLs |
+| API8 Security misconfiguration | Mitigated | Headers, private bucket, private database, generic errors |
+| API9 Improper inventory management | Mitigated | Single versioned API, documented routes, staging mirrors production |
+| API10 Unsafe consumption of APIs | Mitigated | Provider responses validated; model output sanitized and treated as untrusted |
+
+## 5. Data classification
+
+| Data | Class | Handling |
+|---|---|---|
+| Google client secret | Secret | Railway secret only |
+| Session signing key, provider keys, R2 keys, shared secret | Secret | Platform secrets only, rotated on suspicion |
+| Uploaded private documents | Confidential | Private bucket, owner scoped, deleted with the document |
+| Questions and answers | Confidential | Owner scoped; visible to admins in the activity view (stated in the product) |
+| Emails | Personal | Stored for sign in; not written to application logs. Refused sign ins store the email in the audit log details so admins can see who was refused |
+| Shared library (public FDA labels) | Public | Visible to all signed in users |
+| Metrics (latency, tokens, cost) | Internal | Admin only |
+
+Cradle is a demo and is not designed to hold protected health information. Users are told not to enter personal health details.
+
+## 6. Known vulnerabilities and accepted risks
+
+| Item | Why accepted | Plan |
+|---|---|---|
+| Moderation fails open if OpenAI is unavailable | Availability of a document assistant over a rare outage; the answer model still refuses medical advice | Fail closed for questions that match a small self harm keyword list; alert on moderation errors |
+| Rate limits and login throttle are in memory | One API replica in this deployment | Redis before scaling out |
+| Depends on Google availability for sign in | Simplest strong option for a 24 hour build | Add Microsoft Entra ID as a second provider for client organisations |
+| Open sign in lets any Google account use the demo | Reviewers can try it without setup | Daily cap and rate limits; switch `SIGNUP_MODE` to `invite` after review |
+| Cradle cannot enforce two factor authentication on Google accounts | Controlled by each account's Google settings | Admin accounts should be Workspace accounts with enforced 2FA; documented in the admin setup steps |
+| Adding or removing an admin needs a Railway setting change and redeploy | Keeps admin power outside the app on purpose | Acceptable at team size; move to an identity provider group later |
+| Admins can read users' questions | Needed for quality review in a demo | Make it configurable per organisation, log every view |
+| No malware scanning of uploads | Files are parsed, never executed or served raw | Add scanning before allowing other file types |
+| Prompt injection cannot be fully prevented | Inherent to LLMs | Defence in depth above; Janus test cases tracked |
+| The audit log trigger can be disabled by the database owner role, which the API also uses | Stops mistakes and application bugs, not someone with SQL access as the app role | Separate migration role from a runtime role that has only INSERT and SELECT on `audit_log` |
+| Per IP sign in limits can be spread across many addresses (IPv6) | The limiter evicts the least recently seen keys when it holds 50,000, never all of them; Google's own abuse checks apply | Cloudflare rate limiting by prefix in front of the sign in routes |
+
+## 7. Dependency vulnerability log
+
+| Date | Tool | Result |
+|---|---|---|
+| 2026-12-12 | Not yet run | No dependencies installed yet |
+| 2026-12-12 | npm audit (web), pip-audit (api) | 0 vulnerabilities, no known vulnerabilities |
+
+## 8. Incident response
+
+Leaked provider key (Anthropic, Voyage, OpenAI, R2)
+1. Revoke the key in the provider console immediately.
+2. Create a new key and set it in Railway (and GitHub environment if used); redeploy.
+3. Check provider usage and billing for abuse in the exposure window.
+4. Find how it leaked (git history, logs, screenshots); if in git, rewrite history and rotate again.
+5. Record the incident in this file.
+
+Session signing key exposed
+1. Set a new `JWT_SECRET` in Railway and redeploy. Every existing session becomes invalid.
+2. Review the audit log and activity for actions taken with forged sessions.
+3. Sign out all admins by rotating the key (step 1) and confirm `ADMIN_EMAILS` in Railway is unchanged.
+
+Database breach suspected
+1. Rotate the database password and restrict access; take a snapshot for investigation.
+2. Rotate `JWT_SECRET` and all provider keys.
+3. Rotate the Google client secret. No passwords are stored, so there are no hashes to reset; confirm `ADMIN_EMAILS` and disable suspicious accounts.
+4. Identify the entry point from logs; fix and verify through the Grand Masters gate.
+5. Notify affected users as required.
+
+Abuse of the chat endpoint (cost spike)
+1. Disable the offending accounts from the admin console, and switch `SIGNUP_MODE` to `invite` if new accounts keep appearing.
+2. Lower the chat rate limit through configuration and redeploy.
+3. Set or lower spending limits in provider consoles.
+
+## 9. Pre-deploy security checklist
+
+- [ ] CI green: tests, type checks, retrieval eval
+- [ ] gitleaks clean; no secrets in the diff
+- [ ] pip-audit and npm audit: no high or critical
+- [ ] Every new route has the auth dependency and, where needed, the admin role
+- [ ] Every new query that reads user data is owner scoped, with an IDOR test
+- [ ] No string built SQL
+- [ ] Error responses generic; no stack traces
+- [ ] Security headers present on staging responses
+- [ ] Banned character scan clean
+- [ ] Grand Masters gate for the phase passed and findings closed
+- [ ] This file updated for any new surface
+
+## 10. Future hardening (priority order)
+
+1. Require Google Workspace accounts with enforced two factor authentication for admins.
+2. Redis backed rate limits and login throttle.
+3. Fail closed moderation path for self harm keywords.
+4. JWT key rotation with two active keys.
+5. Malware scanning on upload.
+6. OpenTelemetry traces with alerting on auth failures and cost.
+7. SSO (OIDC or SAML) for client organisations.
+8. DAST scan (for example OWASP ZAP) against staging in CI.
+9. Separate database roles: migrations as the owner, the running API as a role with no DDL and only INSERT and SELECT on `audit_log`, so the append only trigger cannot be dropped by the app.
+10. Dependabot or Renovate to bump the pinned action SHAs and lock files.

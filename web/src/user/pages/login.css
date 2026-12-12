@@ -1,0 +1,67 @@
+/* Ported verbatim from design/mockups/login.html <style> (approved 2026-12-12). Do not edit without Jude's approval. */
+/* Scoped with :where(.page-login), which adds no specificity. */
+body:where(.page-login) { min-height: 100vh; display: grid; place-items: center; padding: 24px; overflow-x: hidden; }
+  :where(.page-login) .shell { width: min(1080px, 100%); display: grid; grid-template-columns: 1.1fr 1fr; overflow: hidden; border-radius: 28px; }
+
+  /* Left: living art. A slow olive aurora, the panda, evidence cards drifting in place */
+  :where(.page-login) .art { position: relative; min-height: 640px; background: var(--olive-50) url("/img/olive-branch-1400.jpg") center 30% / cover no-repeat; overflow: hidden; isolation: isolate; display: grid; place-items: center; }
+  :where(.page-login) .art::before { content: ""; position: absolute; inset: 0; z-index: -1; background: linear-gradient(160deg, rgba(244, 247, 234, 0.25) 0%, rgba(244, 247, 234, 0.55) 55%, rgba(231, 237, 211, 0.85) 100%); }
+  [data-theme="dark"] :where(.page-login) .art::before { background: linear-gradient(160deg, rgba(14, 16, 11, 0.45), rgba(14, 16, 11, 0.8)); }
+  :where(.page-login) .art { animation: kenburns 30s ease-in-out infinite alternate; }
+  @keyframes kenburns { to { background-size: 112%; background-position: center 40%; } }
+  :where(.page-login) .aurora { position: absolute; border-radius: 50%; filter: blur(60px); opacity: 0.35; z-index: -1; mix-blend-mode: soft-light; }
+  :where(.page-login) .a1 { width: 420px; height: 420px; background: var(--olive-300); top: -120px; left: -80px; animation: drift1 18s ease-in-out infinite; }
+  :where(.page-login) .a2 { width: 360px; height: 360px; background: #D9E4B8; bottom: -120px; right: -60px; animation: drift2 22s ease-in-out infinite; }
+  :where(.page-login) .a3 { width: 220px; height: 220px; background: var(--surface); top: 40%; left: 35%; opacity: 0.9; animation: drift1 26s ease-in-out infinite reverse; }
+  @keyframes drift1 { 50% { transform: translate(60px, 40px) scale(1.08); } }
+  @keyframes drift2 { 50% { transform: translate(-50px, -30px) scale(1.1); } }
+
+  :where(.page-login) .stage { position: relative; width: 340px; height: 340px; display: grid; place-items: center; }
+  :where(.page-login) .halo { position: absolute; inset: 40px; border-radius: 50%; background: var(--material); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.9), 0 30px 60px -30px rgba(44, 54, 17, 0.35); }
+  :where(.page-login) .hero-panda { position: relative; }
+  :where(.page-login) .hero-panda .pupils { transition: transform 0.25s var(--spring); }
+
+  :where(.page-login) .float { position: absolute; display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-radius: 14px; font-size: 13px; font-weight: 600; box-shadow: 0 12px 30px -16px rgba(27, 29, 23, 0.3); border: var(--border); color: var(--ink); white-space: nowrap; }
+  :where(.page-login) .float .lucide { color: var(--olive-600); }
+  :where(.page-login) .float small { display: block; font-weight: 500; color: var(--muted); font-size: 11.5px; }
+  :where(.page-login) .f1 { top: 12%; left: 8%; animation: bob1 7s ease-in-out infinite; }
+  :where(.page-login) .f2 { top: 26%; right: 6%; animation: bob2 8s ease-in-out infinite; }
+  :where(.page-login) .f3 { bottom: 17%; left: 10%; animation: bob2 9s ease-in-out infinite; }
+  :where(.page-login) .f4 { bottom: 9%; right: 9%; animation: bob1 10s ease-in-out infinite; }
+  @keyframes bob1 { 50% { transform: translateY(-8px); } }
+  @keyframes bob2 { 50% { transform: translateY(7px); } }
+
+  /* Right: the form */
+  :where(.page-login) .form { padding: 48px 56px 36px; display: flex; flex-direction: column; background: var(--surface); }
+  :where(.page-login) .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 19px; letter-spacing: -0.02em; }
+  :where(.page-login) .segmented { margin: 56px 0 28px; align-self: flex-start; }
+  :where(.page-login) .swap { position: relative; min-height: 140px; }
+  :where(.page-login) .swap .body { margin: 12px 0 0; }
+  :where(.page-login) .swap > div { transition: opacity 0.35s var(--spring), transform 0.35s var(--spring); }
+  :where(.page-login) .swap > div[hidden] { display: block; position: absolute; inset: 0 0 auto 0; opacity: 0; transform: translateY(6px); visibility: hidden; }
+  :where(.page-login) .actions { margin-top: 20px; }
+  :where(.page-login) .notices .signin-notice { margin-top: 20px; }
+  :where(.page-login) .note { margin: 12px 0 0; font-size: 13px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
+  :where(.page-login) .points { list-style: none; padding: 0; margin: 32px 0 0; display: grid; gap: 14px; font-size: 14px; color: var(--ink-2); }
+  :where(.page-login) .points li { display: flex; gap: 12px; align-items: center; }
+  :where(.page-login) .points .ic { width: 32px; height: 32px; border-radius: 10px; background: var(--olive-50); color: var(--olive-700); display: grid; place-items: center; flex: none; }
+  :where(.page-login) .fine { margin-top: auto; padding-top: 32px; font-size: 12px; color: var(--muted); }
+
+  /* One orchestrated entrance: the card settles, the panda pops, the content rises in order */
+  :where(.page-login) .shell { animation: settle 0.9s var(--spring) both; }
+  :where(.page-login) .rise { animation: rise 0.8s var(--spring) both; }
+  :where(.page-login) .d1 { animation-delay: 0.15s; } :where(.page-login) .d2 { animation-delay: 0.22s; } :where(.page-login) .d3 { animation-delay: 0.29s; } :where(.page-login) .d4 { animation-delay: 0.36s; } :where(.page-login) .d5 { animation-delay: 0.43s; }
+  :where(.page-login) .pop { animation: pop 1s var(--spring) 0.3s both; }
+  @keyframes settle { from { opacity: 0; transform: translateY(16px) scale(0.985); } }
+  @keyframes rise { from { opacity: 0; transform: translateY(12px); } }
+  @keyframes pop { from { opacity: 0; transform: scale(0.85); } }
+
+  @media (max-width: 880px) {
+    :where(.page-login) .shell { grid-template-columns: 1fr; }
+    :where(.page-login) .art { min-height: 300px; }
+    :where(.page-login) .stage { transform: scale(0.7); }
+    :where(.page-login) .f2, :where(.page-login) .f4 { display: none; }
+    :where(.page-login) .form { padding: 28px 24px; }
+    :where(.page-login) .segmented { margin-top: 28px; }
+    :where(.page-login) .h1 { font-size: 32px; }
+  }

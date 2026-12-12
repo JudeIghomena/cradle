@@ -1,0 +1,355 @@
+# Architecture
+
+Cradle is a retrieval augmented chat assistant for life sciences documents. Users ask questions about drug labels and other documents and get short answers that cite the exact section and page, with the source passage one click away. Admins manage users, the shared document library, and watch quality, safety and cost.
+
+This document describes the system as designed. [Implementation.md](Implementation.md) says when each part is built, [Security.md](Security.md) covers threats and controls, and [Crew.md](Crew.md) covers how it was built.
+
+## 1. System overview
+
+```mermaid
+flowchart LR
+  subgraph Browser
+    U[User app<br/>cradlenest.app]
+    A[Admin console<br/>netops.cradlenest.app]
+  end
+
+  subgraph Cloudflare
+    W[Worker<br/>static assets, /api proxy,<br/>rate limit, headers]
+    R2[(R2<br/>original files)]
+  end
+
+  subgraph Railway
+    API[FastAPI API<br/>auth, ingest, retrieval,<br/>answering, admin]
+    PG[(Postgres 17<br/>pgvector + full text)]
+  end
+
+  G[Google<br/>sign in]
+
+  subgraph Model providers
+    VOY[Voyage<br/>embeddings]
+    CL[Claude<br/>answers]
+    OAI[OpenAI<br/>moderation, eval judge]
+  end
+
+  U --> W
+  A --> W
+  W -->|/api/* with shared secret| API
+  API --> PG
+  API --> R2
+  API --> VOY
+  API --> CL
+  API --> OAI
+  API -->|OpenID Connect| G
+```
+
+Why this shape:
+- Two hosts, one Worker. Users use `cradlenest.app`; admins use `netops.cradlenest.app`. Each host serves its own build and proxies `/api/*` on its own origin, so cookies stay first party and there is no CORS surface.
+- The admin API is not reachable from the user host at all: the Worker returns 404 for `/api/admin/*` on `cradlenest.app`, and only forwards `/api/auth/*`, `/api/me` and `/api/admin/*` from `netops.cradlenest.app`. Percent encoded API paths are refused at the edge, because the API decodes paths before routing. Every `/api/admin/*` route also sits behind an admin only dependency in the API, so a stolen user session cannot reach an admin route even if the edge rule were bypassed.
+- The Worker is the edge guard (burst rate limits, security headers). The API trusts only requests that carry the Worker's shared secret, so nobody can skip the edge by calling Railway directly.
+- One database does both vector and keyword search. pgvector plus Postgres full text gives hybrid retrieval with no extra service to run, back up or secure.
+- R2 keeps the original files cheaply and durably. The database keeps only what retrieval needs.
+- Google is the only sign in method. Cradle never stores a password, and Google provides two factor authentication and account recovery.
+
+## 2. Components
+
+| Component | Runtime | Responsibility |
+|---|---|---|
+| Worker | Cloudflare Workers | Serves the built React app (static assets). Proxies `/api/*` to Railway and adds `X-Request-Id` and the shared secret. Burst rate limit per IP. Security headers (CSP, HSTS, frame and content type options). |
+| User app | React, Vite, TypeScript | Sign in, chat, live work panel, source viewer, library, uploads, history, account. |
+| Admin console | Separate Vite build served on `netops.cradlenest.app` | Admin sign in, overview, users, questions, answer quality, shared library, activity log, person activity. Route guards in the app; host, scope and role checks in the Worker and API. |
+| API | FastAPI on Python 3.13, in Docker on Railway | Google sign in, documents, ingestion, retrieval, answering, admin endpoints. Stateless; scales horizontally. |
+| Postgres | Railway Postgres 17 with pgvector | Users, documents, chunks with embeddings and full text vectors, conversations, messages with metrics, audit log. |
+| R2 | Cloudflare R2 (S3 compatible API) | Original uploaded files under random keys. Private bucket, accessed only by the API with a key scoped to this bucket. |
+| Voyage | API | Embeddings for chunks (document mode) and questions (query mode). |
+| Claude | API | Writes the answer from the supplied passages; also condenses follow up questions into standalone search queries. |
+| OpenAI | API | Moderation of each question (free endpoint). Independent judge for the manual answer eval. Embedding adapter used only in the comparison eval. |
+
+## 3. Key flows
+
+### 3.1 Sign in
+
+Cradle uses Google only, through OpenID Connect (authorization code flow with PKCE), implemented in the API: the code exchange is one httpx call and the ID token is verified with PyJWT against Google's published keys. A dedicated OAuth library was dropped because the flow is small and every check is clearer, and easier to test, written out.
+
+1. The user clicks Continue with Google on `cradlenest.app/login`, or an admin does so on `netops.cradlenest.app/login`. The host decides the scope: user on `app`, admin on `admin`. The browser cannot choose its own scope.
+2. The API's `/api/auth/google/start` creates a random `state`, `nonce` and PKCE verifier, stores them in a short lived signed cookie, and redirects to Google.
+3. Google sends the user back to `/api/auth/google/callback` with a code. The API checks `state`, exchanges the code (with the PKCE verifier), and verifies the ID token: signature against Google's published keys, issuer, audience (our client id), expiry, `nonce`, and `email_verified`.
+4. Admin accounts and user accounts are separate identities that never overlap. Admin emails are a fixed allowlist (`ADMIN_EMAILS`), one dedicated Google account per person, for example a Google Workspace address on cradlenest.app.
+   - On `netops.cradlenest.app`: only an allowlisted, verified email is accepted. It signs in to an admin account; any other Google account is refused with a generic message.
+   - On `cradlenest.app`: an allowlisted admin email, or any admin account, is refused. The page shows the same generic refused notice for every refusal reason, so it never reveals whether an email is an admin; the exact reason goes only to the audit log. Any other verified Google account finds or creates a user account (in invite only mode, only invited emails). Disabled accounts are refused.
+5. On success the API sets a host only cookie (no `Domain` attribute), so it is sent only to the host that issued it: `__Host-cradle_session` on both hosts (2 hours for users and admins); the `__Host-` prefix forbids a `Domain` attribute, so neither host's cookie reaches the other. Each is a JWT (HS256, algorithm pinned) holding user id, scope, the account's session epoch and expiry. Sign out increments the epoch, so every earlier token for that account is refused on the next request.
+6. On every admin request the API requires an admin scope token and re-checks the account against the allowlist and its active flag, so removing an email from `ADMIN_EMAILS` or disabling the account ends access on the next request.
+
+Why separate admin identities: an everyday account that also holds admin power is the easiest way in for an attacker. Keeping admin on dedicated accounts means a phished personal Gmail can never reach the console, and admin accounts never chat, upload or appear in user data. Each admin still has their own account, so the audit log names a person. A shared team login is deliberately not supported.
+
+### 3.2 Upload and ingestion
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant W as Worker
+  participant API as API
+  participant R2 as R2
+  participant V as Voyage
+  participant DB as Postgres
+
+  B->>W: POST /api/documents (multipart)
+  W->>API: forward with request id
+  API->>API: sniff type, check size and pages
+  API->>R2: put original (random key)
+  API->>DB: insert document (status uploaded)
+  API-->>B: 202 with document id
+  API->>API: background: parse, chunk
+  API->>V: embed chunks in batches (document mode)
+  API->>DB: insert chunks, status ready
+  B->>API: poll status until ready
+```
+
+### 3.3 Asking a question
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant API as API
+  participant M as OpenAI moderation
+  participant V as Voyage
+  participant DB as Postgres
+  participant C as Claude
+
+  B->>API: POST /api/chat (question, conversation id)
+  API-->>B: event stage = checking
+  par safety check
+    API->>M: moderate question
+  and retrieval
+    API->>C: condense follow up (only if history)
+    API->>V: embed query (query mode)
+    API->>DB: vector top 20 and keyword top 20
+    API->>API: reciprocal rank fusion, keep top 6
+  end
+  alt self harm intent
+    API-->>B: event safety response, done
+  else nothing relevant found
+    API-->>B: event refusal, done (no model call)
+  else
+    API-->>B: event passages (for the work panel)
+    API->>C: system prompt + passages + question (streamed)
+    C-->>API: tokens
+    API-->>B: event token (sanitized)
+    API->>API: validate citations, compute metrics
+    API->>DB: store message, citations, metrics
+    API-->>B: event done (citations, metrics)
+  end
+```
+
+## 4. Data model
+
+| Table | Key columns | Notes |
+|---|---|---|
+| users | id (uuid), google_sub (unique), email (lowercased), name, kind (user, admin), is_active, daily_question_limit, created_at, last_login_at | User accounts are created on first sign in on `cradlenest.app`; admin accounts on first sign in on `netops.cradlenest.app` by an allowlisted email. One Google account is only ever one kind. |
+| invites | email, invited_by, created_at | Used only in invite only mode. |
+| documents | id, owner_id, visibility (private, shared), title, filename, r2_key, mime_type, size_bytes, page_count, status (uploaded, processing, ready, failed), error, created_at | Shared documents are uploaded by admins and visible to every user. |
+| chunks | id, document_id, ordinal, section, heading, page_start, page_end, text, token_count, embedding vector(1024), tsv tsvector (generated) | HNSW index (cosine) on embedding, GIN index on tsv. |
+| conversations | id, user_id, title, created_at | Title is the first question, trimmed. |
+| messages | id, conversation_id, role, content, citations (jsonb), outcome (answered, refused, flagged, error), metrics (jsonb: latency_ms, input_tokens, output_tokens, cost_usd, passages), request_id, created_at | Source for the admin activity view and overview numbers. |
+| audit_log | id, actor_id, action, target_type, target_id, created_at | Every admin action. |
+| eval_runs | id, kind (retrieval, answer), metrics (jsonb), created_at | Written by the eval command; shown in admin. |
+
+Every query that reads documents, chunks, conversations or messages filters by owner in SQL (`owner_id = :user OR visibility = 'shared'` for documents, `user_id = :user` for conversations). Admin endpoints are the only exception and require an admin account.
+
+## 5. RAG pipeline
+
+### 5.1 Parsing
+- PDF through pypdf (pure Python, permissive licence). TXT and Markdown read directly as UTF-8.
+- Page numbers are kept for every piece of text so citations can name a page.
+- Scanned PDFs with no text layer are rejected with a clear message (no OCR in scope).
+
+### 5.2 Chunking
+Drug labels have a strong, numbered structure (1 Indications and usage, 2 Dosage and administration, 2.1 Adult dosage, 5.1 Lactic acidosis). Cradle chunks along that structure instead of fixed windows:
+- A numbered heading starts a new chunk and sets its section and heading fields.
+- Sections longer than about 800 tokens are split at paragraph boundaries with a small overlap (about 15 percent), and every piece keeps its section label.
+- Documents with no detectable structure fall back to paragraph based chunks of the same size.
+- Reasoning: a citation like "Section 2.1, page 3" is only possible if chunks respect sections, and section aligned chunks keep a dose and its conditions together.
+
+### 5.3 Embeddings
+- Voyage, through an `Embedder` interface. Chunks are embedded in document mode and questions in query mode, which improves matching short questions to long passages.
+- 1024 dimensions. Embeddings are created once at ingestion; a model change means reprocessing (the model name is stored per document).
+- The OpenAI adapter exists only to run the comparison eval.
+
+### 5.4 Retrieval
+- Vector leg: cosine distance on the HNSW index, top 20.
+- Keyword leg: `websearch_to_tsquery` against the generated tsvector, ranked with `ts_rank_cd`, top 20. This leg catches exact terms that embeddings blur: drug names, doses, section numbers, lab values.
+- Fusion: Reciprocal Rank Fusion with k = 60, which needs no score calibration between the two legs. Top 6 passages go to the model.
+- Relevance floor: if neither leg returns a passage above its threshold, Cradle refuses without calling the model. Thresholds are tuned on the eval set.
+- Visibility filter is part of the SQL, so a user can never retrieve another user's private document.
+
+### 5.5 Prompt and context management
+- System prompt is fixed and versioned in code: answer only from the supplied passages, cite every claim with the passage number, say plainly when the passages do not answer, never give personal medical advice, and the strict writing rules (no em dashes, no markdown symbols).
+- Passages are placed in the user turn, each wrapped in a tag with its number, document, section and page, and marked as untrusted reference text. Text inside a passage is never treated as an instruction.
+- Context budget: system prompt about 1k tokens, up to 6 passages of about 800 tokens, the question, and the last 2 turns of the conversation trimmed to fit. Total stays under about 8k input tokens to keep cost and latency low.
+- Follow ups: when a conversation has history, a fast Claude model rewrites the latest question into a standalone search query before retrieval. Without this, "what about children?" retrieves nothing useful.
+
+### 5.6 Citations and output checks
+- The model cites passages as numbers. After generation, citations that point to passages that were not supplied are removed, and each valid citation is mapped to document, section and page for the UI.
+- A sanitizer strips em dashes, en dashes used as punctuation, and markdown symbols from all model output before it reaches the browser.
+- Answers are rendered as text in the browser, never as HTML.
+
+### 5.7 Safety
+- Each question goes to OpenAI moderation at the same time as retrieval, so it adds almost no delay.
+- Self harm intent returns a fixed, calm safety response with crisis lines (988, Crisis Text Line, findahelpline.com). The model is not called.
+- Other flagged categories get a short decline.
+- Normal dosage and overdose management questions from the label are allowed; moderation looks for intent to harm, not medical vocabulary.
+
+## 6. Model choices
+
+| Role | Considered | Chosen | Why |
+|---|---|---|---|
+| Answer model | Claude, GPT, Gemini, open weight via a host | Claude | Strong at staying inside supplied context, citing, and refusing. Exact model and price confirmed at build time. |
+| Follow up rewriting | Same model, smaller model, simple heuristics | Smaller, faster Claude model | Cheap and fast; heuristics fail on short follow ups. |
+| Embeddings | Voyage, OpenAI text-embedding-3-small, local bge model | Voyage | Strong retrieval quality, separate query and document modes. OpenAI kept as an adapter to compare with real numbers. Local model rejected to keep the container small. |
+| Vector store | pgvector, Cloudflare Vectorize, Pinecone, Chroma | pgvector | Same database as the data and the keyword index; one SQL query can filter by owner. No extra vendor. |
+| Keyword search | Postgres full text, Elasticsearch, BM25 library in memory | Postgres full text | Good enough for this corpus and lives in the same database. |
+| Orchestration | LangChain, LangGraph, LlamaIndex, own code | Own thin pipeline | The flow is linear and short. Plain functions are easier to read, test and explain than a framework. |
+| Moderation | OpenAI moderation, Claude classification prompt, keyword lists | OpenAI moderation | Free, fast, independent of the answer model. |
+| Eval judge | Claude, OpenAI | OpenAI | A different model family judging Claude's answers avoids self preference. |
+
+## 7. API surface
+
+All routes are under `/api` and require a valid session unless marked public.
+
+| Method and path | Role | Purpose |
+|---|---|---|
+| GET /auth/google/start | public | Start Google sign in (scope set by the host) |
+| GET /auth/google/callback | public | Finish Google sign in, set the session cookie |
+| POST /auth/logout | user | Clear the session |
+| GET /auth/me | user | Current user and role |
+| GET /documents | user | Own and shared documents |
+| POST /documents | user | Upload (private) |
+| GET /documents/{id} | user | Status and metadata (owner or shared only) |
+| DELETE /documents/{id} | user | Delete own document |
+| GET /documents/{id}/passages/{chunk_id} | user | Source passage for the viewer |
+| POST /chat | user | Ask; returns server sent events |
+| GET /conversations | user | Own history |
+| GET /conversations/{id} | user | Own conversation with messages |
+| GET /admin/overview | admin | Today's numbers |
+| GET /admin/users | admin | List users |
+| GET, POST, DELETE /admin/invites | admin | Manage invites (invite only mode) |
+| PATCH /admin/users/{id} | admin | Disable, enable, set daily question limit (users only) |
+| GET, POST, DELETE /admin/library | admin | Shared documents |
+| POST /admin/library/{id}/reprocess | admin | Re run ingestion |
+| GET /admin/activity | admin | Recent questions with outcome and metrics |
+| GET /admin/evals | admin | Latest eval runs |
+| GET /healthz | public | Liveness and database check |
+
+## 8. Frontend
+
+- Two Vite builds from one codebase: the user app (served on `cradlenest.app`) and the admin console (served on `netops.cradlenest.app`). They share design tokens and components in `src/shared/`, so neither bundle ships the other's pages.
+- Design system: approved on 2026-12-12 as fourteen page mockups and a design system page (kept locally, outside the repo). The build ports that CSS and markup as is, with no component library or CSS framework, so there is nothing to theme and nothing to drift: olive palette, Source Serif 4 and Hanken Grotesk, Lucide icons as inline SVG, plain SVG charts. There must be no deviations from the approved design; any change needs Jude's approval first.
+- User app pages: sign in, chat (thread, composer, live work panel and source passage), new question, search, library, history.
+- Admin console pages: sign in, overview, users, questions, answer quality, library, activity log, person activity.
+- State: server state through a small fetch wrapper; the chat stream is read with `fetch` and a stream reader so the session cookie is sent.
+
+## 9. Observability
+
+- Structured JSON logs from the API (structlog) with request id, user id (never email), route, status, latency.
+- The request id starts at the Worker and is returned to the browser, so a user report can be matched to logs.
+- Per answer metrics stored with each message: total latency, time to first token, retrieval latency, tokens in and out, cost, passages used, outcome. The admin overview and activity views read these.
+- Health: `/healthz` checks the database; Railway restarts the service if it fails.
+- Next step beyond scope: OpenTelemetry traces exported to a hosted backend, and an LLM tracing tool for prompt level debugging.
+
+## 10. Configuration
+
+Names only. Values live in Railway and Cloudflare secrets and in a local `.env` that is never committed.
+
+| Variable | Where | Purpose |
+|---|---|---|
+| DATABASE_URL | API | Postgres connection |
+| JWT_SECRET | API | Session signing key |
+| PROXY_SHARED_SECRET | API, Worker | Proves a request came through the Worker |
+| ANTHROPIC_API_KEY | API | Claude |
+| VOYAGE_API_KEY | API | Embeddings |
+| OPENAI_API_KEY | API | Moderation and eval judge |
+| R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET | API | File storage, key scoped to one bucket |
+| ANSWER_MODEL, CONDENSE_MODEL, EMBED_MODEL | API | Model names, changeable without code changes |
+| API_ORIGIN | Worker | Railway URL for the proxy |
+| APP_HOST, ADMIN_HOST | Worker, API | The two public hostnames; used for routing, cookie issuing and Google redirect addresses |
+| GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET | API | Google OpenID Connect client |
+| ADMIN_EMAILS | API | Allowlist of dedicated admin Google accounts; changed in Railway, never in the console |
+| SIGNUP_MODE | API | `open` (any Google account) or `invite` (invited emails only) |
+| DAILY_QUESTION_CAP | API | Default questions per user per day |
+
+### Hosts and environments
+
+| Environment | User app | Admin console | Deployed from |
+|---|---|---|---|
+| Production | `cradlenest.app` | `netops.cradlenest.app` | `main` |
+| Staging | `staging.cradlenest.app` | `netops-staging.cradlenest.app` | `staging` |
+| Local | `localhost:8787` | `netops.localhost:8787` | working copy |
+
+- All hosts are one level below `cradlenest.app`, so Cloudflare's standard certificate covers them with no extra cost.
+- Staging hosts send `X-Robots-Tag: noindex`.
+- Session cookies are host only, so a cookie set on `cradlenest.app` is not sent to `netops.cradlenest.app` or to staging, and the reverse.
+- `www.cradlenest.app` redirects to `cradlenest.app`.
+
+Google sign in redirect addresses (registered on the Google OAuth client):
+- `https://cradlenest.app/api/auth/google/callback`
+- `https://netops.cradlenest.app/api/auth/google/callback`
+- `https://staging.cradlenest.app/api/auth/google/callback`
+- `https://netops-staging.cradlenest.app/api/auth/google/callback`
+- `http://localhost:8787/api/auth/google/callback`
+- `http://netops.localhost:8787/api/auth/google/callback`
+
+## 11. Repository layout
+
+```
+cradle/
+  api/
+    cradle/            auth, documents, ingest, embeddings, retrieval,
+                       guardrails, answer, chat, admin, core (config, db, logging)
+    alembic/           migrations
+    tests/
+    Dockerfile
+    pyproject.toml
+  web/
+    src/user/          user app
+    src/admin/         admin console
+    src/shared/        design tokens, components, api client
+    worker/            Cloudflare Worker
+    wrangler.jsonc
+  eval/                dataset, precomputed embeddings, eval commands
+  scripts/             banned character scan, helpers
+  .github/workflows/   ci, deploy
+  docker-compose.yml
+```
+
+## 12. Productionizing and scaling
+
+What exists for the submission: Cloudflare (Worker, R2) and Railway (API container, Postgres), with staging and production environments and CI gated deploys.
+
+What production would add, in order:
+1. Ingestion queue. Move parsing and embedding from in-process background tasks to a queue (Cloudflare Queues, SQS or Pub/Sub) with a separate worker service, so large uploads never compete with chat traffic and failures retry.
+2. Shared rate limit and session store. Move the in-memory login throttle and chat limits to Redis so they hold across replicas.
+3. Database. Managed Postgres with pgvector, read replica for retrieval, point in time recovery, and connection pooling.
+4. Secrets and rotation. A secrets manager with scheduled rotation of the JWT secret (two active keys during rotation) and provider keys.
+5. Tracing and alerting. OpenTelemetry traces, dashboards for latency, refusal rate, safety flags and cost, alerts on error rate and spend.
+6. SSO and tenancy. Microsoft Entra ID (common in pharma) and SAML for client organisations, and an organisation id on every table for multi tenancy.
+
+The same design on a hyperscaler:
+
+| Concern | Cloudflare and Railway (now) | AWS | GCP | Azure |
+|---|---|---|---|---|
+| Edge and static app | Workers, static assets | CloudFront, S3, WAF | Cloud CDN, Cloud Storage, Cloud Armor | Front Door, Blob Storage |
+| API container | Railway | ECS Fargate or App Runner | Cloud Run | Container Apps |
+| Postgres and vectors | Railway Postgres, pgvector | RDS or Aurora Postgres, pgvector | Cloud SQL or AlloyDB, pgvector | Azure Database for PostgreSQL, pgvector |
+| Files | R2 | S3 | Cloud Storage | Blob Storage |
+| Queue | Queues | SQS | Pub/Sub | Service Bus |
+| Secrets | Worker secrets, Railway variables | Secrets Manager | Secret Manager | Key Vault |
+| Models | Provider APIs | Bedrock (Claude) plus provider APIs | Vertex AI (Claude) plus provider APIs | Provider APIs |
+
+Running Claude through Bedrock or Vertex keeps model traffic inside the client's cloud account, which life sciences clients often require.
+
+## 13. Known limits
+
+- No OCR: scanned PDFs are rejected.
+- Tables inside labels are extracted as text, so complex dosing tables can lose their layout.
+- In-memory rate limits assume one API replica.
+- Moderation failing open is an accepted risk for availability (see Security.md).
+- English only.

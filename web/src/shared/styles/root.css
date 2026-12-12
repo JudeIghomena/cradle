@@ -1,0 +1,3 @@
+/* Build glue, not design: React mounts into #root, and display: contents makes the page's own
+   elements the children of <body>, exactly as in the mockups' DOM. */
+#root { display: contents; }

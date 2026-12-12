@@ -1,0 +1,214 @@
+// @vitest-environment node
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { apiAllowed, CSP, scopeFor } from "./edge";
+import worker from "./index";
+
+const SECRET = "s".repeat(48);
+
+function makeEnv(overrides: Partial<{ limited: boolean; assets: Record<string, string> }> = {}) {
+  const assets = overrides.assets ?? {
+    "/user/index.html": "<html>user</html>",
+    "/user/assets/app.js": "user js",
+    "/admin/index.html": "<html>admin</html>",
+  };
+  const limit = vi.fn(async (_: { key: string }) => ({ success: !overrides.limited }));
+  const env = {
+    APP_HOST: "app.test",
+    ADMIN_HOST: "netops.test",
+    API_ORIGIN: "https://api.internal.test",
+    PROXY_SHARED_SECRET: SECRET,
+    API_LIMITER: { limit },
+    ASSETS: {
+      fetch: async (req: Request) => {
+        const body = assets[new URL(req.url).pathname];
+        return body === undefined ? new Response("missing", { status: 404 }) : new Response(body, { status: 200 });
+      },
+    },
+  } as unknown as Env;
+  return { env, limit };
+}
+
+function mockApi(response: Response = new Response('{"ok":true}', { status: 200 })) {
+  const calls: Request[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push(new Request(input, init));
+      return response;
+    }),
+  );
+  return calls;
+}
+
+const call = (url: string, init?: RequestInit, env = makeEnv().env) => worker.fetch(new Request(url, init), env);
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("host routing", () => {
+  it("maps each host to its scope and refuses unknown hosts", async () => {
+    const { env } = makeEnv();
+    expect(scopeFor("app.test", env)).toBe("user");
+    expect(scopeFor("netops.test", env)).toBe("admin");
+    expect(scopeFor("evil.test", env)).toBeNull();
+    expect((await call("https://evil.test/")).status).toBe(404);
+  });
+
+  it("serves each host its own build", async () => {
+    expect(await (await call("https://app.test/", { headers: { Accept: "text/html" } })).text()).toContain("user");
+    expect(await (await call("https://netops.test/", { headers: { Accept: "text/html" } })).text()).toContain("admin");
+  });
+
+  it("never serves the admin build on the user host", async () => {
+    const response = await call("https://app.test/admin/index.html");
+    expect(response.status).toBe(404);
+  });
+
+  it("falls back to the app shell for client routes but not for missing files", async () => {
+    const page = await call("https://app.test/library", { headers: { Accept: "text/html" } });
+    expect(page.status).toBe(200);
+    expect(await page.text()).toContain("user");
+    expect((await call("https://app.test/assets/missing.js")).status).toBe(404);
+  });
+});
+
+describe("API access rules", () => {
+  it("blocks the admin API on the user host", () => {
+    expect(apiAllowed("user", "/api/admin/users")).toBe(false);
+    expect(apiAllowed("user", "/api/admin")).toBe(false);
+    expect(apiAllowed("user", "/api/chat")).toBe(true);
+  });
+
+  it("lets the admin host reach only sign in, /api/me and the admin API", () => {
+    expect(apiAllowed("admin", "/api/auth/google/start")).toBe(true);
+    expect(apiAllowed("admin", "/api/me")).toBe(true);
+    expect(apiAllowed("admin", "/api/admin/users")).toBe(true);
+    expect(apiAllowed("admin", "/api/chat")).toBe(false);
+    expect(apiAllowed("admin", "/api/documents")).toBe(false);
+    expect(apiAllowed("admin", "/api/administrator")).toBe(false);
+  });
+
+  it("refuses percent encoded API paths, which the API would decode past these rules", () => {
+    expect(apiAllowed("user", "/api/%61dmin/users")).toBe(false);
+    expect(apiAllowed("user", "/api/admin%2Fusers")).toBe(false);
+    expect(apiAllowed("admin", "/api/%6De")).toBe(false);
+    expect(apiAllowed("user", "/api/me")).toBe(true);
+  });
+
+  it("returns 404 for an encoded admin path on the user host without calling the API", async () => {
+    const calls = mockApi();
+    const response = await call("https://app.test/api/%61dmin/users");
+    expect(response.status).toBe(404);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("returns 404 at the edge without calling the API", async () => {
+    const calls = mockApi();
+    expect((await call("https://app.test/api/admin/users")).status).toBe(404);
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe("proxy", () => {
+  it("adds the shared secret, public host, client IP and request id, and drops spoofed ones", async () => {
+    const calls = mockApi();
+    const response = await call("https://app.test/api/me?x=1", {
+      headers: {
+        Cookie: "__Host-cradle_session=abc",
+        "CF-Connecting-IP": "203.0.113.9",
+        "X-Cradle-Proxy": "attacker",
+        "X-Cradle-Host": "netops.test",
+        "X-Cradle-Client-IP": "10.0.0.1",
+        "X-Forwarded-Host": "evil.test",
+        "CF-Ray": "abc-LHR",
+        "CDN-Loop": "cloudflare",
+      },
+    });
+    expect(response.status).toBe(200);
+    const [sent] = calls;
+    expect(sent!.url).toBe("https://api.internal.test/api/me?x=1");
+    expect(sent!.headers.get("X-Cradle-Proxy")).toBe(SECRET);
+    expect(sent!.headers.get("X-Cradle-Host")).toBe("app.test");
+    expect(sent!.headers.get("X-Cradle-Client-IP")).toBe("203.0.113.9");
+    expect(sent!.headers.get("X-Forwarded-Host")).toBeNull();
+    expect(sent!.headers.get("CF-Ray")).toBeNull();
+    expect(sent!.headers.get("CDN-Loop")).toBeNull();
+    expect(sent!.headers.get("CF-Connecting-IP")).toBeNull();
+    expect(sent!.headers.get("Host")).not.toBe("app.test");
+    expect(sent!.headers.get("Cookie")).toBe("__Host-cradle_session=abc");
+    expect(sent!.headers.get("X-Request-Id")).toBe(response.headers.get("X-Request-Id"));
+  });
+
+  it("passes API redirects and cookies to the browser instead of following them", async () => {
+    const calls = mockApi(
+      new Response(null, {
+        status: 302,
+        headers: { Location: "https://accounts.google.com/o/oauth2/v2/auth?x", "Set-Cookie": "__Host-cradle_signin=v" },
+      }),
+    );
+    const response = await call("https://app.test/api/auth/google/start");
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toContain("accounts.google.com");
+    expect(response.headers.get("Set-Cookie")).toContain("__Host-cradle_signin");
+    expect(calls[0]!.redirect).toBe("manual");
+  });
+
+  it("returns a generic 502 when the API is unreachable", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new Error("connect ECONNREFUSED 10.1.2.3"))));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const response = await call("https://app.test/api/me");
+    expect(response.status).toBe(502);
+    expect(await response.text()).not.toContain("10.1.2.3");
+  });
+
+  it("sends a failed sign in navigation back to the sign in page instead of JSON", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Promise.reject(new Error("down"))));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const response = await call("https://netops.test/api/auth/google/callback?code=x&state=y");
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/?signin=try_again");
+  });
+});
+
+describe("rate limit", () => {
+  it("keys the limit by host scope and client IP, and answers 429 when exceeded", async () => {
+    const calls = mockApi();
+    const { env, limit } = makeEnv({ limited: true });
+    const response = await call("https://app.test/api/me", { headers: { "CF-Connecting-IP": "198.51.100.4" } }, env);
+    expect(response.status).toBe(429);
+    expect(limit).toHaveBeenCalledWith({ key: "user:198.51.100.4" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("answers a rate limited sign in start with the try again state", async () => {
+    mockApi();
+    const { env } = makeEnv({ limited: true });
+    const response = await call("https://app.test/api/auth/google/start", undefined, env);
+    expect(response.status).toBe(302);
+    expect(response.headers.get("Location")).toBe("/?signin=try_again");
+  });
+});
+
+describe("security headers", () => {
+  it("are set on pages, API responses and errors", async () => {
+    mockApi();
+    for (const url of ["https://app.test/", "https://app.test/api/me", "https://app.test/api/admin/x"]) {
+      const response = await call(url, { headers: { Accept: "text/html" } });
+      expect(response.headers.get("Content-Security-Policy")).toBe(CSP);
+      expect(response.headers.get("Strict-Transport-Security")).toContain("max-age=63072000");
+      expect(response.headers.get("X-Frame-Options")).toBe("DENY");
+      expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
+      expect(response.headers.get("X-Powered-By")).toBeNull();
+    }
+  });
+
+  it("keep the admin console out of search engines", async () => {
+    const response = await call("https://netops.test/", { headers: { Accept: "text/html" } });
+    expect(response.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
+  });
+
+  it("allow no inline or third party scripts", () => {
+    expect(CSP).toContain("script-src 'self'");
+    expect(CSP).not.toContain("unsafe-inline");
+    expect(CSP).toContain("frame-ancestors 'none'");
+  });
+});

@@ -1,0 +1,33 @@
+/* Ported verbatim from design/mockups/netops-login.html <style> (approved 2026-12-12). Do not edit without Jude's approval. */
+/* Scoped with :where(.page-netops-login), which adds no specificity. */
+body:where(.page-netops-login) { min-height: 100vh; display: grid; place-items: center; padding: 24px; overflow: hidden; isolation: isolate; }
+  :where(.page-netops-login) .bg { position: fixed; inset: 0; z-index: -3; background: url("/img/lab-2000.jpg") center / cover no-repeat; transform: scale(1.04); animation: kenburns 40s ease-in-out infinite alternate; }
+  :where(.page-netops-login) .bg::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(236, 238, 231, 0.55), rgba(236, 238, 231, 0.88)); }
+  [data-theme="dark"] :where(.page-netops-login) .bg::after { background: linear-gradient(180deg, rgba(14, 16, 11, 0.7), rgba(14, 16, 11, 0.92)); }
+  @keyframes kenburns { to { transform: scale(1.12) translate(-1%, -1%); } }
+  /* Same family as the user sign-in, quieter and more formal: a faint grid says "console" */
+  :where(.page-netops-login) .aurora { position: fixed; border-radius: 50%; filter: blur(80px); z-index: -2; }
+  :where(.page-netops-login) .a1 { width: 560px; height: 560px; background: var(--olive-300); opacity: 0.45; top: -240px; left: 50%; margin-left: -280px; animation: drift 20s ease-in-out infinite; }
+  :where(.page-netops-login) .a2 { width: 380px; height: 380px; background: var(--olive-100); bottom: -160px; right: -80px; animation: drift 26s ease-in-out infinite reverse; }
+  [data-theme="dark"] :where(.page-netops-login) .a1 { opacity: 0.25; }
+  @keyframes drift { 50% { transform: translate(40px, 30px) scale(1.08); } }
+  :where(.page-netops-login) .grid-bg { position: fixed; inset: 0; z-index: -1; background-image: linear-gradient(var(--line) 1px, transparent 1px), linear-gradient(90deg, var(--line) 1px, transparent 1px); background-size: 48px 48px; mask-image: radial-gradient(ellipse at center, #000 25%, transparent 72%); -webkit-mask-image: radial-gradient(ellipse at center, #000 25%, transparent 72%); }
+
+  :where(.page-netops-login) .panel { width: min(420px, 100%); padding: 36px 32px 28px; border-radius: 26px; border: var(--border); box-shadow: 0 40px 80px -40px rgba(27, 29, 23, 0.35); animation: settle 0.9s var(--spring) both; }
+  :where(.page-netops-login) .top { display: flex; align-items: center; gap: 10px; margin-bottom: 32px; }
+  :where(.page-netops-login) .top .name { font-weight: 700; font-size: 18px; letter-spacing: -0.02em; }
+  :where(.page-netops-login) .badge { margin-left: auto; height: 24px; padding: 0 10px; border-radius: var(--r-pill); background: var(--olive-50); color: var(--olive-700); font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+  [data-theme="dark"] :where(.page-netops-login) .badge { color: var(--olive-300); }
+  :where(.page-netops-login) .lead { color: var(--muted); margin: 8px 0 24px; }
+  :where(.page-netops-login) .notices .signin-notice { margin-bottom: 16px; }
+  :where(.page-netops-login) .rules { margin: 20px 0 0; display: grid; font-size: 13px; color: var(--ink-2); }
+  :where(.page-netops-login) .rules div { display: flex; gap: 12px; align-items: center; padding: 11px 0; border-top: var(--border); }
+  :where(.page-netops-login) .rules div:first-child { border-top: 0; }
+  :where(.page-netops-login) .rules .lucide { color: var(--olive-600); }
+  :where(.page-netops-login) .foot { margin-top: 18px; font-size: 12px; color: var(--muted); text-align: center; }
+  :where(.page-netops-login) .corner { position: fixed; top: 16px; right: 16px; }
+
+  :where(.page-netops-login) .rise { animation: rise 0.8s var(--spring) both; }
+  :where(.page-netops-login) .d1 { animation-delay: 0.12s; } :where(.page-netops-login) .d2 { animation-delay: 0.2s; } :where(.page-netops-login) .d3 { animation-delay: 0.28s; } :where(.page-netops-login) .d4 { animation-delay: 0.36s; }
+  @keyframes settle { from { opacity: 0; transform: translateY(16px) scale(0.98); } }
+  @keyframes rise { from { opacity: 0; transform: translateY(10px); } }

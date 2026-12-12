@@ -1,0 +1,119 @@
+# Crew
+
+How Cradle was built: one engineer (Jude) directing an AI builder and two AI reviewers, with CI and security tests as hard gates. This file records the roles, the rules, and what actually happened, so the process can be repeated and judged.
+
+## 1. Roles
+
+| Member | Who | Owns | Never does |
+|---|---|---|---|
+| Lead | Jude | Problem framing, product and design decisions, scope cuts, approvals for every merge to `main`, the README reasoning sections, all secrets and accounts | Paste secrets into the AI chat |
+| Builder | Claude Code (main session) | Writing code, tests and docs; running CI locally; fixing review and CI findings; keeping these docs current | Merge to `main` without Jude's approval; invent scope outside Implementation.md |
+| Reviewer A, correctness and leanness | Claude subagent, fresh context per review | Logic bugs, broken contracts between web and API, dead or bloated code, needless edge case handling, unclear names, missing tests, banned characters in user visible text | Write code; review security |
+| Reviewer B, security and design | Claude subagent, fresh context per review | Auth and access control, IDOR, injection, secrets in code or logs, unsafe output rendering, headers, and whether the UI matches the approved design | Write code; review style |
+| Grand Masters | Security specialist agents (Argus, Janus, Aegis) | Phase end attack and defence tests against staging | Run against production or anything outside Cradle |
+
+Reviewers start with fresh context and receive the diff and the relevant docs, not the builder's reasoning, so they are not anchored on the builder's conclusions.
+
+## 2. Workflow per phase
+
+```mermaid
+flowchart LR
+  P[Plan item in Implementation.md] --> B[Builder writes code and tests]
+  B --> L[Local checks pass]
+  L --> PR[Pull request into staging]
+  PR --> CI{CI}
+  CI -- fail --> F1[Builder fixes] --> CI
+  CI -- pass --> R[Reviewer A and B in parallel]
+  R -- findings --> F2[Builder fixes or answers each one] --> CI
+  R -- pass --> M[Merge to staging, auto deploy]
+  M --> G{Grand Masters test on staging}
+  G -- findings --> F3[Fix through a new PR] --> M
+  G -- pass --> J{Jude approves release}
+  J --> MAIN[Release PR staging into main, production deploy]
+```
+
+Rules
+- No code before its item exists in Implementation.md. A better approach found mid build is written back into the doc first.
+- One pull request per phase (two if large). Small enough to review in minutes.
+- A single failing CI check or unresolved review finding blocks the merge.
+- Either reviewer may challenge the other's finding or the builder's fix. Jude decides and the decision is logged below.
+- When CI fails, the builder reads the log, fixes the cause (not the test), and records anything non obvious in the CI log section.
+
+## 3. CI gates
+
+Every pull request into `staging` or `main` runs:
+
+| Check | Tool | Fails when |
+|---|---|---|
+| Python lint and format | ruff | Any lint error |
+| Python types | mypy (strict on `cradle/`) | Any type error |
+| API tests | pytest with a pgvector Postgres service | Any failure |
+| Web lint and types | oxlint (eslint's TypeScript plugin does not support TypeScript 7 yet), tsc | Any error or warning |
+| Web and Worker tests | vitest | Any failure |
+| Build | vite build, wrangler dry run for staging and production, API Docker image build, `alembic check` (models match migrations) | Build fails or schema drift |
+| Retrieval eval | `eval/` with precomputed embeddings (added in Phase 2) | Hit rate at 5 or MRR below threshold |
+| Secret scan | gitleaks | Any finding |
+| Dependency audit | pip-audit, npm audit | High or critical finding |
+| Banned characters | `scripts/check_banned_chars.py` | Em dash, en dash as punctuation, or markdown bold in user visible strings and prompts |
+
+## 4. Grand Masters gates
+
+| Phase | Crew | Scope | Result |
+|---|---|---|---|
+| 1 Foundation and access | Aegis, Janus | Secrets, CI permissions, Docker image, branch settings; OAuth flow tampering, token forgery, role bypass | Pending |
+| 2 RAG engine | Argus, Janus | API map, upload abuse, SQL injection, IDOR, R2 access | Pending |
+| 3 User side | Argus, Janus, Aegis | Headers and CSP, XSS, rate limit and daily cap bypass, CORS | Pending |
+| 4 Admin side and ship | Janus, Aegis | Prompt injection through chat and documents, admin route abuse, full re-verify | Pending |
+
+Tests run against staging only. API keys used for live prompt injection tests are short lived, created and revoked by Jude, and never pass through the AI session.
+
+## 5. Reviewer briefs
+
+Reviewer A receives:
+- The diff, Implementation.md item(s) being shipped, Architecture.md.
+- Asks: Does it do what the item says? Any logic bug, race, or broken contract with the other side? Anything that can be deleted without losing behaviour? Any edge case handled that the item did not ask for and nobody will hit? Are tests meaningful (would they fail if the code broke)? Any banned characters in user visible text?
+- Returns: findings ranked by severity, each with file, line and a concrete failure scenario. PASS or FAIL.
+
+Reviewer B receives:
+- The diff, Security.md, the approved design files (for UI changes).
+- Asks: Is every new route authenticated and, where needed, admin only? Is every query owner scoped? Any injection, unsafe rendering, secrets in code or logs, weak cookie or header settings? Does the UI match the approved design exactly? There must be no deviations from it: any visible difference from the mockup (layout, spacing, colour, type, icons, copy, states, motion) that Jude has not approved fails the review. UI pull requests must attach side by side mockup and build screenshots at 1440, 1024 and 375 px, light and dark.
+- Returns: findings ranked by severity with a concrete exploit or mismatch. PASS or FAIL.
+
+## 6. Working with AI: do's and don'ts
+
+Draft from practice; Jude edits this into his own words before submission.
+
+Do
+- Decide the design and scope first, in writing, then let the builder implement against it.
+- Keep the builder's instructions in files (CLAUDE.md, these docs), not in chat memory, so every session starts from the same rules.
+- Review with fresh context agents that see the diff, not the builder's reasoning.
+- Make quality machine checked where possible (CI, evals, scans) so standards do not depend on anyone remembering them.
+- Read the code that matters most yourself: auth, data access, prompts.
+
+Don't
+- Paste secrets into an AI chat, or let an agent create or hold keys.
+- Accept large generated changes without tests that would fail if they were wrong.
+- Let the model write the reasoning a reviewer wants to hear from a person.
+- Let an agent widen scope because it can; cut list first.
+
+## 7. Decision and challenge log
+
+| Time | Decision or challenge | Raised by | Outcome |
+|---|---|---|---|
+| 2026-12-12 | Option 1 (chat with docs) in a life sciences setting, FDA labels as demo corpus | Jude | Adopted |
+| 2026-12-12 | Stack: Cloudflare Worker and R2, Railway API and Postgres with pgvector | Jude | Adopted |
+| 2026-12-12 | Embeddings via Voyage; OpenAI used for moderation and as eval judge; same model for documents and queries | Jude, Builder | Adopted |
+| 2026-12-12 | Add user and admin sign in and a lean admin console; split build into user side and admin side | Jude | Adopted |
+| 2026-12-12 | Google only sign in (no passwords, no GitHub); own OpenID Connect code instead of a managed auth service; open sign in with daily cap, invite only as a setting | Jude | Adopted |
+| 2026-12-12 | Admin console on its own host (`netops.cradlenest.app`), user app on `cradlenest.app`; admin API blocked on the app host | Jude | Adopted |
+| 2026-12-12 | Admins use dedicated Google accounts from an `ADMIN_EMAILS` allowlist, separate from user accounts; no shared admin login; no promoting admins inside the app | Jude | Adopted (replaces same account for both) |
+| 2026-12-12 | Domain `cradlenest.app` (user app) and `netops.cradlenest.app` (admin console); staging on `staging.` and `netops-staging.` | Jude | Adopted |
+| 2026-12-12 | Design system and references to be chosen from research before Phase 1 code | Jude | Done: M4 direction and all 14 mockups approved |
+| 2026-12-12 | Sessions shortened to 2 hours for users as well as admins; session epoch added so sign out revokes tokens on the server | Jude, Builder | Adopted |
+| 2026-12-12 | Segmented control thumb re-measures after web fonts load, unlike the mockup, which could overhang 6 px on a cold load | Builder | Adopted by Jude |
+
+## 8. CI and review log
+
+| PR | Phase | CI result | Reviewer A | Reviewer B | Grand Masters | Notes |
+|---|---|---|---|---|---|---|
+| Pre PR (no repo yet) | 1, items 1.2 to 1.7 sign in pages | Local: ruff, mypy, pytest 74, tsc, vitest 40, npm audit and pip-audit clean | FAIL then fixed: sign in throttle counted twice and answered JSON on a browser navigation; untested policy branches; sign out needed a valid session; first sign in race gave a 500; Host and cf headers forwarded; small bloat and doc drift | PASS with condition, then fixed: percent encoded `/api/%61dmin` passed the Worker block (API decodes paths), so the Worker now refuses encoded paths and every admin route has a router level admin check; non ASCII state gave a 500; throttle reset on a key flood; three risks documented in Security.md | Not yet (runs on staging) | Both sign in pages matched the mockups in source review and an automated element by element comparison |

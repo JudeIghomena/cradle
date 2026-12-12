@@ -1,0 +1,49 @@
+// One Worker, two hosts: cradlenest.app (user app) and netops.cradlenest.app (admin console).
+// Values here are not secret. PROXY_SHARED_SECRET is a Wrangler secret (.dev.vars locally).
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "cradle-web",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-12",
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    // Every request goes through the Worker, which picks dist/user or dist/admin by host.
+    "run_worker_first": true,
+    "html_handling": "none",
+    "not_found_handling": "none"
+  },
+  "vars": {
+    "APP_HOST": "localhost:8787",
+    "ADMIN_HOST": "netops.localhost:8787",
+    "API_ORIGIN": "http://127.0.0.1:8000"
+  },
+  "secrets": { "required": ["PROXY_SHARED_SECRET"] },
+  // Burst limit at the edge; the API adds its own sign in throttle and per user chat limit.
+  "ratelimits": [{ "name": "API_LIMITER", "namespace_id": "1001", "simple": { "limit": 120, "period": 60 } }],
+  "observability": { "enabled": true, "head_sampling_rate": 1, "traces": { "enabled": true } },
+  // Deployed environments. API_ORIGIN (the Railway URL) is passed at deploy time from a GitHub
+  // variable; vars, secrets and bindings are not inherited, so each environment repeats them.
+  "env": {
+    "staging": {
+      "name": "cradle-web-staging",
+      "routes": [
+        { "pattern": "staging.cradlenest.app", "custom_domain": true },
+        { "pattern": "netops-staging.cradlenest.app", "custom_domain": true }
+      ],
+      "vars": { "APP_HOST": "staging.cradlenest.app", "ADMIN_HOST": "netops-staging.cradlenest.app", "API_ORIGIN": "" },
+      "secrets": { "required": ["PROXY_SHARED_SECRET"] },
+      "ratelimits": [{ "name": "API_LIMITER", "namespace_id": "1002", "simple": { "limit": 120, "period": 60 } }]
+    },
+    "production": {
+      "name": "cradle-web",
+      "routes": [
+        { "pattern": "cradlenest.app", "custom_domain": true },
+        { "pattern": "netops.cradlenest.app", "custom_domain": true }
+      ],
+      "vars": { "APP_HOST": "cradlenest.app", "ADMIN_HOST": "netops.cradlenest.app", "API_ORIGIN": "" },
+      "secrets": { "required": ["PROXY_SHARED_SECRET"] },
+      "ratelimits": [{ "name": "API_LIMITER", "namespace_id": "1003", "simple": { "limit": 120, "period": 60 } }]
+    }
+  }
+}

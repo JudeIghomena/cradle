@@ -1,0 +1,213 @@
+"""Sign in with Google, sign out, and the current account.
+
+The host decides the scope: cradlenest.app signs in users, netops.cradlenest.app signs in admins.
+Redirect URIs and post sign in destinations are built from settings, never from the request, so a
+forged Host header cannot send a code or a session anywhere else.
+"""
+
+import hmac
+import secrets
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from cradle import audit
+from cradle.auth.deps import current_user, sign_in_allowed
+from cradle.auth.google import GoogleClient, GoogleError, GoogleIdentity, get_google, new_pkce_pair
+from cradle.auth.policy import Decision, decide_sign_in
+from cradle.auth.sessions import (
+    SESSION_COOKIE,
+    SIGNIN_COOKIE,
+    clear_session_cookie,
+    clear_signin_cookie,
+    issue_session,
+    read_session,
+    read_signin_cookie,
+    set_session_cookie,
+    set_signin_cookie,
+)
+from cradle.core.config import Settings, get_settings
+from cradle.core.db import get_db
+from cradle.core.edge import Scope, host_for_scope, public_host, public_scheme, scope_for_host
+from cradle.core.logging import log
+from cradle.models import Invite, User
+
+router = APIRouter()
+
+# Routes reachable without a session. Everything else under /api must depend on current_user.
+PUBLIC_ROUTES = frozenset({"/api/auth/google/start", "/api/auth/google/callback", "/api/auth/signout"})
+
+
+def _scope(request: Request, settings: Settings) -> Scope:
+    scope = scope_for_host(public_host(request), settings)
+    assert scope is not None  # the edge guard has already refused unknown hosts
+    return scope
+
+
+def _redirect_uri(scope: Scope, settings: Settings) -> str:
+    return f"{public_scheme(settings)}://{host_for_scope(scope, settings)}/api/auth/google/callback"
+
+
+def _back_to_sign_in(code: str) -> RedirectResponse:
+    # Fixed path plus a fixed code: nothing from the request is reflected. The page shows the state.
+    response = RedirectResponse(f"/?signin={code}", status_code=302)
+    clear_signin_cookie(response)
+    return response
+
+
+@router.get("/api/auth/google/start")
+def google_start(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    google: GoogleClient = Depends(get_google),
+) -> RedirectResponse:
+    scope = _scope(request, settings)
+    if not sign_in_allowed(request):
+        # A top level navigation: answer with the sign in page's own state, not a JSON error.
+        log.warning("signin.throttled", scope=scope)
+        return _back_to_sign_in("try_again")
+    state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    verifier, challenge = new_pkce_pair()
+    url = google.authorization_url(
+        redirect_uri=_redirect_uri(scope, settings), state=state, nonce=nonce, code_challenge=challenge
+    )
+    response = RedirectResponse(url, status_code=302)
+    set_signin_cookie(
+        response, {"state": state, "nonce": nonce, "verifier": verifier, "scope": scope}, settings
+    )
+    return response
+
+
+def _find_account(db: Session, identity: GoogleIdentity) -> tuple[User | None, bool]:
+    """Accounts are keyed by Google subject id. Returns (account, email_taken_by_another_account)."""
+    existing = db.execute(select(User).where(User.google_sub == identity.sub)).scalar_one_or_none()
+    taken = (
+        db.execute(
+            select(User.id).where(User.email == identity.email, User.google_sub != identity.sub)
+        ).first()
+        is not None
+    )
+    return existing, taken
+
+
+@router.get("/api/auth/google/callback")
+def google_callback(
+    request: Request,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+    google: GoogleClient = Depends(get_google),
+) -> RedirectResponse:
+    scope = _scope(request, settings)
+    pending: dict[str, Any] | None = read_signin_cookie(request.cookies.get(SIGNIN_COOKIE), settings)
+    if (
+        error
+        or not code
+        or not state
+        or pending is None
+        or pending.get("scope") != scope
+        or not hmac.compare_digest(state.encode(), str(pending.get("state", "")).encode())
+    ):
+        log.warning("signin.failed", scope=scope, reason="state", google_error=bool(error))
+        return _back_to_sign_in("try_again")
+
+    try:
+        id_token = google.exchange_code(
+            code=code, redirect_uri=_redirect_uri(scope, settings), code_verifier=str(pending["verifier"])
+        )
+        identity = google.verify_id_token(id_token, nonce=str(pending["nonce"]))
+    except GoogleError as exc:
+        log.warning("signin.failed", scope=scope, reason=str(exc))
+        return _back_to_sign_in("try_again")
+
+    existing, email_taken = _find_account(db, identity)
+    if email_taken:
+        decision = Decision(allowed=False, reason="Email already belongs to another account")
+    else:
+        invited = (
+            db.execute(select(Invite.email).where(func.lower(Invite.email) == identity.email)).first()
+            is not None
+        )
+        decision = decide_sign_in(identity, scope, settings=settings, existing=existing, invited=invited)
+
+    if not decision.allowed:
+        audit.record(
+            db,
+            "signin.refused",
+            target_type="google_account",
+            target_id=identity.sub,
+            reason=decision.reason,
+            details={"scope": scope, "email": identity.email},
+        )
+        db.commit()
+        log.info("signin.refused", scope=scope, reason=decision.reason)
+        return _back_to_sign_in("refused")
+
+    assert decision.kind is not None
+    user = existing or User(
+        google_sub=identity.sub, email=identity.email, name=identity.name, kind=decision.kind
+    )
+    user.email = identity.email  # Google emails can change; the subject id cannot.
+    user.name = identity.name or user.name
+    user.last_login_at = datetime.now(UTC)
+    db.add(user)
+    try:
+        db.flush()
+    except IntegrityError:
+        # Two first sign ins for the same Google account at once; the other one created the account.
+        db.rollback()
+        log.info("signin.race", scope=scope)
+        return _back_to_sign_in("try_again")
+    if scope == "admin":
+        audit.record(db, "admin.signin", actor_id=user.id, details={"scope": scope})
+    db.commit()
+    log.info("signin.ok", scope=scope, user_id=str(user.id), new_account=existing is None)
+
+    token, max_age = issue_session(user.id, scope, user.session_epoch, settings)
+    response = RedirectResponse("/", status_code=302)
+    clear_signin_cookie(response)
+    set_session_cookie(response, token, max_age)
+    return response
+
+
+@router.post("/api/auth/signout", status_code=204)
+def sign_out(
+    request: Request, db: Session = Depends(get_db), settings: Settings = Depends(get_settings)
+) -> Response:
+    # No session needed: an expired or revoked cookie must still be clearable. The edge middleware
+    # still requires a same origin Origin header, so another site cannot sign people out.
+    token = request.cookies.get(SESSION_COOKIE)
+    claims = read_session(token, settings) if token else None
+    if claims is not None:
+        # Ends this session and every other one for the account, on the server, not just this cookie.
+        # Only a token that is still current can bump the epoch, so an old copy cannot.
+        db.execute(
+            update(User)
+            .where(User.id == claims.user_id, User.session_epoch == claims.epoch)
+            .values(session_epoch=User.session_epoch + 1)
+        )
+        db.commit()
+        log.info("signout", user_id=str(claims.user_id))
+    response = Response(status_code=204)
+    clear_session_cookie(response)
+    return response
+
+
+class Me(BaseModel):
+    id: str
+    name: str
+    email: str
+    kind: str
+
+
+@router.get("/api/me")
+def me(user: User = Depends(current_user)) -> Me:
+    return Me(id=str(user.id), name=user.name, email=user.email, kind=user.kind)

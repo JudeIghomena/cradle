@@ -1,0 +1,109 @@
+# Implementation
+
+Cradle is built in four phases inside a 24 hour budget. Each phase ends in something that runs, passes CI, is reviewed by the crew, and passes a Grand Masters test on staging before it is released to `main`. See [Crew.md](Crew.md) for the gates and [Architecture.md](Architecture.md) for the system design.
+
+## Release flow (every phase)
+
+1. Feature branch from `staging`, one pull request per phase (two if a phase is large).
+2. CI must pass: lint, type check, unit tests, retrieval eval, secret scan, dependency audit, banned character scan.
+3. Reviewer A (correctness and leanness) and Reviewer B (security, secrets, design match) review in parallel. Every finding is fixed or answered in the PR.
+4. Merge into `staging`. Railway and Cloudflare deploy staging automatically.
+5. Grand Masters test on staging, scoped to the phase. Findings are fixed through the same PR flow.
+6. Release PR `staging` into `main` after Jude approves. Production deploys automatically.
+
+## Phase overview
+
+| Phase | Hours | Theme | Exit condition |
+|---|---|---|---|
+| 1 | 0 to 5 | Foundation and access | Design system approved. A user and an admin can each sign in on staging and see an empty app shell. CI green. |
+| 2 | 5 to 11 | RAG engine (API) | A signed in user can upload a label and get a streamed, cited answer from the API. Refusal and safety paths work. Retrieval eval gates CI. |
+| 3 | 11 to 17 | User side build | The full user app matches the approved design: chat, live work panel, source drawer, library, uploads, history. |
+| 4 | 17 to 24 | Admin side build and ship | Lean admin console works. Hardening done. Production live. Docs, screenshots and video done. |
+
+If the clock runs short, cut in this order: eval results page, conversation history (keep the current session only), OpenAI embedding comparison, invite only mode (keep open sign in with the daily cap).
+
+---
+
+## Phase 1: Foundation and access (hours 0 to 5)
+
+Goal: everything later phases stand on, including authentication, so that no route is ever built without it.
+
+| Item | Files | Approach | Acceptance |
+|---|---|---|---|
+| 1.1 Design system | `design/` (local), `web/src/styles/` | Pick the reference direction and design system from the research board. Encode tokens (color, type, spacing, radius) once, as CSS variables, used by both the user and admin apps. | Jude approves the board and the login, chat and admin mockups. |
+| 1.2 Repo and tooling | root, `api/pyproject.toml`, `web/package.json` | Monorepo: `api/` (Python 3.13, FastAPI, SQLAlchemy 2, Alembic, uv) and `web/` (React, Vite, TypeScript, plus a small Cloudflare Worker). | `uv run pytest` and `npm test` run locally. |
+| 1.3 Local stack | `docker-compose.yml`, `api/Dockerfile` | Postgres 17 with pgvector, and the API container. One command brings it up. | `docker compose up` serves `/healthz`. |
+| 1.4 Database schema | `api/alembic/` | Tables: users, documents, chunks, conversations, messages, audit_log. HNSW index on embeddings, GIN index on the full text column. | Migration applies cleanly from empty in CI. |
+| 1.5 Auth API | `api/cradle/auth/` | Google sign in only, OpenID Connect with PKCE, `state` and `nonce` (httpx exchange, PyJWT verification). ID token verified (signature, issuer, audience, expiry, nonce, `email_verified`). Users keyed by Google subject id. Session is a JWT HS256 with the algorithm pinned, in an httpOnly Secure SameSite=Strict cookie. The short lived sign in cookie holding `state`, `nonce` and the PKCE verifier is SameSite=Lax, because it must survive the redirect back from Google. Unsafe methods also check `Origin`. Separate account kinds: admin accounts are dedicated Google accounts in `ADMIN_EMAILS` and work only on the admin host; everyone else is a user and works only on the app host. `SIGNUP_MODE` open or invite, daily question cap. | Tests with a fake Google issuer: valid sign in, bad state, bad nonce, wrong audience, unverified email, disabled user, invite only refusal, admin email refused on the app host, non allowlisted email refused on the admin host, token tampering, `alg: none` rejected, user session blocked from admin routes. |
+| 1.6 Worker shell | `web/worker/` | One Worker on two hosts. `cradlenest.app` serves the user build and blocks `/api/admin/*`; `netops.cradlenest.app` serves the admin build and forwards only `/api/auth/*`, `/api/me` and `/api/admin/*`. Both builds deploy as one assets directory (`dist/user`, `dist/admin`); the Worker runs first and prefixes the path by host, so neither host can fetch the other's files. Proxies to Railway on the same origin (so no CORS), adds a request id and the shared secret, applies a per minute rate limit, sets security headers. | Vitest covers host routing (admin API blocked on the app host), proxy, headers and rate limit. |
+| 1.7 Login pages and app shells | `web/src/user/`, `web/src/admin/` | Two builds. `cradlenest.app/login` and `netops.cradlenest.app/login`, each with Continue with Google and its own look and copy. Empty user shell and admin shell behind route guards. | A non allowlisted account is refused on the admin host; an admin account is refused on the app host. |
+
+1.7 notes (in progress). Both sign in pages are ported and match the approved mockups element for element: boxes, computed styles, text, attributes, animations and pseudo elements were compared at 1440, 1024 and 375 px, light and dark, plain and with both sign in result states. Approved CSS is copied verbatim; each page's own style block is scoped with `:where(.page-x)` on `<body>`, which adds no specificity. Fonts (Hanken Grotesk, Source Serif 4) and the Unsplash photos are self hosted because the CSP allows only self. `theme.js` is an external file so the saved theme applies before first paint without an inline script. The app reads `?signin=` once and removes it with `history.replaceState`. A test fails if two stylesheets in one bundle define the same keyframe name, since page local names share one namespace once bundled. Both tsconfig projects set `noEmit`: `tsc -b` had been writing `.js` beside sources, and Vite resolves `.js` before `.tsx`, so stale output could shadow source. Still to do: signed in shells and the error pages.
+| 1.8 CI/CD | `.github/workflows/` | `ci.yml` on every PR into `staging` and `main`. `deploy-worker.yml` deploys the Worker on push. Railway deploys the API from `staging` and `main` and waits for CI. Branch protection on both branches. | A failing test blocks merge. |
+
+Grand Masters gate: Aegis (secrets, CI permissions, Docker image, branch settings) and Janus (auth: OAuth flow tampering, state and nonce replay, token forgery, role bypass, session handling).
+
+---
+
+## Phase 2: RAG engine (hours 5 to 11)
+
+Goal: the full question answering pipeline in the API, tested, before any chat UI exists.
+
+| Item | Files | Approach | Acceptance |
+|---|---|---|---|
+| 2.1 Upload and storage | `api/cradle/documents/` | Multipart upload through the Worker. Checks: PDF, TXT or MD by content sniffing, not file name; 20 MB and 300 page limits. Original stored in R2 under a random key. Documents are private to their owner, or shared when uploaded by an admin. | Tests: wrong type, too large, another user's document is invisible (IDOR probe). |
+| 2.2 Parsing and chunking | `api/cradle/ingest/` | pypdf for PDFs. Chunking follows the label structure: numbered section headings (for example 2.1, 5.1) start new chunks, long sections split at paragraph boundaries near 800 tokens with a small overlap. Each chunk keeps document, section number, heading and page range. Runs as a background task; document status moves uploaded, processing, ready or failed. | Unit tests on a real label fixture: sections detected, page numbers correct. |
+| 2.3 Embeddings | `api/cradle/embeddings/` | `Embedder` interface. Voyage adapter (document mode for chunks, query mode for questions) in production. OpenAI adapter used only by the comparison eval. Batched calls with retry. | Adapter tests against a fake client. |
+| 2.4 Hybrid retrieval | `api/cradle/retrieval/` | Two queries in Postgres: pgvector cosine top 20, and full text top 20 using `websearch_to_tsquery`. Fused with Reciprocal Rank Fusion (k = 60), top 6 passages kept. Visibility filter (own documents plus shared) applied inside the SQL. | Tests on fixture data; exact drug names and section numbers are found by the keyword leg. |
+| 2.5 Safety check | `api/cradle/guardrails/` | OpenAI moderation runs at the same time as retrieval. Self harm intent returns the safety response with crisis lines. Other flagged content gets a short decline. If moderation is unavailable the request continues and the event is logged (accepted risk, see Security.md). | Tests with a fake moderation client for each path. |
+| 2.6 Answering | `api/cradle/answer/` | Claude with a fixed system prompt (rules, citation format, writing rules). Passages go in the user turn inside tags marked as untrusted reference text. If retrieval finds nothing relevant, Cradle refuses without calling the model. Citations are checked after generation: any citation to a passage that was not supplied is removed. Output passes through the sanitizer (no em dashes, no markdown symbols). | Tests: answer cites only supplied passages; out of scope question returns the refusal state. |
+| 2.7 Streaming endpoint | `api/cradle/chat/` | `POST /api/chat` returns server sent events: `stage` (checking, searching, reading), `passages`, `token`, `done` (citations and metrics: latency, tokens, cost). Rate limit 30 per minute per user. Each answer is stored with its metrics. | Integration test reads the full event stream. |
+| 2.8 Retrieval eval in CI | `eval/` | About 25 questions over the demo labels, each with the expected document and section. Query and chunk embeddings are precomputed and committed, so CI needs no API key. Metrics: hit rate at 5 and mean reciprocal rank, with a minimum that fails the build. | CI fails if retrieval quality drops below the threshold. |
+
+Grand Masters gate: Argus (map the API) and Janus (upload abuse, path tricks, SQL injection, IDOR on documents and conversations, R2 key guessing).
+
+---
+
+## Phase 3: User side build (hours 11 to 17)
+
+Goal: the product a user sees, matching the approved design.
+
+| Item | Files | Approach | Acceptance |
+|---|---|---|---|
+| 3.1 App layout | `web/src/user/` | Familiar assistant layout: left sidebar (new chat, history, library), centered thread, composer at the bottom, right work panel. | Matches the approved mockup at desktop, tablet and phone widths. |
+| 3.2 Chat and streaming | `web/src/user/chat/` | Reads the event stream; answers render as text (never raw HTML). Citations render as section chips. | Streaming, stop, and retry work. |
+| 3.3 Live work panel | `web/src/user/work/` | Shows each stage as it happens: safety check, search (keyword and vector hits), passages chosen, then answer metrics. Clicking a citation switches the panel to the source passage with the cited sentences highlighted. | Every answer can be traced to its passages in one click. |
+| 3.4 Library and upload | `web/src/user/library/` | Own documents plus the shared library. Drag and drop upload with progress and processing status. Delete own documents. | Upload to ready flow works end to end on staging. |
+| 3.5 States | across `web/src/user/` | Empty state, refusal, safety response, errors with a clear next step, signed out. | Each state appears in a screenshot. |
+| 3.6 Account | `web/src/user/account/` | Profile from Google (name, email), questions left today, sign out. | Sign out clears the session. |
+
+Grand Masters gate: Argus, Janus, Aegis (security headers and CSP, XSS through answers and file names, rate limit and daily cap bypass, CORS).
+
+---
+
+## Phase 4: Admin side build and ship (hours 17 to 24)
+
+Goal: a lean admin console, then production.
+
+| Item | Files | Approach | Acceptance |
+|---|---|---|---|
+| 4.1 Admin overview | `web/src/admin/`, `api/cradle/admin/` | Today at a glance: questions, refusal rate, safety flags, average latency, cost. | Numbers match the messages table. |
+| 4.2 Users | same | List user accounts, disable or enable (disabling also bumps the session epoch so open sessions end at once), set daily question limit, manage invites in invite only mode. Read only list of admin accounts (managed in Railway). Every action written to the audit log. | Tests: only admins can call these routes; actions are audited. |
+| 4.3 Shared library | same | Upload, delete and reprocess shared documents; see status and chunk counts. | Shared documents appear for every user. |
+| 4.4 Activity | same | Table of recent questions with outcome (answered, refused, flagged), latency, tokens and cost, filterable. | Filters work; no answer text needed to triage. |
+| 4.5 Eval results | same, `eval/` | Shows the latest manual answer eval run (faithfulness, citation accuracy, refusal accuracy, judged by OpenAI). | Latest run visible. First to cut if behind. |
+| 4.6 Hardening | across | Prompt injection defence for both chat input and instructions hidden inside uploaded documents; size limits everywhere; structured JSON logs with request ids. | Janus prompt injection cases pass. |
+| 4.7 Production | Railway, Cloudflare | Production environment, secrets set by Jude, release PR into `main`. | Production smoke test passes. |
+| 4.8 Docs and media | `README.md`, all docs | Final docs, screenshots, short video. Jude writes the README reasoning sections. | Submission checklist complete. |
+
+Grand Masters gate: Janus (prompt injection through chat and documents, admin route abuse) and Aegis (full re-verify of earlier findings).
+
+---
+
+## Implementation history
+
+| Date | Phase | What happened |
+|---|---|---|
+| 2026-12-12 | Phase 1 | Crew review findings fixed (encoded admin path, sign in throttle, sign out, first sign in race, headers). Sessions 2 hours for everyone; session epoch so sign out revokes tokens. CI written: `ci.yml` (API, web, secrets and banned characters) and `deploy-worker.yml` (skips until Cloudflare secrets exist); Worker staging and production environments; oxlint replaces eslint. Error page mockups made for approval. 79 API tests, 40 web tests. |
+| 2026-12-12 | Phase 1 | 1.2 to 1.6 built and tested (repo tooling, local stack, schema, Google sign in, Worker). Sign in result states and favicons approved. 1.7 sign in pages ported exactly; self hosted fonts and photos; 36 web tests and 49 API tests pass. |
+| 2026-12-12 | Planning | Option 1 chosen, stack and crew agreed, scope cut list agreed. Auth, user and admin builds added at Jude's request. Docs written before code. Switched to Google only sign in (no passwords), open sign in with a daily cap, invite only as a setting. |

@@ -1,0 +1,26 @@
+# macOS and external drive
+.DS_Store
+._*
+
+# Local only
+design/
+.env
+.env.*
+!.env.example
+*.local
+.dev.vars
+
+# Python
+__pycache__/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Node
+node_modules/
+dist/
+.wrangler/
+coverage/
+!.env.example

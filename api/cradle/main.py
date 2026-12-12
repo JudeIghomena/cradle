@@ -1,0 +1,112 @@
+"""Cradle API entry point."""
+
+from collections.abc import Awaitable, Callable
+
+import structlog
+from fastapi import FastAPI, Request, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from cradle.admin import router as admin_router
+from cradle.auth.routes import router as auth_router
+from cradle.core.config import get_settings
+from cradle.core.db import get_engine
+from cradle.core.edge import (
+    REQUEST_ID_HEADER,
+    came_through_worker,
+    origin_allowed,
+    public_host,
+    request_id_from,
+    scope_for_host,
+)
+from cradle.core.logging import configure_logging, log
+from cradle.core.throttle import SlidingWindow
+
+PUBLIC_PATHS = frozenset({"/healthz"})
+
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Cache-Control": "no-store",
+}
+
+
+def _error(status: int, message: str, request_id: str) -> JSONResponse:
+    return JSONResponse({"error": message, "request_id": request_id}, status_code=status)
+
+
+SERVER_ERROR = "Server error. Try again; if it keeps happening, quote this request id."
+
+
+async def _call(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+    """Run the route; an unhandled error becomes a generic 500 here, inside the middleware,
+    so it still gets the security headers (Starlette's catch-all handler runs outside it)."""
+    try:
+        return await call_next(request)
+    except Exception:
+        log.exception("unhandled_error")
+        return _error(500, SERVER_ERROR, request.state.request_id)
+
+
+def create_app() -> FastAPI:
+    configure_logging()
+    app = FastAPI(title="Cradle API", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.auth_throttle = SlidingWindow(get_settings().auth_attempts_per_window, 15 * 60)
+    app.include_router(auth_router)
+    app.include_router(admin_router)
+
+    @app.middleware("http")
+    async def edge_guard(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
+        settings = get_settings()
+        request_id = request_id_from(request)
+        request.state.request_id = request_id
+        structlog.contextvars.clear_contextvars()
+        structlog.contextvars.bind_contextvars(request_id=request_id, path=request.url.path)
+
+        if request.url.path not in PUBLIC_PATHS:
+            # Requests that skip the Worker are refused without saying why.
+            if not came_through_worker(request, settings):
+                log.warning("edge.refused", reason="proxy_secret")
+                response: Response = _error(404, "Not found", request_id)
+            elif scope_for_host(public_host(request), settings) is None:
+                log.warning("edge.refused", reason="unknown_host")
+                response = _error(404, "Not found", request_id)
+            elif not origin_allowed(request, settings):
+                log.warning("edge.refused", reason="origin")
+                response = _error(403, "This request was blocked. Reload the page and try again.", request_id)
+            else:
+                response = await _call(request, call_next)
+        else:
+            response = await _call(request, call_next)
+
+        for name, value in SECURITY_HEADERS.items():
+            response.headers.setdefault(name, value)
+        response.headers[REQUEST_ID_HEADER] = request_id
+        return response
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        message = exc.detail if isinstance(exc.detail, str) and exc.status_code < 500 else "Server error"
+        return _error(exc.status_code, message, request.state.request_id)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+        return _error(422, "Some fields are missing or not valid.", request.state.request_id)
+
+    @app.get("/healthz", include_in_schema=False)
+    def healthz() -> JSONResponse:
+        try:
+            with get_engine().connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except Exception:
+            log.exception("healthz.database_unreachable")
+            return JSONResponse({"status": "unavailable"}, status_code=503)
+        return JSONResponse({"status": "ok"})
+
+    return app
+
+
+app = create_app()

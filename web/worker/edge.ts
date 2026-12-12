@@ -3,6 +3,20 @@
 
 export type Scope = "user" | "admin";
 
+// The API refuses files over 20 MB; anything declaring more than that plus room for the form is refused
+// here, before the body reaches Railway.
+export const MAX_API_BODY_BYTES = 21 * 1024 * 1024;
+
+const UPLOAD_PATHS = new Set(["/api/documents", "/api/admin/documents"]);
+
+// Uploads must say how large they are (browsers always do); other bodies only need to fit.
+export function bodyTooLarge(request: Request, path: string): boolean {
+  const header = request.headers.get("Content-Length");
+  if (request.method === "POST" && UPLOAD_PATHS.has(path) && header === null) return true;
+  const declared = Number(header ?? "0");
+  return !Number.isFinite(declared) || declared > MAX_API_BODY_BYTES;
+}
+
 // Any spelling that starts with /api/admin and is not a longer word counts (/api/admin;x, /API/admin).
 const ADMIN_API = /^\/api\/admin(?![a-z0-9_-])/i;
 const ADMIN_HOST_API = [/^\/api\/auth\//, /^\/api\/me$/, ADMIN_API];

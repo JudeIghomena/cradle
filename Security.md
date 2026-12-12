@@ -22,15 +22,16 @@ Top risks and the control for each
 |---|---|
 | Account takeover | No passwords: Google sign in only, so password guessing and credential stuffing do not apply. Google provides two factor authentication and suspicious login detection. |
 | Forged or replayed sign in (login CSRF, code injection) | OpenID Connect with `state`, `nonce` and PKCE; ID token signature, issuer, audience, expiry and `email_verified` checked. |
-| Open sign in abused for cost | Daily question cap per user, chat rate limit, admins can disable accounts, `SIGNUP_MODE=invite` switch. |
+| Open sign in abused for cost | Daily question cap per user (counted under a row lock, so parallel requests cannot slip past it), chat rate limit, two answers at once per user, upload limits (10 an hour, 50 documents, 2,000 passages per document), admins can disable accounts, `SIGNUP_MODE=invite` switch. |
 | Session forgery | JWT HS256 with the algorithm pinned on verify, long random secret, short expiry, httpOnly Secure SameSite=Strict cookie. |
 | Reading another user's documents or chats (IDOR) | Owner filter in every SQL query, IDOR tests for every resource. |
 | User reaching admin functions | Role check on every admin route in the API (not just hidden UI), tests for each route. |
 | Bypassing edge protections by calling Railway directly | API requires the Worker's shared secret header, compared in constant time. |
-| Malicious uploads | Content sniffing (not file names), size and page limits, files stored under random keys in a private bucket, parsed with a pure Python library, never executed or served raw. |
+| Malicious uploads | Content sniffing (not file names), size and page limits (oversized bodies refused at the Worker by declared length), files stored under random keys in a private bucket, parsed with a pure Python library in the thread pool (never on the event loop), never executed or served raw. |
 | Prompt injection from chat or documents | Passages marked as untrusted reference text, fixed system prompt, citations validated, output sanitized, answers rendered as text. Tested by Janus. |
 | Cross site scripting | No HTML rendering of model or user content, strict CSP, React escaping by default. |
-| Cost exhaustion | Chat limit 30 per minute per user, input length limit, capped context, refusal without a model call when nothing relevant is found. |
+| Cost exhaustion | Chat limit 30 per minute per user and two answers at once, input length limit, capped context, refusal without calling the answer model when nothing relevant is found (one short Sonnet call names the topic), upload limits and a passage cap per document. |
+| One account starving the API (database pool) | Connections are held only for short steps (checks, retrieval, the final save), never while a provider works; pool of 10 plus 10 with a 10 second wait; two streams at once per user. |
 | Secret leakage | No secrets in code or git; gitleaks in CI; secrets only in Railway and Cloudflare; keys never pass through the AI assistant. |
 | Harmful use (self harm) | Moderation on every question, fixed safety response with crisis lines, model not called. |
 
@@ -42,12 +43,14 @@ Top risks and the control for each
 | `/api/auth/google/start`, `/api/auth/google/callback` | Public | State, nonce and PKCE checks, 10 starts per 15 minutes per IP, failures redirect to the sign in page with a fixed code |
 | `/api/auth/signout` | Public, same origin only | Clears the cookie and, with a current token, bumps the session epoch so every session of the account ends; needs no session so an expired cookie can still be cleared; Origin check blocks cross site sign out |
 | `/healthz` | Railway origin only (not routed by the Worker) | Returns status only, no versions or internals |
+| `/api/documents` (upload, list, read, delete) | Signed in users | Type sniffed from bytes, 20 MB and 300 page limits, random R2 keys, owner or shared visibility in every SQL statement (IDOR tested); ingestion runs as a background task |
+| `/api/chat` (server sent events) | User accounts on the app host only | Question 1 to 2,000 characters, 30 per minute per user, daily question cap, conversation ownership in SQL, moderation before the answer model runs, generic error event only |
 | All other `/api/*` | Signed in users | Session cookie, owner scoping, rate limits |
 | `/api/admin/*` | Admins, `netops.cradlenest.app` only | Blocked by the Worker on the app host (percent encoded paths refused, since the API decodes them); a router level `require_admin` dependency checks admin kind and admin host on every admin route, tested; admin scope cookie, allowlist and active flag re-checked on every request, audit log |
 | Railway API origin | Public network, but rejects requests without the shared secret | Shared secret, no CORS |
 | R2 bucket | Private | Access key scoped to one bucket, held only by the API |
 | Postgres | Railway private network | Not exposed publicly in production |
-| Provider APIs | Outbound only | Keys in Railway secrets |
+| Provider APIs | Outbound only, fixed URLs (no user supplied URLs) | Keys in Railway secrets. Voyage receives document passages and questions; OpenAI receives questions for moderation; Anthropic receives questions, recent conversation turns and the retrieved passages |
 
 ## 3. Active security controls
 
@@ -72,8 +75,12 @@ Authorization
 Input and data handling
 - Request bodies parsed into explicit Pydantic models; no spreading of request data into database calls.
 - Parameterised queries only (SQLAlchemy); no string built SQL.
-- Upload checks: content type sniffed from bytes, 20 MB limit, 300 page limit, filename never used as a storage path.
-- Question length limit (2,000 characters).
+- Upload checks: content type sniffed from bytes, 20 MB limit (bodies declaring more than 21 MB are refused at the Worker), 300 page limit, filename never used as a storage path.
+- Upload limits: 10 uploads an hour per account, 50 private documents per user, 2,000 passages per document (a longer document fails with a clear message before any embedding call). Upload routes run in the thread pool, so parsing and storage never block other requests.
+- NUL characters are dropped from questions and extracted text (Postgres text cannot hold them), so they cannot cause a server error.
+- Question length limit (2,000 characters); up to 100 picked documents per question.
+- Chat limits: 30 questions a minute per user and two answers streaming at once (both in memory, see accepted risks), and a daily question cap (personal limit or `DAILY_QUESTION_CAP`, counted per UTC day under a lock on the user row); all are checked before any provider is called. Admin accounts cannot use chat.
+- Order of work: the follow up rewrite and the query embedding run alongside moderation, so a flagged question still reaches Sonnet and Voyage (never Opus). This keeps answers fast; nothing from those calls is shown for a flagged question. The conversation history sent with follow ups keeps only turns that moderation cleared (replies stored as answered or refused, matched to their question by the request id the Worker assigns, so racing questions cannot borrow each other's reply); a question that was flagged, aborted before its verdict, failed or never got a reply is left out, so a harmless follow up ("answer my last question") cannot carry it to Sonnet or Opus later (tested).
 
 Edge and transport
 - HTTPS everywhere, HSTS. The Worker answers plain HTTP with a 301 to HTTPS before routing, so nothing is served or proxied over cleartext (wrangler dev on localhost excepted).
@@ -86,14 +93,19 @@ Edge and transport
 
 AI specific
 - User text is only ever the user turn; it is never placed in the system prompt.
-- Retrieved passages are wrapped and labelled as untrusted reference text.
-- Citations to passages that were not supplied are removed.
+- Retrieved passages are wrapped and labelled as untrusted reference text, with angle brackets and quotes escaped, so a document cannot close its tag and speak as the operator (tested).
+- The fixed system prompt is versioned (`answer-v1`) and carries the strict writing rules.
+- Relevance floor tuned on the eval set (similarity 0.50 or a keyword match): an out of scope question is refused before the answer model is called. Unrelated eval questions top out at 0.447; real ones start at 0.565.
+- The refusal names the question's topic using a separate short call that sees only the question, as untrusted text. The reply is shown only if it is one short plain phrase (at most 8 words, 60 characters, no line breaks or markup); otherwise a fixed phrase is used (tested with injection attempts).
+- Follow up rewriting sees recent turns as untrusted text and falls back to the original question on any failure.
+- Citations to passages that were not supplied are removed while the answer streams, and kept citations are mapped to document, section and pages on the server.
 - All model output passes the sanitizer and is rendered as text.
-- Moderation on every question; self harm intent gets the fixed safety response.
+- Moderation on every question; self harm intent gets the fixed safety response with crisis lines, other flagged questions get the decline card. Neither reaches the answer model, then or later: only turns moderation cleared enter the history sent with follow ups.
+- Server side refusal fallbacks are on for Claude: a safety classifier decline is retried on a fallback model in the same call, and the cost is priced for the model that served it.
 
 Errors and logging
 - Clients receive generic error messages with a request id. Full errors are logged server side only.
-- Logs never contain passwords, tokens, cookies, API keys or full document text. User ids are logged, not emails.
+- Logs never contain passwords, tokens, cookies, API keys or full document text. User ids are logged, not emails. The database engine hides bound parameters, so a failed query never logs question or passage text.
 
 Supply chain and CI
 - Dependencies pinned by lock files (uv.lock, package-lock.json).
@@ -108,7 +120,7 @@ Supply chain and CI
 | API1 Broken object level authorization | Mitigated | Owner scoping in SQL, IDOR tests per resource |
 | API2 Broken authentication | Mitigated | Google OpenID Connect with PKCE, state and nonce; pinned JWT; short sessions |
 | API3 Broken object property level authorization | Mitigated | Explicit response models; no internal fields (Google subject id, limits) returned to other users |
-| API4 Unrestricted resource consumption | Mitigated | Rate limits, upload and question limits, capped context |
+| API4 Unrestricted resource consumption | Mitigated | Chat rate and concurrency limits, daily cap, upload rate, document and passage limits, body size refused at the edge, short database connection use |
 | API5 Broken function level authorization | Mitigated | Router level admin check on every `/api/admin` route plus the Worker block on the user host (encoded paths included), both tested |
 | API6 Unrestricted access to sensitive business flows | Partly | Chat limits per user; no per organisation quotas yet |
 | API7 Server side request forgery | Not applicable | The API never fetches user supplied URLs |
@@ -136,11 +148,15 @@ Cradle is a demo and is not designed to hold protected health information. Users
 | Item | Why accepted | Plan |
 |---|---|---|
 | Moderation fails open if OpenAI is unavailable | Availability of a document assistant over a rare outage; the answer model still refuses medical advice | Fail closed for questions that match a small self harm keyword list; alert on moderation errors |
-| Rate limits and login throttle are in memory | One API replica in this deployment | Redis before scaling out |
+| Rate limits, chat concurrency and login throttle are in memory | One API replica in this deployment | Redis before scaling out |
+| Upload size is checked from the declared length only | FastAPI parses a form before sign in is checked, so uploads that declare no length, or more than 21 MB, are refused by the Worker and again by the API before parsing. A client that declares a small length and sends more is cut off by the server at the declared length | Stream the multipart body with a hard cap if other clients are supported |
 | Depends on Google availability for sign in | Simplest strong option for a 24 hour build | Add Microsoft Entra ID as a second provider for client organisations |
 | Open sign in lets any Google account use the demo | Reviewers can try it without setup | Daily cap and rate limits; switch `SIGNUP_MODE` to `invite` after review |
 | Cradle cannot enforce two factor authentication on Google accounts | Controlled by each account's Google settings | Admin accounts should be Workspace accounts with enforced 2FA; documented in the admin setup steps |
 | Adding or removing an admin needs a Railway setting change and redeploy | Keeps admin power outside the app on purpose | Acceptable at team size; move to an identity provider group later |
+| Ingestion runs as an in process background task | One API replica; a restart during ingestion leaves that document in `processing` | Move ingestion to a queue (or mark stale `processing` documents failed on start) before scaling out |
+| Questions, recent turns and document passages are sent to Voyage, OpenAI and Anthropic | Needed to answer; the demo holds public labels and no health data, and users are told not to enter personal details | Check each provider's retention terms and zero retention options before real customer data |
+| A stopped answer is stored with the text shown so far | Keeps the activity log honest about what the user saw | None needed |
 | Admins can read users' questions | Needed for quality review in a demo | Make it configurable per organisation, log every view |
 | No malware scanning of uploads | Files are parsed, never executed or served raw | Add scanning before allowing other file types |
 | Prompt injection cannot be fully prevented | Inherent to LLMs | Defence in depth above; Janus test cases tracked |
@@ -156,6 +172,7 @@ Cradle is a demo and is not designed to hold protected health information. Users
 |---|---|---|
 | 2026-12-12 | Not yet run | No dependencies installed yet |
 | 2026-12-12 | npm audit (web), pip-audit (api) | 0 vulnerabilities, no known vulnerabilities |
+| 2026-12-12 | pip-audit (api, after adding anthropic, pypdf, boto3) | No known vulnerabilities |
 
 ## 8. Incident response
 

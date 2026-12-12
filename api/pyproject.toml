@@ -15,6 +15,10 @@ dependencies = [
     "pyjwt[crypto]>=2.10",
     "itsdangerous>=2.2",
     "structlog>=24.4",
+    "python-multipart>=0.0.20",
+    "boto3>=1.35",
+    "pypdf>=5.1",
+    "anthropic>=1.0",
 ]
 
 [dependency-groups]
@@ -23,6 +27,7 @@ dev = [
     "ruff>=0.8",
     "mypy>=1.13",
     "pip-audit>=2.7",
+    "boto3-stubs[s3]>=1.35",
 ]
 
 [tool.ruff]
@@ -34,7 +39,7 @@ select = ["E", "F", "I", "B", "UP", "S", "SIM"]
 ignore = ["S101"]
 
 [tool.ruff.lint.flake8-bugbear]
-extend-immutable-calls = ["fastapi.Depends", "fastapi.Query"]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.File"]
 
 [tool.ruff.lint.isort]
 known-third-party = ["alembic"]

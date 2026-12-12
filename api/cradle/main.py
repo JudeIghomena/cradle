@@ -11,7 +11,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from cradle.admin import router as admin_router
 from cradle.auth.routes import router as auth_router
-from cradle.core.config import get_settings
+from cradle.chat.routes import router as chat_router
+from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_engine
 from cradle.core.edge import (
     REQUEST_ID_HEADER,
@@ -22,7 +23,8 @@ from cradle.core.edge import (
     scope_for_host,
 )
 from cradle.core.logging import configure_logging, log
-from cradle.core.throttle import SlidingWindow
+from cradle.core.throttle import InFlight, SlidingWindow
+from cradle.documents.routes import router as documents_router  # also adds the admin document routes
 
 PUBLIC_PATHS = frozenset({"/healthz"})
 
@@ -51,11 +53,36 @@ async def _call(request: Request, call_next: Callable[[Request], Awaitable[Respo
         return _error(500, SERVER_ERROR, request.state.request_id)
 
 
+UPLOAD_PATHS = frozenset({"/api/documents", "/api/admin/documents"})
+FORM_ROOM = 1024 * 1024  # multipart boundaries and headers around the file
+
+
+def upload_size_refusal(request: Request, settings: Settings) -> tuple[int, str] | None:
+    """Uploads must declare their size, and it must fit, before FastAPI parses the form.
+
+    The form is parsed before any route dependency runs, sign in included, so without this an
+    unauthenticated client could make the API spool a huge body to disk.
+    """
+    if request.method != "POST" or request.url.path not in UPLOAD_PATHS:
+        return None
+    declared = request.headers.get("content-length", "")
+    if not declared.isdigit():
+        return 411, "The upload did not say how large it is. Try again from the app."
+    if int(declared) > settings.upload_max_bytes + FORM_ROOM:
+        return 413, f"The file is larger than {settings.upload_max_bytes // (1024 * 1024)} MB."
+    return None
+
+
 def create_app() -> FastAPI:
     configure_logging()
     app = FastAPI(title="Cradle API", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.auth_throttle = SlidingWindow(get_settings().auth_attempts_per_window, 15 * 60)
+    app.state.chat_throttle = SlidingWindow(get_settings().chat_per_minute, 60)
+    app.state.chat_in_flight = InFlight(get_settings().chat_concurrent)
+    app.state.upload_throttle = SlidingWindow(get_settings().uploads_per_hour, 60 * 60)
     app.include_router(auth_router)
+    app.include_router(documents_router)
+    app.include_router(chat_router)
     app.include_router(admin_router)
 
     @app.middleware("http")
@@ -77,6 +104,8 @@ def create_app() -> FastAPI:
             elif not origin_allowed(request, settings):
                 log.warning("edge.refused", reason="origin")
                 response = _error(403, "This request was blocked. Reload the page and try again.", request_id)
+            elif (refused := upload_size_refusal(request, settings)) is not None:
+                response = _error(*refused, request_id)
             else:
                 response = await _call(request, call_next)
         else:

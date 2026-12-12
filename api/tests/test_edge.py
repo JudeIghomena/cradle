@@ -65,3 +65,25 @@ def test_unhandled_error_is_generic_and_keeps_security_headers(db):
     assert response.json()["request_id"] == "boom1234-req"
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["x-request-id"] == "boom1234-req"
+
+
+# Uploads must declare a size that fits before the form is parsed (it is parsed before sign in is checked)
+
+
+def test_an_upload_without_a_declared_size_is_refused_before_parsing(api):
+    from tests.conftest_env import edge_headers
+
+    def body():
+        yield b"x" * 10
+
+    response = api.post("/api/documents", headers=edge_headers(origin=True), content=body())
+    assert response.status_code == 411
+
+
+def test_an_oversized_upload_is_refused_before_sign_in(api, settings, monkeypatch):
+    from tests.conftest_env import edge_headers
+
+    monkeypatch.setattr(settings, "upload_max_bytes", 10)
+    headers = edge_headers(origin=True) | {"Content-Type": "application/octet-stream"}
+    response = api.post("/api/documents", headers=headers, content=b"x" * (10 + 1024 * 1024 + 1))
+    assert response.status_code == 413  # not 401: refused before the form or the session is read

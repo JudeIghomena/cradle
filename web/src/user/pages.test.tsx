@@ -80,6 +80,12 @@ afterEach(() => {
 });
 
 describe("new question page", () => {
+  it("shows no document count while the list is still loading", () => {
+    render(<NewQuestion docs={[]} docsLoaded={false} left={18} limit={50} onAsk={() => {}} />);
+    expect(screen.queryByText(/All 0 documents/)).toBeNull();
+    expect(screen.getByText(/answers only from your documents and shows/)).toBeTruthy();
+  });
+
   it("shows questions left, ready documents and starters only for labels the person can see", async () => {
     serve();
     render(<App />);

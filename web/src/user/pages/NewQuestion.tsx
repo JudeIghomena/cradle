@@ -7,6 +7,8 @@ import { Icon, PageSvg, Panda } from "../../shared/ui/primitives";
 
 type Props = {
   docs: readonly Doc[];
+  /** False while GET /api/documents is still loading: no count is shown yet. */
+  docsLoaded?: boolean;
   left: number | null;
   limit: number | null;
   onAsk: (question: string) => void;
@@ -24,7 +26,7 @@ export function DocumentsChip({ count }: { count: number }) {
   );
 }
 
-export function NewQuestion({ docs, left, limit, onAsk, busy = false }: Props) {
+export function NewQuestion({ docs, docsLoaded = true, left, limit, onAsk, busy = false }: Props) {
   const ready = docs.filter((d) => d.status === "ready").length;
   const starters = startersFor(docs);
   return (
@@ -34,8 +36,8 @@ export function NewQuestion({ docs, left, limit, onAsk, busy = false }: Props) {
           <Panda mood="idle" size={80} />
         </span>
         <h1 className="h1">What do you want to check?</h1>
-        <p>Cradle answers only from your {plural(ready, "document")} and shows the page behind every claim.</p>
-        <Composer rows={2} onAsk={onAsk} extra={<DocumentsChip count={ready} />} disableEmpty />
+        <p>Cradle answers only from your {docsLoaded ? plural(ready, "document") : "documents"} and shows the page behind every claim.</p>
+        <Composer rows={2} onAsk={onAsk} extra={docsLoaded ? <DocumentsChip count={ready} /> : undefined} disableEmpty />
         {left !== null && limit !== null && (
           <div className="scope-row">
             <span className="small">

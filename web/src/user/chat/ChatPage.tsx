@@ -9,12 +9,12 @@ import type { Doc } from "./types";
 import type { Chat } from "./useChat";
 import { WorkPanel } from "./WorkPanel";
 
-type Props = { me: Me; docs: readonly Doc[]; left: number | null; chat: Chat };
+type Props = { me: Me; docs: readonly Doc[]; docsLoaded?: boolean; left: number | null; chat: Chat };
 
 // Below desktop width the panel is a sheet: it starts closed until the person opens it on this device.
 const narrow = () => typeof window.matchMedia === "function" && window.matchMedia("(max-width: 1240px)").matches;
 
-export function ChatPage({ me, docs, left, chat }: Props) {
+export function ChatPage({ me, docs, docsLoaded = true, left, chat }: Props) {
   const [collapsed, toggle] = useCollapsed("work-collapsed", "chat", narrow);
   const [picked, setPicked] = useState<Selected>(null);
   const thread = useStickToEnd();
@@ -46,7 +46,7 @@ export function ChatPage({ me, docs, left, chat }: Props) {
       left={left}
       title={title}
       page="chat"
-      chip={ready}
+      chip={docsLoaded ? ready : undefined}
       work={{
         collapsed,
         toggle,

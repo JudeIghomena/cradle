@@ -29,6 +29,8 @@ function usePath(): [string, (path: string) => void] {
 function SignedIn({ me: first }: { me: Me }) {
   const [me, setMe] = useState(first);
   const [docs, setDocs] = useState<Doc[]>([]);
+  // Until the list arrives no count is shown, so the page never claims "0 documents" for a moment.
+  const [docsLoaded, setDocsLoaded] = useState(false);
   const [path, push] = usePath();
   const chat = useChat({
     onConversation: (id) => {
@@ -42,7 +44,11 @@ function SignedIn({ me: first }: { me: Me }) {
 
   useEffect(() => {
     let live = true;
-    void loadDocuments().then((rows) => live && setDocs(rows));
+    void loadDocuments().then((rows) => {
+      if (!live) return;
+      setDocs(rows);
+      setDocsLoaded(true);
+    });
     return () => {
       live = false;
     };
@@ -61,12 +67,12 @@ function SignedIn({ me: first }: { me: Me }) {
   const limit = me.daily_question_limit ?? null;
 
   if (routeId !== null || (path === "/" && turns.length > 0)) {
-    return <ChatPage me={me} docs={docs} left={left} chat={chat} />;
+    return <ChatPage me={me} docs={docs} docsLoaded={docsLoaded} left={left} chat={chat} />;
   }
   if (path === "/") {
     return (
       <Shell me={me} docs={docs} left={left} title="New question" page="home">
-        <NewQuestion docs={docs} left={left} limit={limit} onAsk={chat.ask} busy={chat.running} />
+        <NewQuestion docs={docs} docsLoaded={docsLoaded} left={left} limit={limit} onAsk={chat.ask} busy={chat.running} />
       </Shell>
     );
   }

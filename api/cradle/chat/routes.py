@@ -30,7 +30,14 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from starlette.types import Receive, Scope, Send
 
-from cradle.answer.claude import Answerer, AnswerFailed, AnswerStream, RefusalStream, get_answerer
+from cradle.answer.claude import (
+    REFUSAL_TITLE,
+    Answerer,
+    AnswerFailed,
+    AnswerStream,
+    RefusalStream,
+    get_answerer,
+)
 from cradle.answer.pricing import Usage
 from cradle.answer.prompt import PASSAGE_CHARS, section_label
 from cradle.auth.deps import current_user
@@ -197,6 +204,21 @@ def suggestions(passages: list[Passage], *, declined: bool = False) -> list[dict
         if len(out) == SUGGESTIONS:
             break
     return out
+
+
+REFUSAL_BODY_CHARS = 600
+
+
+def refusal_card_body(text: str) -> str:
+    """The model's own refusal sentence for the card, cut on a word to a few sentences at most.
+
+    A refusal is one sentence by the prompt's rule. The cap keeps anything longer (an uncited answer, or
+    text a crafted passage asked for) from filling a card that sits under the server's own title.
+    """
+    text = text.strip()
+    if len(text) <= REFUSAL_BODY_CHARS:
+        return text
+    return text[:REFUSAL_BODY_CHARS].rsplit(" ", 1)[0].rstrip(",;:") + "..."
 
 
 def searched(found: Retrieval, document_count: int) -> dict[str, int]:
@@ -503,13 +525,30 @@ def _stream(
                         prompt_version=result.prompt_version,
                         stop_reason=result.stop_reason,
                     )
-                    if result.stop_reason == "refusal" or not result.text:
-                        # Declined by a safety classifier even after the fallback, or nothing usable came
-                        # back: an error, not an answer, whatever partial text was shown.
+                    cut_off = result.stop_reason == "max_tokens" and not result.grounded
+                    if result.stop_reason == "refusal" or not result.text or cut_off:
+                        # Declined by a safety classifier even after the fallback, nothing usable came back,
+                        # or cut off at the token cap before any citation (not a refusal: the documents may
+                        # well cover it): an error, not an answer, whatever partial text was shown.
                         log.warning("chat.no_answer", stop_reason=result.stop_reason)
                         record.update(outcome="error", content=result.text)
                         record["extra"]["error"] = "no_answer"
                         yield _sse("error", {"code": "no_answer", "message": FAILED})
+                    elif not result.grounded:
+                        # The model wrote that the passages do not cover the question, or wrote something it
+                        # could not cite. Either way no claim reaches the person without its page: it is
+                        # shown and stored as a refusal, with the model's own sentence as the card's body.
+                        body = refusal_card_body(result.text)
+                        record.update(outcome="refused", content=f"{REFUSAL_TITLE}\n{body}")
+                        yield _sse(
+                            "refusal",
+                            {
+                                "title": REFUSAL_TITLE,
+                                "body": body,
+                                "searched": searched(found, document_count),
+                                "suggestions": suggestions(found.passages),
+                            },
+                        )
                     else:
                         record.update(
                             outcome="answered",

@@ -124,6 +124,20 @@ describe("useChat over the stream", () => {
     expect(turn.searched?.documents).toBe(4);
   });
 
+  it("turns streamed text into the refusal card when the server says nothing was cited", async () => {
+    const { turn } = await ask([
+      ...START,
+      frame("passages", { passages: [PASSAGE], searched: { documents: 1, keyword: 0, meaning: 2 } }),
+      frame("stage", { stage: "reading" }),
+      frame("token", { text: "The passages say nothing about dogs." }),
+      frame("refusal", { title: "Not in your documents", body: "The passages say nothing about dogs.", suggestions: [] }),
+      frame("done", { conversation_id: CID, outcome: "refused", citations: [], metrics: {} }),
+    ]);
+    expect(turn.status).toBe("refusal");
+    expect(turn.notice?.body).toBe("The passages say nothing about dogs.");
+    expect(turn.cited).toEqual([]);
+  });
+
   it("shows a declined question", async () => {
     const { turn } = await ask([...START, frame("declined", { title: "Cradle can't help with that", body: "No.", suggestions: [] }), frame("done", { outcome: "flagged" })]);
     expect(turn.status).toBe("declined");

@@ -251,7 +251,7 @@ Each event's data is one JSON object. Order: `stage` checking (with `conversatio
 |---|---|
 | safety | title, body, lines (crisis lines). No suggestions |
 | declined | title, body, suggestions |
-| refusal | title, body, searched, suggestions |
+| refusal | title, body, searched, suggestions. Sent either before any answer call (nothing relevant found) or after the streamed text when the answer cites no passage; the model's sentence then becomes the body and the message is stored as refused |
 | passages | passages, searched; then `stage` reading and `token` {text} events |
 | done | conversation_id, message_id, outcome, citations, metrics |
 | error | code, message |

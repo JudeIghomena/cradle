@@ -131,7 +131,7 @@ class Message(Base):
     __table_args__ = (
         CheckConstraint("role IN ('user', 'assistant')", name="messages_role"),
         CheckConstraint(
-            "outcome IS NULL OR outcome IN ('answered', 'refused', 'flagged', 'error')",
+            "outcome IS NULL OR outcome IN ('answered', 'refused', 'flagged', 'error', 'reply', 'clarify')",
             name="messages_outcome",
         ),
         Index("messages_conversation", "conversation_id", "created_at"),
@@ -163,6 +163,9 @@ class DeletedQuestions(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     day: Mapped[date] = mapped_column(Date, primary_key=True)
     count: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Free turns (replies and clarify cards) from those conversations, so deleting cannot renew the
+    # day's free allowance either.
+    free: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
 
 
 class AuditLog(Base):

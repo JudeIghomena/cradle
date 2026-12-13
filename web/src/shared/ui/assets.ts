@@ -1,8 +1,11 @@
-// Ported verbatim from design/mockups/ui.js (approved 2026-12-12). Static, trusted markup only:
+// Ported verbatim from design/mockups/ui.js (approved 2026-12-12); the moods after unsure from
+// design/mockups/conversational.js (approved 2026-12-12). Static, trusted markup only:
 // these strings never contain user content, so rendering them as HTML is safe.
 // Lucide path data, ISC licence.
 
-export type PandaMood = "idle" | "working" | "unsure";
+export type PandaMood = "idle" | "working" | "unsure" | "hello" | "searching" | "thinking" | "writing" | "pleased" | "caring";
+
+const OWN: readonly PandaMood[] = ["idle", "working", "unsure"];
 
 export const ICONS: Record<string, string> = {
   "plus": '<path d="M5 12h14"/><path d="M12 5v14"/>',
@@ -62,6 +65,7 @@ const INK = "#1B1D17";
 // One original panda head. Moods change only the eyes and mouth, so the
 // character stays recognisable at 20px (logo) and at 120px (empty states).
 export function pandaSvg(mood: PandaMood, size: number): string {
+  if (!OWN.includes(mood)) return moodSvg(mood, size);
   const pupilY = mood === "working" ? 33.6 : mood === "unsure" ? 31 : 32.4;
   const mouth = mood === "unsure"
     ? '<path d="M29 47h6" fill="none" stroke="' + INK + '" stroke-width="1.8" stroke-linecap="round"/>'
@@ -80,4 +84,63 @@ export function pandaSvg(mood: PandaMood, size: number): string {
     + mouth
     + '<ellipse cx="16.5" cy="43.5" rx="3.2" ry="2" fill="var(--olive-100)"/><ellipse cx="47.5" cy="43.5" rx="3.2" ry="2" fill="var(--olive-100)"/>'
     + '</g></svg>';
+}
+
+// conversational.js mood(): the same head with the moods it adds.
+function line(d: string, w?: number): string {
+  return '<path d="' + d + '" fill="none" stroke="' + INK + '" stroke-width="' + (w || 1.8) + '" stroke-linecap="round"/>';
+}
+function whites(r: number): string {
+  return '<circle cx="23.4" cy="32.6" r="' + r + '" fill="#fff"/><circle cx="40.6" cy="32.6" r="' + r + '" fill="#fff"/>';
+}
+function pupils(dx: number, dy: number, r: number): string {
+  return '<g class="pupils"><circle cx="' + (23.8 + dx) + '" cy="' + (32.4 + dy) + '" r="' + r + '" fill="' + INK + '"/>'
+    + '<circle cx="' + (41 + dx) + '" cy="' + (32.4 + dy) + '" r="' + r + '" fill="' + INK + '"/></g>';
+}
+
+function moodSvg(name: PandaMood, size: number): string {
+  let eyes = '<g class="eyes">' + whites(3.1) + pupils(0, 0, 1.7) + "</g>";
+  let mouth = line("M28.6 46.2q3.4 2.8 6.8 0");
+  let cheeks = "var(--olive-100)";
+  let face = "";
+  let outside = "";
+  if (name === "hello") {
+    eyes = '<g class="eyes">' + whites(3.3) + pupils(0, 0, 1.9)
+      + '<circle cx="24.6" cy="31.5" r=".6" fill="#fff"/><circle cx="41.8" cy="31.5" r=".6" fill="#fff"/></g>';
+    mouth = '<path d="M28.4 45.4h7.2q-.4 4.2-3.6 4.2t-3.6-4.2z" fill="' + INK + '"/>';
+    outside = '<g class="paw"><ellipse cx="57.6" cy="40.5" rx="5.4" ry="6.4" transform="rotate(14 57.6 40.5)" fill="' + INK + '"/>'
+      + '<circle cx="55.9" cy="37.4" r="1.15" fill="var(--olive-100)"/><circle cx="58.9" cy="37.9" r="1.15" fill="var(--olive-100)"/><ellipse cx="57.2" cy="41.8" rx="2.1" ry="1.7" fill="var(--olive-100)"/></g>';
+  } else if (name === "searching") {
+    mouth = line("M29.6 46.6q2.4 1.2 4.8 0");
+  } else if (name === "thinking") {
+    eyes = '<g class="eyes">' + whites(3.1) + pupils(0.9, -1.9, 1.7) + "</g>";
+    mouth = line("M29.6 47q1.2-1 2.4 0t2.4 0");
+    outside = '<g class="dots"><circle class="dot" cx="26" cy="5.5" r="1.7" fill="var(--olive-500)"/>'
+      + '<circle class="dot" cx="32" cy="4" r="1.7" fill="var(--olive-500)"/><circle class="dot" cx="38" cy="5.5" r="1.7" fill="var(--olive-500)"/></g>';
+  } else if (name === "writing") {
+    eyes = '<g class="eyes">' + whites(3.1) + pupils(0, 1.7, 1.7)
+      + '<path d="M20.3 32.6a3.1 3.1 0 0 1 6.2 0zM37.5 32.6a3.1 3.1 0 0 1 6.2 0z" fill="' + INK + '"/></g>';
+    mouth = line("M29.8 46.6q2.2 1 4.4 0");
+  } else if (name === "pleased") {
+    eyes = '<path d="M20.4 34q3-3.4 6 0M37.6 34q3-3.4 6 0" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"/>';
+    mouth = line("M28 45.8q4 3.8 8 0");
+    cheeks = "var(--olive-300)";
+  } else if (name === "caring") {
+    eyes = '<g class="eyes">' + whites(3.1) + pupils(0, 0.7, 1.7) + "</g>";
+    face = line("M18.8 24q3.4-2.6 7.4-1.8", 1.6) + line("M37.8 22.2q4-.8 7.4 1.8", 1.6);
+    mouth = line("M29.4 46.4q2.6 1.6 5.2 0");
+  }
+  return '<svg class="panda panda-' + name + '" width="' + size + '" height="' + size + '" viewBox="0 0 64 64" aria-hidden="true">'
+    + '<g class="body">'
+    + '<circle cx="14.5" cy="16.5" r="8.5" fill="' + INK + '"/><circle cx="49.5" cy="16.5" r="8.5" fill="' + INK + '"/>'
+    + '<path class="leaf" d="M50 10.5c3.2-5.4 8.8-6.6 11.6-5.4-.4 4.4-5.2 8.4-11.6 5.4z" fill="var(--olive-500)"/>'
+    + '<path d="M50 10.5c3-2.4 6-4 9-5" fill="none" stroke="var(--olive-700)" stroke-width="1" stroke-linecap="round"/>'
+    + '<ellipse cx="32" cy="36" rx="24" ry="21.5" fill="#fff" stroke="' + INK + '" stroke-width="2"/>'
+    + '<ellipse cx="22.5" cy="33.5" rx="6.4" ry="8.4" transform="rotate(-28 22.5 33.5)" fill="' + INK + '"/>'
+    + '<ellipse cx="41.5" cy="33.5" rx="6.4" ry="8.4" transform="rotate(28 41.5 33.5)" fill="' + INK + '"/>'
+    + eyes + face
+    + '<ellipse cx="32" cy="42" rx="3.4" ry="2.3" fill="' + INK + '"/>'
+    + mouth
+    + '<ellipse cx="16.5" cy="43.5" rx="3.2" ry="2" fill="' + cheeks + '"/><ellipse cx="47.5" cy="43.5" rx="3.2" ry="2" fill="' + cheeks + '"/>'
+    + "</g>" + outside + "</svg>";
 }

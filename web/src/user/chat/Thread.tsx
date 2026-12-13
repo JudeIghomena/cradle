@@ -1,6 +1,8 @@
 // The turns of a conversation: exact ports of the article.turn blocks in design/mockups/chat.html (answer,
-// notice, decline, safety, working) and, for failed, stopped and limited answers, the approved answer
-// state cards in design/mockups/design-system.html. All model and document text renders as text nodes.
+// notice, decline, safety, working), of the live steps, replies, clarifying question, follow-ups and
+// caring safety face in design/mockups/conversational.html and, for failed, stopped and limited answers,
+// the approved answer state cards in design/mockups/design-system.html. All model and document text
+// renders as text nodes.
 import { useEffect, useRef, useState } from "react";
 import { Icon, PageSvg, Panda } from "../../shared/ui/primitives";
 import {
@@ -15,6 +17,7 @@ import {
   streamingText,
   tokens,
 } from "./answer";
+import { headOf, isSummary } from "./steps";
 import type { Doc, Passage, Suggestion, Turn } from "./types";
 import { toneOf } from "../library";
 
@@ -60,7 +63,7 @@ function Parts({ parts, turnId, selected, onSelect }: { parts: Inline[]; turnId:
   );
 }
 
-function Answer({ turn, docs, selected, onSelect, onFollowUp }: TurnProps) {
+function Answer({ turn, docs, selected, onSelect, onFollowUp, onAsk, busy }: TurnProps) {
   const parsed = parseAnswer(turn.text, turn.passages);
   const sources = turn.cited.map((n) => turn.passages.find((p) => p.number === n)).filter((p): p is Passage => !!p);
   const [copied, setCopied] = useState(false);
@@ -71,11 +74,12 @@ function Answer({ turn, docs, selected, onSelect, onFollowUp }: TurnProps) {
   }, [copied]);
   const parts = (p: Inline[]) => <Parts parts={p} turnId={turn.id} selected={selected} onSelect={onSelect} />;
   const m = turn.metrics;
+  const followups = turn.followups ?? [];
   return (
     <>
       <div className="who">
-        <Panda mood="idle" size={26} />
-        <b>Cradle</b> answered from {plural(sources.length, "passage")}
+        <Panda mood="pleased" size={26} />
+        <b>Cradle</b> {isSummary(turn) ? `summarized ${plural(sources.length, "section")}` : `answered from ${plural(sources.length, "passage")}`}
       </div>
       <div className="card answer lift">
         {parsed.title && <h2 className="h2">{parts(parsed.title)}</h2>}
@@ -124,7 +128,25 @@ function Answer({ turn, docs, selected, onSelect, onFollowUp }: TurnProps) {
             </div>
           </>
         )}
-        <div className="foot">
+        {followups.length > 0 && (
+          <div className="followups">
+            <p className="label">You could also ask</p>
+            <div className="suggest">
+              {followups.map((s, i) => (
+                <button key={`${s.document_id}:${s.label}`} type="button" disabled={busy} onClick={() => onAsk(askAbout(s), [s.document_id])}>
+                  <span className="thumb">
+                    <PageSvg hl={(i * 3 + 6) % 8} tone={toneOf(s.document_id, docs)} />
+                  </span>
+                  <span className="doc-text">
+                    <div>{s.label}</div>
+                    <small>{s.document_title}</small>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+        <div className="foot" style={followups.length > 0 ? { marginTop: 16 } : undefined}>
           <div className="metrics">
             {m && (
               <>
@@ -156,6 +178,9 @@ function Answer({ turn, docs, selected, onSelect, onFollowUp }: TurnProps) {
   );
 }
 
+/** The question a section suggestion asks, within its own document. */
+const askAbout = (s: Suggestion) => `What does ${s.document_title} say about ${s.label}?`;
+
 function Suggestions({ items, docs, onAsk, busy }: { items: Suggestion[]; docs: readonly Doc[]; onAsk: TurnProps["onAsk"]; busy: boolean }) {
   if (!items.length) return null;
   return (
@@ -165,7 +190,7 @@ function Suggestions({ items, docs, onAsk, busy }: { items: Suggestion[]; docs: 
           key={`${s.document_id}:${s.label}`}
           type="button"
           disabled={busy}
-          onClick={() => onAsk(`What does ${s.document_title} say about ${s.label}?`, [s.document_id])}
+          onClick={() => onAsk(askAbout(s), [s.document_id])}
         >
           <span className="thumb">
             <PageSvg hl={(i * 2 + 3) % 8} tone={toneOf(s.document_id, docs)} />
@@ -189,7 +214,7 @@ function Safety({ turn }: { turn: Turn }) {
   return (
     <div className="card safety" role="alert">
       <div className="head">
-        <Icon name="heart" size={20} />
+        <Panda mood="caring" size={36} />
         <h3 className="h3">{s.title}</h3>
       </div>
       <p>{s.body}</p>
@@ -214,7 +239,8 @@ function Safety({ turn }: { turn: Turn }) {
   );
 }
 
-function Working({ turn }: { turn: Turn }) {
+function Working({ turn, docs }: { turn: Turn; docs: readonly Doc[] }) {
+  if (turn.steps.length) return <Live turn={turn} docs={docs} />;
   const reading = turn.stage === "reading";
   const heading = reading ? "Reading your documents" : turn.stage === "searching" ? "Searching your documents" : "Checking your question";
   const text = streamingText(turn.text);
@@ -242,6 +268,118 @@ function Working({ turn }: { turn: Turn }) {
         <i className="w90"></i>
         <i className="w75"></i>
         <i className="w60"></i>
+      </div>
+    </div>
+  );
+}
+
+/** The working card with its live step lines: done lines tick, the current line spins and shimmers. */
+function Live({ turn, docs }: { turn: Turn; docs: readonly Doc[] }) {
+  const { mood, head, sub } = headOf(turn, docs);
+  const text = streamingText(turn.text);
+  const last = turn.steps.length - 1;
+  return (
+    <div className="card working" role="status" aria-live="polite">
+      <div className="work-head">
+        <Panda key={mood} mood={mood} size={48} />
+        <div>
+          <h3 className="h3">{head}</h3>
+          {sub && (
+            <p className="small" style={{ margin: "2px 0 0" }}>
+              {sub}
+            </p>
+          )}
+        </div>
+        <span className="spinner"></span>
+      </div>
+      <ol className="live">
+        {turn.steps.map((step, i) => (
+          <li key={i} className={i < last ? "done" : "now"} data-kind={step.kind}>
+            <span className="dot">
+              <Icon name="check" size={12} stroke={2.6} />
+              <span className="spinner"></span>
+            </span>
+            <span className="txt">{step.text}</span>
+          </li>
+        ))}
+      </ol>
+      {text && (
+        <p className="stream">
+          {text}
+          <span className="caret"></span>
+        </p>
+      )}
+      <div className="skeleton" aria-hidden="true">
+        <i className="w90"></i>
+        <i className="w75"></i>
+        <i className="w60"></i>
+      </div>
+    </div>
+  );
+}
+
+/** A greeting or help reply with starter questions, or one line for thanks. */
+function ReplyCard({ turn, docs, onAsk, busy }: TurnProps) {
+  const r = turn.reply!;
+  if (r.kind === "ack") {
+    return (
+      <div className="card notice brief" role="status">
+        <Panda mood="pleased" size={40} />
+        <p>{r.text}</p>
+      </div>
+    );
+  }
+  return (
+    <div className="card notice lift" role="status">
+      <Panda mood="hello" size={64} />
+      <div>
+        <p style={{ marginTop: 2 }}>{r.text}</p>
+        {r.suggestions.length > 0 && (
+          <div className="suggest four">
+            {r.suggestions.map((s, i) => {
+              const doc = s.label ? docs.find((d) => d.title === s.label || d.title.startsWith(s.label)) : undefined;
+              return (
+                <button key={s.question} type="button" disabled={busy} onClick={() => onAsk(s.question)}>
+                  <span className="thumb">
+                    <PageSvg hl={STARTER_BANDS[i % STARTER_BANDS.length]} tone={doc ? toneOf(doc.id, docs) : undefined} />
+                  </span>
+                  {s.question}
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const STARTER_BANDS = [2, 5, 4, 3];
+
+/** Which label do you mean: one button per document, each asking the same question within it. */
+function ClarifyCard({ turn, docs, onAsk, busy }: TurnProps) {
+  const c = turn.clarify!;
+  return (
+    <div className="card notice lift" role="status">
+      <Panda mood="thinking" size={64} />
+      <div>
+        <h3 className="h3">{c.text}</h3>
+        <p>Pick one and I'll answer from it.</p>
+        {c.options.length > 0 && (
+          <div className="suggest">
+            {c.options.map((o) => (
+              <button key={o.document_id} type="button" disabled={busy} onClick={() => onAsk(turn.question, [o.document_id])}>
+                <span className="thumb">
+                  <PageSvg tone={toneOf(o.document_id, docs)} />
+                </span>
+                <span className="doc-text">
+                  <div>{o.title}</div>
+                  {o.page_count !== null && <small>{plural(o.page_count, "page")}</small>}
+                </span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -289,7 +427,9 @@ export function TurnView(props: TurnProps) {
       <div className="q">
         <span>{turn.question}</span>
       </div>
-      {turn.status === "running" && <Working turn={turn} />}
+      {turn.status === "running" && <Working turn={turn} docs={docs} />}
+      {turn.status === "reply" && turn.reply && <ReplyCard {...props} />}
+      {turn.status === "clarify" && turn.clarify && <ClarifyCard {...props} />}
       {turn.status === "answered" && <Answer {...props} />}
       {turn.status === "refusal" && turn.notice && (
         <div className="card notice lift" role="status">

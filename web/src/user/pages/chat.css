@@ -191,3 +191,58 @@ body:where(.page-chat) { height: 100vh; overflow: hidden; --side-w: 280px; --wor
   :where(.page-chat) .ans .who { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); margin-bottom: 8px; }
   :where(.page-chat) .ans .who b { color: var(--ink); }
   :where(.page-chat) .ans p { margin: 0; font-size: 14px; color: var(--ink-2); }
+
+/* Conversational replies, ported verbatim from design/mockups/conversational.html (approved 2026-12-12). */
+/* Only the component rules: the page frame and review page rules of that mockup are not part of the app. */
+/* Live step lines in the working card: done lines settle, the current line is active, later lines are not shown yet. */
+  :where(.page-chat) .live { list-style: none; margin: 0 0 16px; padding: 0; display: grid; gap: 9px; }
+  :where(.page-chat) .live li { display: flex; align-items: flex-start; gap: 10px; font-size: 14px; line-height: 1.45; color: var(--muted); animation: step-in 0.45s var(--spring) both; }
+  :where(.page-chat) .live li.later { display: none; }
+  :where(.page-chat) .live .dot { width: 20px; height: 20px; flex: none; border-radius: 50%; display: grid; place-items: center; background: var(--olive-50); color: var(--olive-700); }
+  :where(.page-chat) .live .dot .spinner { width: 13px; height: 13px; border-width: 2px; }
+  :where(.page-chat) .live li.now { color: var(--ink); font-weight: 500; }
+  :where(.page-chat) .live li.now .dot { background: transparent; }
+  :where(.page-chat) .live li.now .dot .lucide, :where(.page-chat) .steps li.now .tick .lucide { display: none; }
+  :where(.page-chat) .live li:not(.now) .dot .spinner, :where(.page-chat) .steps li:not(.now) .tick .spinner { display: none; }
+  :where(.page-chat) .live li.now .txt { background: linear-gradient(90deg, var(--ink) 0%, var(--ink) 38%, var(--muted) 50%, var(--ink) 62%, var(--ink) 100%); background-size: 250% 100%; -webkit-background-clip: text; background-clip: text; color: transparent; animation: sheen 2s linear infinite; }
+  @keyframes step-in { from { opacity: 0; transform: translateY(4px); } }
+  @keyframes sheen { from { background-position: 100% 0; } to { background-position: -150% 0; } }
+
+  /* Work panel mirror: same step lines; the current one shows a spinner in its tick. */
+  :where(.page-chat) .steps li.later { display: none; }
+  :where(.page-chat) .steps li.now { animation: step-in 0.45s var(--spring) both; }
+  :where(.page-chat) .steps .tick .spinner { width: 14px; height: 14px; border-width: 2px; }
+  :where(.page-chat) .steps li.now .tick { background: transparent; }
+
+  /* Panda moods (drawn by pandaSvg in shared/ui/assets.ts). Static poses differ, motion is a bonus: */
+  /* with reduced motion the global rule in cradle.css stops every animation and the still pose stays. */
+  :where(.page-chat) .panda-searching .pupils { transform: translateX(1.6px); animation: scan 2.4s ease-in-out infinite; }
+  :where(.page-chat) .panda-searching .body { transform: rotate(3deg); transform-origin: 32px 40px; animation: glance 2.4s ease-in-out infinite; }
+  :where(.page-chat) .panda-thinking .body { transform: rotate(6deg); transform-origin: 32px 40px; }
+  :where(.page-chat) .panda-thinking .dot { animation: ponder 1.5s ease-in-out infinite; }
+  :where(.page-chat) .panda-thinking .dot:nth-child(2) { animation-delay: 0.2s; }
+  :where(.page-chat) .panda-thinking .dot:nth-child(3) { animation-delay: 0.4s; }
+  :where(.page-chat) .panda-writing .pupils { transform: translateX(0.8px); animation: scribe 1.6s ease-in-out infinite; }
+  :where(.page-chat) .panda-writing .body { animation: bob 1.8s ease-in-out infinite; }
+  :where(.page-chat) .panda-hello .paw { transform-box: fill-box; transform-origin: 50% 100%; transform: rotate(8deg); animation: wave 1.6s ease-in-out infinite; }
+  @keyframes scan { 0%, 15% { transform: translateX(-1.8px); } 45%, 60% { transform: translateX(1.8px); } 90%, 100% { transform: translateX(-1.8px); } }
+  @keyframes glance { 0%, 15% { transform: rotate(-3deg); } 45%, 60% { transform: rotate(3deg); } 90%, 100% { transform: rotate(-3deg); } }
+  @keyframes ponder { 0%, 100% { opacity: 0.25; } 40% { opacity: 1; } }
+  @keyframes scribe { 0% { transform: translateX(-1.6px); } 80% { transform: translateX(1.6px); } 100% { transform: translateX(-1.6px); } }
+  @keyframes wave { 0%, 100% { transform: rotate(-10deg); } 50% { transform: rotate(14deg); } }
+
+  /* Short replies: greeting, thanks, clarifying question */
+  :where(.page-chat) .notice.brief { grid-template-columns: 40px 1fr; align-items: center; padding: 14px 20px; }
+  :where(.page-chat) .notice.brief p { margin: 0; }
+  :where(.page-chat) .notice .suggest.four { grid-template-columns: 1fr 1fr; }
+  :where(.page-chat) .suggest .doc-text small { display: block; }
+
+  /* Follow-up suggestions under an answer */
+  :where(.page-chat) .followups { border-top: var(--border); padding-top: 14px; margin-top: 2px; }
+  :where(.page-chat) .followups .label { margin-bottom: 8px; }
+  :where(.page-chat) .followups .suggest { margin-top: 0; }
+
+  :where(.page-chat) .safety .head .panda { flex: none; }
+  @media (max-width: 640px) {
+    :where(.page-chat) .notice .suggest.four { grid-template-columns: 1fr; }
+  }

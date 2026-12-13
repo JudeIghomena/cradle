@@ -31,6 +31,8 @@ class Settings(BaseSettings):
     admin_emails: Annotated[frozenset[str], NoDecode] = frozenset()
     signup_mode: Literal["open", "invite"] = "open"
     daily_question_cap: int = Field(default=50, ge=0, le=10_000)
+    # Greetings, help, thanks and clarify cards that do not count toward the cap, per person per UTC day.
+    free_turns_per_day: int = Field(default=30, ge=0, le=10_000)
     chat_per_minute: int = Field(default=30, ge=1, le=1000)
     # Answers streaming at once per user; each holds provider calls and, briefly, database connections.
     chat_concurrent: int = Field(default=2, ge=1, le=20)

@@ -27,6 +27,23 @@ export type Metrics = {
 
 export type Citation = { number: number };
 
+/** The live steps of an answer (PR 7b contract section 3). Each new step means the previous one is done. */
+export const STEP_KINDS = ["looking", "searching", "reading", "weighing", "writing", "summarizing"] as const;
+export type StepKind = (typeof STEP_KINDS)[number];
+/** passage: on a reading step, the number of the passage it reads (in the passages event). */
+export type Step = { kind: StepKind; text: string; passage?: number };
+
+/** A starter question on a greeting or help reply. */
+export type ReplySuggestion = { label: string; question: string };
+
+/** A short reply that needed no search: greeting, help or thanks. */
+export type Reply = { kind: "greeting" | "help" | "ack"; text: string; suggestions: ReplySuggestion[] };
+
+export type ClarifyOption = { document_id: string; title: string; page_count: number | null };
+
+/** Cradle asks which document is meant instead of guessing. */
+export type Clarify = { text: string; options: ClarifyOption[] };
+
 export type Stage = "sending" | "checking" | "searching" | "reading";
 
 export type TurnError = {
@@ -43,13 +60,19 @@ export type Turn = {
   question: string;
   /** Documents the question was limited to (a suggestion asks within its own document). */
   documentIds?: string[];
-  status: "running" | "answered" | "refusal" | "declined" | "safety" | "error" | "stopped";
+  status: "running" | "answered" | "refusal" | "declined" | "safety" | "error" | "stopped" | "reply" | "clarify";
   stage: Stage;
   text: string;
   passages: Passage[];
   searched?: Searched;
   notice?: { title: string; body: string; suggestions: Suggestion[] };
   safety?: { title: string; body: string; lines: string[] };
+  /** Live steps, in order. While running, the last one is the current step. */
+  steps: Step[];
+  reply?: Reply;
+  clarify?: Clarify;
+  /** "You could also ask" under an answer. */
+  followups?: Suggestion[];
   /** Cited passage numbers, in the order first cited. */
   cited: number[];
   metrics?: Metrics;

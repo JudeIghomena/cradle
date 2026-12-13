@@ -1,5 +1,7 @@
 // Answer quality page (PR 13): KPIs, chart and runs table, the no run state, starting a run, the disabled
 // button's reason, polling while a run goes, and no feedback blocks. Against a faked /api.
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -265,6 +267,17 @@ describe("answer quality", () => {
     await screen.findByText("Dec 11, 09:00");
     expect(runButton().disabled).toBe(true);
     expect(runButton().title).toBe("Set EVAL_JUDGE_MODEL on Railway to run evaluations.");
+  });
+
+  it("styles a disabled Run evaluation as disabled, not clickable", async () => {
+    // Live check on staging: the disabled button kept full colour and a pointer cursor.
+    const css = readFileSync(resolve(__dirname, "pages/quality.css"), "utf8");
+    expect(css).toMatch(/\.run-eval:disabled\s*\{[^}]*opacity:\s*0\.35[^}]*cursor:\s*default/);
+    quality = { ...QUALITY, can_run: { ok: false, reason: "Set EVAL_JUDGE_MODEL on Railway to run evaluations." } };
+    api();
+    render(<App />);
+    await screen.findByText("Dec 11, 09:00");
+    expect(runButton().classList.contains("run-eval")).toBe(true);
   });
 
   it("shows why Run evaluation is disabled as visible text, readable on phones", async () => {

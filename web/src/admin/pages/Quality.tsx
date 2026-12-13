@@ -262,7 +262,7 @@ export function Quality({ me }: { me: Me }) {
         <>
           <Segmented label="Period" options={PERIODS} value={days} onChange={setDays} />
           <button
-            className="btn btn-primary"
+            className="btn btn-primary run-eval"
             type="button"
             disabled={blocked}
             title={blocked ? why : undefined}

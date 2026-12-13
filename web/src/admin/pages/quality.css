@@ -63,3 +63,8 @@
    Three equal columns instead of .kpis.four, two on phones as the other netops KPI rows. */
 :where(.page-netops-quality) .kpis.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 @media (max-width: 640px) { :where(.page-netops-quality) .kpis.three { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Run evaluation while it cannot start: the approved pager's disabled look (cradle.css .pager button:disabled). */
+.run-eval:disabled { opacity: 0.35; cursor: default; }
+.run-eval:disabled:hover { background: var(--olive-600); }
+.run-eval:disabled:active { transform: none; }

@@ -50,7 +50,7 @@ const PASSAGE = {
 };
 
 type Call = { url: string; method: string; body: string | null };
-type Route = (url: URL, call: Call) => Response | undefined;
+type Route = (url: URL, call: Call) => Response | Promise<Response> | undefined;
 
 function serve(route: Route = () => undefined) {
   const calls: Call[] = [];
@@ -78,6 +78,13 @@ const fakeDebounce = () => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeo
 async function settle() {
   await act(() => vi.advanceTimersByTimeAsync(250));
   vi.useRealTimers();
+}
+
+/** A response the test releases when it chooses. */
+function later() {
+  let release: (response: Response) => void = () => undefined;
+  const promise = new Promise<Response>((resolve) => (release = resolve));
+  return { promise, release };
 }
 
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
@@ -181,6 +188,25 @@ describe("History", () => {
     expect(await screen.findByText("Much older")).toBeTruthy();
     expect(calls.some((c) => c.url.includes("before=cur1"))).toBe(true);
     expect(screen.queryByRole("button", { name: "Show older conversations" })).toBeNull();
+  });
+
+  it("drops a page of older conversations that arrives after the filter changed", async () => {
+    const old = later();
+    serve((url, call) => {
+      if (url.pathname !== "/api/conversations" || call.method !== "GET" || url.searchParams.get("limit") === "3") return undefined;
+      if (url.searchParams.get("before") === "cur1") return old.promise;
+      if (url.searchParams.get("filter") === "refused") return json({ items: [ITEMS[1]], next_cursor: null, total_30_days: 7 });
+      return json({ items: ITEMS.slice(0, 2), next_cursor: "cur1", total_30_days: 7 });
+    });
+    go("/history");
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Show older conversations" }));
+    fireEvent.click(screen.getByRole("button", { name: "Not in documents" }));
+    await waitFor(() => expect(screen.queryByText("Metformin starting dose", { selector: ".conv b" })).toBeNull());
+    await act(async () => old.release(json({ items: [conv("c9", "Much older", at(1, 9))], next_cursor: "cur2", total_30_days: 7 })));
+    expect(screen.queryByText("Much older")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Show older conversations" })).toBeNull();
+    expect(screen.getByText("Is metformin safe for dogs", { selector: ".conv b" })).toBeTruthy();
   });
 
   it("deletes one conversation after its dialog, and refreshes Recent", async () => {
@@ -348,6 +374,27 @@ describe("Search", () => {
     expect(calls.some((c) => others.some((o) => c.url.includes(o) || (c.body ?? "").includes(o)))).toBe(false);
   });
 
+  it("shows no stale no results card while another tab's results load", async () => {
+    const pending = later();
+    // Everything finds passages only; the Conversations tab then has its own answer, still on its way.
+    serve((url) => {
+      if (url.pathname !== "/api/search") return undefined;
+      return url.searchParams.get("kind") === "conversations" ? pending.promise : json({ passages: SEARCH.passages, conversations: [] });
+    });
+    go("/search");
+    render(<App />);
+    const box = await screen.findByRole("searchbox", { name: "Search documents and conversations" });
+    fakeDebounce();
+    fireEvent.change(box, { target: { value: "lactic acidosis" } });
+    await settle();
+    await screen.findByText("2 results");
+    fireEvent.click(screen.getByRole("button", { name: "Conversations" }));
+    expect(screen.queryByText('Nothing matches "lactic acidosis"')).toBeNull();
+    expect(screen.queryByText("2 results")).toBeNull();
+    await act(async () => pending.release(json({ passages: [], conversations: SEARCH.conversations })));
+    expect(await screen.findByText("1 result")).toBeTruthy();
+  });
+
   it("shows the approved no results card", async () => {
     serve((url) => (url.pathname === "/api/search" ? json({ passages: [], conversations: [] }) : undefined));
     go("/search");
@@ -432,11 +479,41 @@ describe("reopening a conversation at /c/<id>", () => {
     expect(screen.getByText("Is metformin safe for dogs?")).toBeTruthy(); // earlier turns stay
   });
 
+  it("waits for the saved conversation before a new question can be sent", async () => {
+    go(`/c/${CID}`);
+    const pending = later();
+    const { calls } = serve((url) => (url.pathname === `/api/conversations/${CID}` ? pending.promise : undefined));
+    render(<App />);
+    const field = await screen.findByRole("textbox", { name: "Your question" });
+    fireEvent.change(field, { target: { value: "And for children?" } });
+    expect((screen.getByRole("button", { name: "Ask" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(calls.some((c) => c.url === "/api/chat")).toBe(false);
+    await act(async () => pending.release(json(SAVED)));
+    expect(await screen.findByText("Metformin starting dose", { selector: "h2" })).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Ask" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
   it("shows the not found state for another person's or a missing conversation", async () => {
     go(`/c/${CID}`);
     serve((url) => (url.pathname === `/api/conversations/${CID}` ? json({ error: "Conversation not found." }, 404) : undefined));
     render(<App />);
     expect(await screen.findByText("This page is not here")).toBeTruthy();
+  });
+
+  it("matches each answer's passages by its message id and number, then by chunk id", () => {
+    const answer = (id: string, chunk: string) => ({ id, role: "assistant", content: "Title\n\nBody.[1]", outcome: "answered", citations: [{ number: 1, chunk_id: chunk }], metrics: {} });
+    const turns = turnsFrom(
+      [{ role: "user", content: "a" }, answer("m1", "k1"), { role: "user", content: "b" }, answer("m2", "k2"), { role: "user", content: "c" }, answer("m3", "k1")],
+      [
+        { ...PASSAGE, message_id: "m2", chunk_id: "k2", number: 1, section: "Second" },
+        { ...PASSAGE, message_id: "m1", chunk_id: "k1", number: 1, section: "First" },
+      ],
+    );
+    expect(turns.map((t) => t.passages.map((p) => p.section))).toEqual([["First"], ["Second"], ["First"]]);
+    // A passage on the message itself is not read: the API sends passages only at the top level.
+    const own = turnsFrom([{ role: "user", content: "a" }, { ...answer("m9", "k9"), passages: [{ ...PASSAGE, number: 1 }] }]);
+    expect(own[0]!.passages).toEqual([]);
   });
 
   it("maps stored outcomes: declined, stopped and failed", () => {

@@ -1,7 +1,7 @@
 // History page body: exact port of the .pagebody .wrap of design/mockups/history.html, with its two
 // dialogs (#del, #del-all). Empty, no match and failed lists use the approved app state cards of
 // design/mockups/design-system.html. Every stored text renders as a React text node.
-import { Fragment, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import "../../shared/styles/states.css";
 import { Icon } from "../../shared/ui/primitives";
 import { plural } from "../chat/answer";
@@ -32,6 +32,7 @@ type Props = {
 };
 
 type List = { items: ConversationItem[]; next: string | null; total: number };
+type Request = { q: string; filter: Filter; attempt: number };
 
 function Badge({ outcome }: { outcome: ConversationItem["outcome"] }) {
   if (outcome === "cited") return <span className="status ok">Cited</span>;
@@ -46,25 +47,30 @@ export function History({ ready, onDeleted }: Props) {
   const [filter, setFilter] = useState<Filter>("all");
   const [list, setList] = useState<List | null>(null);
   // The request whose list failed to load, so a new search or filter clears the error by itself.
-  const [failedFor, setFailedFor] = useState<string | null>(null);
+  const [failedFor, setFailedFor] = useState<Request | null>(null);
   const [more, setMore] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [target, setTarget] = useState<ConversationItem | null>(null);
   const [busy, setBusy] = useState(false);
   const del = useRef<HTMLDialogElement>(null);
   const delAll = useRef<HTMLDialogElement>(null);
+  // The list request being shown; a page of older conversations is kept only if it still belongs to it.
+  const shown = useRef<Request | null>(null);
+  const paging = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const timer = setTimeout(() => setQ(text.trim()), DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [text]);
 
-  const request = `${attempt}:${filter}:${q}`;
+  const request = useMemo<Request>(() => ({ q, filter, attempt }), [q, filter, attempt]);
   const failed = failedFor === request;
   useEffect(() => {
     const abort = new AbortController();
-    const [, f, ...rest] = request.split(":");
-    listConversations({ q: rest.join(":"), filter: f as Filter }, abort.signal).then(
+    shown.current = request;
+    // A page of older conversations still loading belongs to the previous list: drop it.
+    paging.current?.abort();
+    listConversations({ q: request.q, filter: request.filter }, abort.signal).then(
       (page) => setList({ items: page.items, next: page.next_cursor, total: page.total_30_days }),
       () => {
         if (!abort.signal.aborted) setFailedFor(request);
@@ -73,16 +79,29 @@ export function History({ ready, onDeleted }: Props) {
     return () => abort.abort();
   }, [request]);
 
+  useEffect(() => () => paging.current?.abort(), []);
+
   const older = useCallback(() => {
     if (!list?.next || more) return;
+    const owner = request;
+    const abort = new AbortController();
+    paging.current = abort;
     setMore(true);
-    listConversations({ q, filter, before: list.next })
+    listConversations({ q: owner.q, filter: owner.filter, before: list.next }, abort.signal)
       .then(
-        (page) => setList((cur) => (cur ? { items: [...cur.items, ...page.items], next: page.next_cursor, total: page.total_30_days } : cur)),
+        (page) => {
+          if (abort.signal.aborted || shown.current !== owner) return;
+          setList((cur) => (cur ? { items: [...cur.items, ...page.items], next: page.next_cursor, total: page.total_30_days } : cur));
+        },
         () => undefined,
       )
-      .finally(() => setMore(false));
-  }, [list, more, q, filter]);
+      .finally(() => {
+        if (paging.current === abort) {
+          paging.current = null;
+          setMore(false);
+        }
+      });
+  }, [list, more, request]);
 
   const askDelete = (c: ConversationItem) => {
     setTarget(c);

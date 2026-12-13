@@ -73,7 +73,7 @@ export function Search({ docs, docsLoaded, onAsk, onClose }: Props) {
   const [text, setText] = useState("");
   const [q, setQ] = useState("");
   const [kind, setKind] = useState<SearchKind>("all");
-  const [stored, setResult] = useState<{ q: string; data: SearchResult } | null>(null);
+  const [stored, setResult] = useState<{ q: string; kind: SearchKind; data: SearchResult } | null>(null);
   const [failed, setFailure] = useState<{ q: string; kind: SearchKind; failure: Failure } | null>(null);
   const [sel, setSel] = useState(0);
   const [recent, setRecent] = useState<string[]>(recentSearches);
@@ -88,15 +88,16 @@ export function Search({ docs, docsLoaded, onAsk, onClose }: Props) {
     return () => clearTimeout(timer);
   }, [text]);
 
-  // Under two characters nothing is searched; the last results stay until new ones arrive.
-  const result = q.length >= MIN ? stored : null;
+  // Under two characters nothing is searched; the last results of this tab stay until new ones arrive.
+  // A result for another query or another tab is not shown as this one's (no "Nothing matches" flash).
+  const result = q.length >= MIN && stored && stored.kind === kind ? stored : null;
   const failure = failed && failed.q === q && failed.kind === kind ? failed.failure : null;
   useEffect(() => {
     if (q.length < MIN) return;
     const abort = new AbortController();
     search(q, kind, abort.signal).then(
       (data) => {
-        setResult({ q, data });
+        setResult({ q, kind, data });
         setFailure(null);
         setSel(0);
       },

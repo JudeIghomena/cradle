@@ -43,11 +43,14 @@ function SignedIn({ me: first }: { me: Me }) {
   const [docsLoaded, setDocsLoaded] = useState(false);
   const [path, push] = usePath();
   const [recent, setRecent] = useState<ConversationItem[]>([]);
+  // The conversation started in this tab (from its first stage event); it is shown live, never fetched.
+  const [liveId, setLive] = useState<string | null>(null);
   const refreshRecent = useCallback(() => {
     void loadRecent().then(setRecent);
   }, []);
   const chat = useChat({
     onConversation: (id) => {
+      setLive(id);
       if (window.location.pathname === "/") push(`/c/${id}`);
     },
     // The server counts every question, whatever its outcome, so the count comes from /api/me.
@@ -129,7 +132,10 @@ function SignedIn({ me: first }: { me: Me }) {
   } else if (routeId !== null && state === "failed") {
     page = <ServerError title="Cradle could not load" />;
   } else if (routeId !== null || (path === "/" && turns.length > 0)) {
-    page = <ChatPage me={me} docs={docs} docsLoaded={docsLoaded} left={left} chat={chat} />;
+    // Loading: this address's saved conversation has been asked for and has not arrived (a new chat that
+    // moved here from "/" was never fetched, so it is not loading).
+    const loadingSaved = routeId !== null && opened?.id !== routeId && !(liveId === routeId && turns.length > 0);
+    page = <ChatPage me={me} docs={docs} docsLoaded={docsLoaded} left={left} chat={chat} loading={loadingSaved} />;
   } else if (path === "/") {
     page = (
       <Shell me={me} docs={docs} left={left} title="New question" page="home">

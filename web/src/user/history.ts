@@ -108,7 +108,6 @@ type StoredMessage = {
   outcome: string | null;
   metrics: Record<string, unknown>;
   citations: Record<string, unknown>[];
-  passages: Record<string, unknown>[];
 };
 
 export type Loaded = { status: "ok"; id: string; title: string; turns: Omit<Turn, "id">[] } | { status: "missing" } | { status: "failed" };
@@ -131,8 +130,7 @@ function passageFrom(raw: Record<string, unknown>, number: number): Passage | nu
 
 /**
  * The cited passages of one stored answer, numbered as the answer cites them. A passage comes from the
- * conversation's list (by message id and number, as the API sends it, else by chunk id) or from a list on
- * the message itself. A citation whose passage
+ * conversation's list: by message id and number, else by chunk id. A citation whose passage
  * is missing (document deleted or no longer shared) is dropped, and so is its chip.
  */
 function rebuild(message: StoredMessage, shared: Record<string, unknown>[]): Passage[] {
@@ -140,10 +138,8 @@ function rebuild(message: StoredMessage, shared: Record<string, unknown>[]): Pas
   for (const c of message.citations) {
     const number = num(c.number);
     if (!number || out.some((p) => p.number === number)) continue;
-    const own = message.passages.find((p) => num(p.number) === number);
     const chunk = typeof c.chunk_id === "string" ? c.chunk_id : null;
     const found =
-      own ??
       shared.find((p) => message.id !== "" && p.message_id === message.id && num(p.number) === number) ??
       (chunk ? shared.find((p) => p.chunk_id === chunk) : undefined);
     const passage = found ? passageFrom(found, number) : null;
@@ -201,7 +197,6 @@ function toMessage(raw: unknown): StoredMessage | null {
     outcome: typeof raw.outcome === "string" ? raw.outcome : null,
     metrics: isObj(raw.metrics) ? raw.metrics : {},
     citations: Array.isArray(raw.citations) ? raw.citations.filter(isObj) : [],
-    passages: Array.isArray(raw.passages) ? raw.passages.filter(isObj) : [],
   };
 }
 

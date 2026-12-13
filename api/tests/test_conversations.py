@@ -332,7 +332,7 @@ def test_passages_from_a_deleted_or_unshared_document_drop_out(api, db, ana, set
     db.flush()
     body = api.get(f"/api/conversations/{conversation.id}", headers).json()
     assert [p["number"] for p in body["passages"]] == [3]
-    assert len(body["messages"][1]["citations"]) == 3  # stored as written; the chip is removed client side
+    assert [c["number"] for c in body["messages"][1]["citations"]] == [3]  # no title of a hidden document
 
 
 def test_a_malformed_stored_citation_is_skipped_not_a_server_error(api, db, ana):
@@ -637,3 +637,22 @@ def test_the_conversation_view_puts_each_reply_after_its_own_question(api, db, a
     db.flush()
     body = api.get(f"/api/conversations/{conversation.id}", headers).json()
     assert [m["content"] for m in body["messages"]] == ["first", "reply one", "second", "reply two"]
+
+
+def test_retention_drops_deleted_question_tallies_from_before_today(db, ana):
+    from datetime import date
+
+    from cradle.conversations.retention import delete_expired
+    from cradle.models import DeletedQuestions
+
+    user, _ = ana
+    today = NOW.astimezone(UTC).date()
+    db.add_all(
+        [
+            DeletedQuestions(user_id=user.id, day=date.fromordinal(today.toordinal() - 1), count=3),
+            DeletedQuestions(user_id=user.id, day=today, count=2),
+        ]
+    )
+    db.flush()
+    delete_expired(db, NOW)
+    assert [r.day for r in db.query(DeletedQuestions).filter_by(user_id=user.id)] == [today]

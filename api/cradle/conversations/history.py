@@ -224,6 +224,17 @@ def paired(messages: list[Message]) -> list[Message]:
     return out
 
 
+def visible_citations(citations: Any, visible: dict[uuid.UUID, Any]) -> list[Any]:
+    """Stored citations minus those whose passage the caller can no longer see.
+
+    A citation carries the document title and section, so a document since deleted or unshared must
+    not come back through history even by name.
+    """
+    if not isinstance(citations, list):
+        return []
+    return [c for c in citations if isinstance(c, dict) and _uuid(c.get("chunk_id")) in visible]
+
+
 def conversation_detail(db: Session, user: User, conversation: Conversation) -> dict[str, Any]:
     """The conversation's messages in order, and the passages its answers cited that the caller may still see.
 
@@ -295,7 +306,7 @@ def conversation_detail(db: Session, user: User, conversation: Conversation) -> 
                 "outcome": m.outcome,
                 "created_at": m.created_at.isoformat(),
                 "metrics": m.metrics,
-                "citations": m.citations,
+                "citations": visible_citations(m.citations, rows),
             }
             for m in messages
         ],

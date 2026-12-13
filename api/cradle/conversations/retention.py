@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 
 from cradle.core.config import get_settings
 from cradle.core.logging import log
-from cradle.models import Conversation, Message
+from cradle.models import Conversation, DeletedQuestions, Message
 
 LOCK_KEY = 7_302_514_001  # fixed advisory lock key for this job
 BATCH = 1000
@@ -42,6 +42,9 @@ def delete_expired(db: Session, now: datetime, days: int | None = None) -> int:
         total += deleted
         if deleted < BATCH:
             break
+    # Only today's tally matters to the daily cap; older rows are dead weight.
+    db.execute(delete(DeletedQuestions).where(DeletedQuestions.day < now.astimezone(UTC).date()))
+    db.commit()
     return total
 
 

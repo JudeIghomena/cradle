@@ -24,7 +24,7 @@ _PARTIAL_ENTITY = re.compile(r"&[a-z#0-9]*$")
 _OLD_CITATION = re.compile(r"\s*\[\s*\d[\d,\s]*\]")
 
 PROMPT_VERSION = "answer-v4"
-SUMMARY_PROMPT_VERSION = "summary-v1"
+SUMMARY_PROMPT_VERSION = "summary-v2"
 NAME_CHARS = 40
 
 _WRITING_RULES = """STRICT WRITING RULES:
@@ -84,10 +84,11 @@ never in the title.
 6. Use this layout and nothing else, in under 200 words:
    Line 1: a short title naming the document, under 10 words, with no citation and no full stop.
    Then a blank line, then one sentence saying what the document is about, cited.
-   Then a blank line, then the line Key findings
-   Then up to six points, each on its own line starting with a hyphen and a space, each cited, covering \
+   Then a blank line, then up to six points, each on its own line starting with a hyphen and a space, \
+each cited, covering \
 the most important things a reader should know (for a drug label: what it treats, how it is taken, \
 who should not take it, the most serious warnings, common side effects, key interactions).
+   Write no headings or labels of your own; the page adds them.
 
 """
     + _WRITING_RULES

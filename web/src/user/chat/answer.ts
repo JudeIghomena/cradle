@@ -51,6 +51,9 @@ function blocks(text: string): string[] {
     .filter(Boolean);
 }
 
+/** A heading line the model may write before its points, which the card already shows. */
+const FINDINGS_LABEL = /^\s*key findings\s*:?\s*$/i;
+
 export function parseAnswer(text: string, passages: readonly Passage[]): ParsedAnswer {
   const byNumber = new Map(passages.map((p) => [p.number, p]));
   const parts = blocks(text);
@@ -72,6 +75,7 @@ export function parseAnswer(text: string, passages: readonly Passage[]): ParsedA
     };
     for (const line of block.split("\n")) {
       if (!line.trim()) continue;
+      if (FINDINGS_LABEL.test(line)) continue; // the card already labels the points
       if (BULLET.test(line)) {
         flush();
         result.findings.push(inline(line.replace(BULLET, "").trim(), byNumber));

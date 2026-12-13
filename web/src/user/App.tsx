@@ -6,15 +6,18 @@ import { ChatPage } from "./chat/ChatPage";
 import type { Doc } from "./chat/types";
 import { useChat } from "./chat/useChat";
 import { type ConversationItem, loadConversation, loadRecent } from "./history";
-import { loadDocuments } from "./library";
+import { AddSheet } from "./AddSheet";
+import { fetchDocuments, isReading } from "./library";
 import { type Nav, NavContext } from "./nav";
 import { History } from "./pages/History";
+import { Library } from "./pages/Library";
 import { Login } from "./pages/Login";
 import { NewQuestion } from "./pages/NewQuestion";
 import { Search } from "./pages/Search";
 import { Shell } from "./Shell";
 
 const CHAT_PATH = /^\/c\/([0-9a-f-]{36})\/?$/i;
+const POLL_MS = 2000;
 
 function usePath(): [string, Nav["push"]] {
   const [path, setPath] = useState(window.location.pathname);
@@ -77,17 +80,45 @@ function SignedIn({ me: first }: { me: Me }) {
     return () => document.removeEventListener("keydown", onKey);
   }, [push]);
 
+  // Every read of the list goes through here; an older answer never replaces a newer one, and a failed read
+  // keeps what is shown (the first read shows an empty list rather than waiting for ever).
+  const docsSeq = useRef(0);
+  const refreshDocs = useCallback(async () => {
+    const seq = ++docsSeq.current;
+    const rows = await fetchDocuments();
+    if (seq !== docsSeq.current) return;
+    if (rows) setDocs(rows);
+    setDocsLoaded(true);
+  }, []);
   useEffect(() => {
     let live = true;
-    void loadDocuments().then((rows) => {
-      if (!live) return;
-      setDocs(rows);
+    const seq = ++docsSeq.current;
+    void fetchDocuments().then((rows) => {
+      if (!live || seq !== docsSeq.current) return;
+      setDocs(rows ?? []);
       setDocsLoaded(true);
     });
     return () => {
       live = false;
     };
   }, []);
+
+  const [adding, setAdding] = useState(false);
+  const openAdd = useCallback(() => setAdding(true), []);
+  // Ask about this document: the Library opens "/" with the document in the history entry's state, so the
+  // question asked there is limited to it. Any other visit to "/" asks across every document.
+  const scopeId = path === "/" ? (window.history.state as { scope?: unknown } | null)?.scope : undefined;
+  const scope = (typeof scopeId === "string" && docs.find((d) => d.id === scopeId && d.status === "ready")) || null;
+
+  // While a document is being read, the Library page and the Add documents sheet show its progress: the list
+  // is read again every 2 seconds, and no longer once nothing is being read or neither is open.
+  const onLibrary = path === "/library" || path === "/library/";
+  const polling = (onLibrary || adding) && docs.some(isReading);
+  useEffect(() => {
+    if (!polling) return;
+    const timer = setInterval(() => void refreshDocs(), POLL_MS);
+    return () => clearInterval(timer);
+  }, [polling, refreshDocs]);
 
   const match = CHAT_PATH.exec(path);
   const routeId = match ? match[1]!.toLowerCase() : null;
@@ -115,7 +146,10 @@ function SignedIn({ me: first }: { me: Me }) {
 
   useEffect(() => () => loading.current?.abort(), []);
 
-  const nav = useMemo<Nav>(() => ({ push, recent, activeId: routeId, refreshRecent }), [push, recent, routeId, refreshRecent]);
+  const nav = useMemo<Nav>(
+    () => ({ push, recent, activeId: routeId, refreshRecent, openAdd, refreshDocs }),
+    [push, recent, routeId, refreshRecent, openAdd, refreshDocs],
+  );
 
   const left = me.questions_left_today ?? null;
   const limit = me.daily_question_limit ?? null;
@@ -139,7 +173,15 @@ function SignedIn({ me: first }: { me: Me }) {
   } else if (path === "/") {
     page = (
       <Shell me={me} docs={docs} left={left} title="New question" page="home">
-        <NewQuestion docs={docs} docsLoaded={docsLoaded} left={left} limit={limit} onAsk={chat.ask} busy={chat.running} />
+        <NewQuestion
+          docs={docs}
+          docsLoaded={docsLoaded}
+          left={left}
+          limit={limit}
+          scope={scope}
+          onAsk={(question) => chat.ask(question, scope ? [scope.id] : undefined)}
+          busy={chat.running}
+        />
       </Shell>
     );
   } else if (path === "/history" || path === "/history/") {
@@ -151,6 +193,19 @@ function SignedIn({ me: first }: { me: Me }) {
             // A deleted conversation still open in the thread would come back stale on its next visit.
             if (which === "all" || which === chat.conversationId) reset(null);
             refreshRecent();
+          }}
+        />
+      </Shell>
+    );
+  } else if (onLibrary) {
+    page = (
+      <Shell me={me} docs={docs} left={left} title="Library" page="library">
+        <Library
+          docs={docs}
+          docsLoaded={docsLoaded}
+          onAskAbout={(doc) => {
+            reset(null);
+            push("/", { scope: doc.id });
           }}
         />
       </Shell>
@@ -177,7 +232,12 @@ function SignedIn({ me: first }: { me: Me }) {
   } else {
     page = notFound;
   }
-  return <NavContext.Provider value={nav}>{page}</NavContext.Provider>;
+  return (
+    <NavContext.Provider value={nav}>
+      {page}
+      <AddSheet open={adding} onClose={() => setAdding(false)} docs={docs} refreshDocs={refreshDocs} />
+    </NavContext.Provider>
+  );
 }
 
 export function App() {

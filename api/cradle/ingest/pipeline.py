@@ -2,24 +2,28 @@
 
 Runs as a FastAPI background task after the upload response, in its own database session. The document
 moves uploaded, processing, then ready or failed; a failure stores a message the user can act on and the
-full error in the logs only. One API replica in this deployment, so in process tasks are enough
-(Security.md, accepted risk); a queue replaces them before scaling out.
+full error in the logs only. While it runs the document records its progress (pages_done after parsing,
+then after each embedding batch), which the library shows as "Reading page X of Y". One API replica in
+this deployment, so in process tasks are enough (Security.md, accepted risk); a queue replaces
+them before scaling out.
 """
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
 
 from fastapi import Depends
 from sqlalchemy import delete
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 
 from cradle.core.config import get_settings
 from cradle.core.db import session_factory
 from cradle.core.logging import log
 from cradle.embeddings.client import Embedder, EmbeddingError, get_embedder, passage_text
-from cradle.ingest.chunk import chunk_document
+from cradle.ingest.chunk import ChunkDraft, chunk_document
 from cradle.ingest.parse import lines_for
 from cradle.models import Chunk, Document
 from cradle.storage import ObjectStore, get_store
@@ -29,6 +33,19 @@ TOO_LONG = "This document is too long to search ({limit} passages at most). Spli
 NOT_SET_UP = "Processing is not set up yet. Delete the file and add it again later."
 EMBED_FAILED = "The search index could not be built. Delete the file and add it again."
 FAILED = "This file could not be processed. Delete it and add it again."
+# Passages per embedding call from the pipeline. Small enough that a label reports progress several times;
+# the embedder still splits further by its provider's own limits.
+EMBED_BATCH = 16
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def section_count(drafts: Sequence[ChunkDraft]) -> int:
+    """Distinct headed sections, as stored on the chunks (heading capped at 300). Migration 0006 backfills
+    ready documents with the same count in SQL."""
+    return len({(d.section, d.heading[:300]) for d in drafts if d.heading})
 
 
 class _Refused(Exception):
@@ -42,6 +59,7 @@ class Ingestor:
     sessions: Callable[[], AbstractContextManager[Session]]
     store: ObjectStore
     embedder: Embedder | None
+    now: Callable[[], datetime] = field(default=_utcnow)
 
     def run(self, document_id: uuid.UUID) -> None:
         with self.sessions() as db:
@@ -49,9 +67,13 @@ class Ingestor:
             if doc is None:  # deleted before the job started
                 return
             doc.status, doc.error = "processing", None
+            doc.pages_done, doc.processing_started_at, doc.section_count = None, self.now(), None
             db.commit()
             try:
                 count = self._index(db, doc)
+            except (StaleDataError, ObjectDeletedError):  # the document was deleted while it was being read
+                db.rollback()
+                log.info("ingest.document_gone", document_id=str(document_id))
             except _Refused as exc:
                 self._fail(db, doc, exc.message, reason=exc.message)
             except EmbeddingError as exc:
@@ -71,7 +93,18 @@ class Ingestor:
         limit = get_settings().chunks_per_document
         if len(drafts) > limit:  # bounds the paid embedding calls and storage one upload can cause
             raise _Refused(TOO_LONG.format(limit=limit))
-        vectors = self.embedder.embed_documents([passage_text(d.section, d.heading, d.text) for d in drafts])
+        doc.pages_done = 0  # parsed; seconds_left stays unknown until the first batch is embedded
+        db.commit()
+        vectors: list[list[float]] = []
+        reached = 0
+        for start in range(0, len(drafts), EMBED_BATCH):
+            group = drafts[start : start + EMBED_BATCH]
+            vectors.extend(
+                self.embedder.embed_documents([passage_text(d.section, d.heading, d.text) for d in group])
+            )
+            reached = max(reached, *(d.page_end for d in group))
+            doc.pages_done = self._pages_done(doc, reached, last=start + EMBED_BATCH >= len(drafts))
+            db.commit()
         db.execute(delete(Chunk).where(Chunk.document_id == doc.id))  # a rerun replaces, never duplicates
         db.add_all(
             Chunk(
@@ -87,9 +120,17 @@ class Ingestor:
             )
             for d, vector in zip(drafts, vectors, strict=True)
         )
-        doc.status, doc.embed_model = "ready", self.embedder.model
+        doc.status, doc.embed_model, doc.section_count = "ready", self.embedder.model, section_count(drafts)
         db.commit()
         return len(drafts)
+
+    @staticmethod
+    def _pages_done(doc: Document, reached: int, *, last: bool) -> int:
+        """Pages covered by the passages embedded so far. A PDF reaches its page count with the last batch
+        (its final pages may hold only images); text files have no page count and stay at their one page."""
+        if doc.page_count is None:
+            return reached
+        return doc.page_count if last else min(reached, doc.page_count)
 
     def _fail(self, db: Session, doc: Document, message: str, *, reason: str) -> None:
         db.rollback()

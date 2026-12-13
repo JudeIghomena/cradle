@@ -207,7 +207,7 @@ def test_owner_deletes_their_document_and_its_file(api, db, settings, store):
 # Shared library
 
 
-def test_admin_shares_a_document_that_every_user_sees_but_cannot_delete(api, db, settings, store):
+def test_admin_shares_a_label_that_users_add_and_remove_without_deleting_it(api, db, settings, store):
     admin, ada = account(db, settings, kind="admin", email=ADMIN_EMAIL)
     _, ben = account(db, settings)
     response = upload(
@@ -215,10 +215,17 @@ def test_admin_shares_a_document_that_every_user_sees_but_cannot_delete(api, db,
     )
     assert response.status_code == 201 and response.json()["visibility"] == "shared"
     doc_id = response.json()["id"]
-    [seen] = api.get("/api/documents", headers=ben).json()
-    assert seen["id"] == doc_id and seen["mine"] is False
-    assert api.delete(f"/api/documents/{doc_id}", headers=ben).status_code == 404
     assert db.execute(select(AuditLog).where(AuditLog.action == "document.shared_upload")).scalar_one()
+    # A catalogue entry until Ben adds it.
+    assert api.get("/api/documents", headers=ben).json() == []
+    assert [c["id"] for c in api.get("/api/library/catalogue", headers=ben).json()] == [doc_id]
+    assert api.post(f"/api/library/{doc_id}", headers=ben).status_code == 201
+    [seen] = api.get("/api/documents", headers=ben).json()
+    assert seen["id"] == doc_id and seen["mine"] is False and seen["kind"] == "label"
+    # Removing it takes it out of Ben's library only: the label and its file stay.
+    assert api.delete(f"/api/documents/{doc_id}", headers=ben).status_code == 204
+    assert api.get("/api/documents", headers=ben).json() == []
+    assert db.get(Document, uuid.UUID(doc_id)) is not None and store.objects
     assert api.delete(f"/api/admin/documents/{doc_id}", headers=ada).status_code == 204
     assert store.objects == {}
 

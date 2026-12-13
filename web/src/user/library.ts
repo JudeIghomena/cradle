@@ -1,22 +1,217 @@
-// The person's documents (GET /api/documents) and what the pages derive from them.
-import type { Doc } from "./chat/types";
+// The person's documents (GET /api/documents), the Library page's requests and what the pages derive
+// from them.
+import type { Doc, Progress } from "./chat/types";
+
+const JSON_HEADERS = { Accept: "application/json" };
+
+/** Accepted on upload (api/cradle/documents/files.py) and the size limit (UPLOAD_MAX_BYTES, 20 MB). */
+export const UPLOAD_ACCEPT = ".pdf,.txt,.md,.markdown";
+export const UPLOAD_MAX_MB = 20;
+export const UPLOAD_MAX_BYTES = UPLOAD_MAX_MB * 1024 * 1024;
+
+const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+function progressOf(v: unknown): Progress | null {
+  if (!v || typeof v !== "object") return null;
+  const p = v as Record<string, unknown>;
+  const done = num(p.pages_done);
+  const total = num(p.page_count);
+  if (done === null || total === null) return null;
+  return { pages_done: done, page_count: total, seconds_left: num(p.seconds_left) };
+}
+
+function docOf(r: Record<string, unknown>): Doc {
+  return {
+    id: r.id as string,
+    title: r.title as string,
+    page_count: num(r.page_count),
+    status: String(r.status),
+    kind: r.kind === "label" ? "label" : "upload",
+    mime_type: typeof r.mime_type === "string" ? r.mime_type : undefined,
+    error: typeof r.error === "string" ? r.error : null,
+    section_count: num(r.section_count),
+    times_cited: num(r.times_cited) ?? 0,
+    progress: progressOf(r.progress),
+    created_at: typeof r.created_at === "string" ? r.created_at : undefined,
+  };
+}
+
+const isRow = (r: unknown): r is Record<string, unknown> =>
+  !!r && typeof r === "object" && typeof (r as Doc).id === "string" && typeof (r as Doc).title === "string";
+
+/** The list, or null when it could not be read (a poll then keeps what is shown). */
+export async function fetchDocuments(): Promise<Doc[] | null> {
+  try {
+    const response = await fetch("/api/documents", { credentials: "same-origin", headers: JSON_HEADERS });
+    if (!response.ok) return null;
+    const rows: unknown = await response.json();
+    if (!Array.isArray(rows)) return null;
+    return rows.filter(isRow).map(docOf);
+  } catch {
+    return null;
+  }
+}
 
 export async function loadDocuments(): Promise<Doc[]> {
+  return (await fetchDocuments()) ?? [];
+}
+
+export type Section = { label: string; page: number };
+export type DocDetail = Doc & { sections: Section[] | null };
+
+/** GET /api/documents/{id}; null when it could not be read. */
+export async function loadDocument(id: string, signal?: AbortSignal): Promise<DocDetail | null> {
   try {
-    const response = await fetch("/api/documents", { credentials: "same-origin", headers: { Accept: "application/json" } });
-    if (!response.ok) return [];
-    const rows: unknown = await response.json();
-    if (!Array.isArray(rows)) return [];
-    return rows
-      .filter((r): r is Doc => !!r && typeof r === "object" && typeof r.id === "string" && typeof r.title === "string")
-      .map((r) => ({ id: r.id, title: r.title, page_count: typeof r.page_count === "number" ? r.page_count : null, status: String(r.status) }));
+    const response = await fetch(`/api/documents/${encodeURIComponent(id)}`, { credentials: "same-origin", headers: JSON_HEADERS, signal });
+    if (!response.ok) return null;
+    const row: unknown = await response.json();
+    if (!isRow(row)) return null;
+    const sections = Array.isArray(row.sections)
+      ? row.sections
+          .filter((s): s is Section => !!s && typeof s === "object" && typeof s.label === "string" && typeof s.page === "number")
+          .map((s) => ({ label: s.label, page: s.page }))
+      : null;
+    return { ...docOf(row), sections };
   } catch {
-    return [];
+    return null;
   }
+}
+
+/** The message the API sent ({"error": ...}), or a fallback. */
+async function errorOf(response: Response, fallback: string): Promise<string> {
+  try {
+    const body: unknown = await response.json();
+    const message = body && typeof body === "object" ? (body as { error?: unknown }).error : null;
+    return typeof message === "string" && message ? message : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export type Done = { ok: true } | { ok: false; error: string };
+
+/** DELETE /api/documents/{id}: deletes an own upload, or takes a shared label out of the library. */
+export async function removeDocument(id: string): Promise<Done> {
+  const fallback = "The document could not be removed. Try again in a moment.";
+  try {
+    const response = await fetch(`/api/documents/${encodeURIComponent(id)}`, { method: "DELETE", credentials: "same-origin" });
+    return response.ok ? { ok: true } : { ok: false, error: await errorOf(response, fallback) };
+  } catch {
+    return { ok: false, error: fallback };
+  }
+}
+
+export type CatalogueItem = { id: string; title: string; page_count: number | null };
+
+/** GET /api/library/catalogue: public labels not yet in the library; null when it could not be read. */
+export async function loadCatalogue(): Promise<CatalogueItem[] | null> {
+  try {
+    const response = await fetch("/api/library/catalogue", { credentials: "same-origin", headers: JSON_HEADERS });
+    if (!response.ok) return null;
+    const rows: unknown = await response.json();
+    if (!Array.isArray(rows)) return null;
+    return rows.filter(isRow).map((r) => ({ id: r.id as string, title: r.title as string, page_count: num(r.page_count) }));
+  } catch {
+    return null;
+  }
+}
+
+/** POST /api/library/{id}: puts a public label into the library. */
+export async function addFromCatalogue(id: string): Promise<Done> {
+  const fallback = "The label could not be added. Try again in a moment.";
+  try {
+    const response = await fetch(`/api/library/${encodeURIComponent(id)}`, { method: "POST", credentials: "same-origin", headers: JSON_HEADERS });
+    return response.ok ? { ok: true } : { ok: false, error: await errorOf(response, fallback) };
+  } catch {
+    return { ok: false, error: fallback };
+  }
+}
+
+export type Uploaded = { ok: true; doc: Doc } | { ok: false; error: string };
+
+/** POST /api/documents (multipart, field "file") with upload progress from 0 to 1. */
+export function uploadFile(file: File, onProgress: (fraction: number) => void): Promise<Uploaded> {
+  const fallback = "The file could not be uploaded. Check your connection and try again.";
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/documents");
+    xhr.setRequestHeader("Accept", "application/json");
+    xhr.upload.onprogress = (event) => {
+      if (event.lengthComputable && event.total > 0) onProgress(event.loaded / event.total);
+    };
+    xhr.onload = () => {
+      let body: unknown = null;
+      try {
+        body = JSON.parse(xhr.responseText);
+      } catch {
+        body = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300 && isRow(body)) {
+        resolve({ ok: true, doc: docOf(body) });
+        return;
+      }
+      const message = body && typeof body === "object" ? (body as { error?: unknown }).error : null;
+      if (typeof message === "string" && message) resolve({ ok: false, error: message });
+      else if (xhr.status === 413) resolve({ ok: false, error: `The file is larger than ${UPLOAD_MAX_MB} MB.` });
+      else resolve({ ok: false, error: fallback });
+    };
+    xhr.onerror = () => resolve({ ok: false, error: fallback });
+    const form = new FormData();
+    form.append("file", file, file.name);
+    xhr.send(form);
+  });
+}
+
+/** Being read: uploaded and waiting, or processing. */
+export const isReading = (doc: Doc) => doc.status === "uploaded" || doc.status === "processing";
+
+/** "FDA label" for a shared label; for an upload, what the file is. */
+export function kindLabel(doc: Doc): string {
+  if (doc.kind === "label") return "FDA label";
+  if (doc.mime_type === "text/markdown") return "Uploaded Markdown file";
+  if (doc.mime_type === "text/plain") return "Uploaded text file";
+  return "Uploaded PDF";
+}
+
+/** "About 20 seconds left", "About 3 minutes left". */
+export function timeLeft(seconds: number): string {
+  if (seconds < 60) {
+    const s = Math.max(5, Math.ceil(seconds / 5) * 5);
+    return `About ${s} seconds left`;
+  }
+  const m = Math.ceil(seconds / 60);
+  return m === 1 ? "About a minute left" : `About ${m} minutes left`;
+}
+
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+/** "December 3, 2026" in the person's own time zone. */
+export function longDate(iso: string): string {
+  const d = new Date(iso);
+  return `${MONTHS[d.getMonth()]} ${d.getDate()}, ${d.getFullYear()}`;
+}
+
+/** "Added today", "Added yesterday", "Added December 3". */
+export function addedLabel(iso: string | undefined, now: Date = new Date()): string {
+  if (!iso) return "Added recently";
+  const d = new Date(iso);
+  const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+  const diff = Math.round((day(now) - day(d)) / 86_400_000);
+  if (diff <= 0) return "Added today";
+  if (diff === 1) return "Added yesterday";
+  return `Added ${MONTHS[d.getMonth()]} ${d.getDate()}`;
+}
+
+/** The short name used in "Remove Glucophage?": a label's brand name, an upload's full title. */
+export function shortName(doc: Doc): string {
+  if (doc.kind !== "label") return doc.title;
+  return doc.title.replace(/\s*\(.*\)\s*$/, "") || doc.title;
 }
 
 // Header colours of the decorative page drawings, from the mockups (olive is the default).
 const TONES = [undefined, "#3E5A6B", "#7A4E2D", "#8A8F7E"] as const;
+// The catalogue's own tones, from library.html.
+const CATALOGUE_TONES = ["#5B4A7A", "#2F5D50", "#8C5A2B"] as const;
 
 /** The same tone for a document everywhere it is drawn, picked from its id. */
 export function toneOf(documentId: string, docs: readonly Doc[]): string | undefined {
@@ -26,6 +221,8 @@ export function toneOf(documentId: string, docs: readonly Doc[]): string | undef
   for (const ch of documentId) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
   return TONES[hash % TONES.length];
 }
+
+export const catalogueTone = (index: number) => CATALOGUE_TONES[index % CATALOGUE_TONES.length];
 
 export type Starter = { question: string; doc: Doc };
 

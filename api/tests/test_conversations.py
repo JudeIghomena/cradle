@@ -14,6 +14,7 @@ from cradle.core.db import get_engine
 from cradle.core.throttle import SlidingWindow
 from cradle.embeddings.client import get_embedder
 from cradle.models import Chunk, Conversation, Document, Message
+from cradle.storage import MemoryStore, get_store
 from tests.conftest import make_app
 from tests.fakes import FakeEmbedder
 from tests.test_documents import account
@@ -236,7 +237,7 @@ def test_the_filter_maps_to_the_badge(api, db, ana):
 def test_listed_document_titles_are_read_again_through_the_visibility_rule(api, db, ana, settings):
     user, headers = ana
     owner, _ = account(db, settings, kind="admin", email="ops-ada@cradlenest.app")
-    shared = add_document(db, owner, "metformin", visibility="shared")
+    shared = add_document(db, owner, "metformin", visibility="shared", readers=[user])
     own = add_document(db, user, "warfarin")
     chat(
         db,
@@ -245,7 +246,8 @@ def test_listed_document_titles_are_read_again_through_the_visibility_rule(api, 
         citations=[citation(1, chunks_of(db, shared)[0], shared), citation(2, chunks_of(db, own)[0], own)],
     )
     assert api.get("/api/conversations", headers).json()["items"][0]["documents"] == ["Metformin", "Warfarin"]
-    shared.visibility = "private"  # stopped being shared
+    api.app.dependency_overrides[get_store] = MemoryStore
+    assert api.delete(f"/api/documents/{shared.id}", headers).status_code == 204  # out of the library
     db.delete(own)
     db.flush()
     assert api.get("/api/conversations", headers).json()["items"][0]["documents"] == []
@@ -314,7 +316,7 @@ def test_a_conversation_reads_back_in_order_with_its_cited_passages(api, db, ana
 def test_passages_from_a_deleted_or_unshared_document_drop_out(api, db, ana, settings):
     user, headers = ana
     owner, _ = account(db, settings, kind="admin", email="ops-ada@cradlenest.app")
-    shared = add_document(db, owner, "metformin", visibility="shared")
+    shared = add_document(db, owner, "metformin", visibility="shared", readers=[user])
     own = add_document(db, user, "warfarin")
     keep = add_document(db, user, "atorvastatin")
     conversation = chat(
@@ -327,6 +329,8 @@ def test_passages_from_a_deleted_or_unshared_document_drop_out(api, db, ana, set
             citation(3, chunks_of(db, keep)[0], keep),
         ],
     )
+    before = api.get(f"/api/conversations/{conversation.id}", headers).json()
+    assert [p["number"] for p in before["passages"]] == [1, 2, 3]  # all visible before the removals
     shared.visibility = "private"
     db.delete(own)
     db.flush()

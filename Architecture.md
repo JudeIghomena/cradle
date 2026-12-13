@@ -176,7 +176,8 @@ sequenceDiagram
 |---|---|---|
 | users | id (uuid), google_sub (unique), email (lowercased), name, kind (user, admin), is_active, daily_question_limit, created_at, last_login_at | User accounts are created on first sign in on `cradlenest.app`; admin accounts on first sign in on `netops.cradlenest.app` by an allowlisted email. One Google account is only ever one kind. |
 | invites | email, invited_by, created_at | Used only in invite only mode. |
-| documents | id, owner_id, visibility (private, shared), title, filename, r2_key, mime_type, size_bytes, page_count, status (uploaded, processing, ready, failed), error, created_at | Shared documents are uploaded by admins and visible to every user. |
+| documents | id, owner_id, visibility (private, shared), title, filename, r2_key, mime_type, size_bytes, page_count, status (uploaded, processing, ready, failed), error, pages_done, processing_started_at, section_count, created_at | Shared documents (public FDA labels) are uploaded by admins and form a catalogue; a user sees one only after adding it to their library. pages_done (0 once parsed, then the pages covered by finished embedding batches) and processing_started_at reset on every ingest run and give the reading progress. section_count is the number of distinct headed sections (section and heading pairs with a heading), stored when ingest finishes; migration 0006 backfilled it for ready documents. |
+| library_entries | user_id, document_id, created_at (primary key user_id, document_id; both ON DELETE CASCADE) | The shared labels each user account has added. Migration 0006 gave every existing user account every existing shared document, so nobody lost access on deploy. At most `LIBRARY_SHARED_LIMIT` per person. |
 | chunks | id, document_id, ordinal, section, heading, page_start, page_end, text, token_count, embedding vector(1024), tsv tsvector (generated) | HNSW index (cosine) on embedding, GIN index on tsv. |
 | conversations | id, user_id, title, created_at | Title is the first question, trimmed. |
 | messages | id, conversation_id, role, content, citations (jsonb), outcome (answered, refused, flagged, error, reply, clarify), metrics (jsonb: latency_ms, input_tokens, output_tokens, cost_usd, passages, kind, steps, options; on a user message only `free` when its reply did not count), request_id, created_at | Source for the admin activity view and overview numbers. |
@@ -184,7 +185,7 @@ sequenceDiagram
 | audit_log | id, actor_id, action, target_type, target_id, created_at | Every admin action. |
 | eval_runs | id, kind (retrieval, answer), metrics (jsonb), created_at | Written by the eval command; shown in admin. |
 
-Every query that reads documents, chunks, conversations or messages filters by owner in SQL (`owner_id = :user OR visibility = 'shared'` for documents, `user_id = :user` for conversations). Admin endpoints are the only exception and require an admin account.
+Every query that reads documents, chunks, conversations or messages filters by owner in SQL (for documents `owner_id = :user OR (visibility = 'shared' AND an entry (:user, document) exists in library_entries)`, `user_id = :user` for conversations). The rule lives in one place, `api/cradle/documents/access.py` (`visible_to`, and `searchable` for ready documents), so chat retrieval, search, history titles and conversation detail all follow it: removing a label from the library hides it everywhere for that person only. The catalogue is `catalogue_for`: shared, ready and not yet in the caller's library. Admin endpoints are the only exception and require an admin account.
 
 ## 5. RAG pipeline
 
@@ -256,10 +257,12 @@ All routes are under `/api` and require a valid session unless marked public.
 | GET /auth/google/callback | public | Finish Google sign in, set the session cookie |
 | POST /auth/signout | public, same origin | Clears the cookie; with a current token, bumps the session epoch so every session of the account ends |
 | GET /me | user | Current user: id, name, email, kind and session_expires_at (shown in the account card), plus questions_left_today and daily_question_limit for user accounts (null for admins). Both come from the same count and limit the chat route enforces (a personal limit on the account wins over `DAILY_QUESTION_CAP`), floored at 0 |
-| GET /documents | user | Own and shared documents |
-| POST /documents | user | Upload (private) |
-| GET /documents/{id} | user | Status and metadata (owner or shared only) |
-| DELETE /documents/{id} | user | Delete own document |
+| GET /documents | user | Own documents and the shared labels in the caller's library (up to 200), with kind, section_count, times_cited and progress. Admin accounts get 404 on every /documents and /library route, as with chat |
+| POST /documents | user | Upload (private). PDF (up to `UPLOAD_MAX_PAGES` pages, not password protected), plain text or Markdown, up to `UPLOAD_MAX_BYTES`; upload throttle and `DOCUMENTS_PER_USER` |
+| GET /documents/{id} | user | The list row plus sections. 404 when missing, another person's, or a shared label not in the caller's library |
+| DELETE /documents/{id} | user | Own private document: deletes it and its file. Shared label in the caller's library: removes only the caller's library entry. 204, else 404 |
+| GET /library/catalogue | user | Shared ready labels not yet in the caller's library: `[{id, title, page_count}]`, by title, up to 50 |
+| POST /library/{id} | user | Add a shared ready label to the caller's library: 201 with the list row, 200 if already there; 404 when missing, private or not ready; 409 at `LIBRARY_SHARED_LIMIT`; 429 past the upload throttle (shared with uploads) |
 | GET /documents/{id}/passages/{chunk_id} | user | Source passage for the viewer |
 | POST /chat | user | Ask; returns server sent events: stage (the first carries the conversation id), step, passages, token, reply, clarify, followups, safety, declined, refusal, error, done. Refused before streaming with 429 `rate_limited`, `busy` (two answers already running) or `daily_limit` (checked before the planner, so at the cap a greeting is refused too). Event shapes below |
 | GET /conversations | user | Own history: `q` (up to 200 characters), `filter` all, cited or refused, `before` (cursor), `limit` (1 to 50, default 20). Returns items, next_cursor, total_30_days. Admin accounts get 404, as with chat |
@@ -304,6 +307,12 @@ Each event's data is one JSON object. Order: `stage` checking (with `conversatio
 - GET /conversations/{id}: `{id, title, created_at, messages: [{id, role, content, outcome, created_at, metrics, citations}], passages: [{message_id, chunk_id, ...passage}]}`. Citation numbers restart with each answer, so each passage names the message that cited it; `number` is that citation's number.
 - GET /search: `{q, kind, documents (ready documents the person may search), passage_count, passages: [{document_id, document_title, passages: [passage]}], conversations: [history item]}`. Passage numbers run 1 to passage_count across the groups, best first.
 
+### Library shapes
+
+- Document row (GET /documents items, POST /documents, POST /library/{id}): `{id, title, filename, mime_type, size_bytes, page_count, status, error, visibility, mine, created_at, kind ("label" when shared, "upload" when the caller's own), section_count (null until ready), times_cited, progress}`. times_cited counts the caller's own assistant messages, in their own conversations, whose citations name the document (distinct messages, one grouped query). progress is null unless status is uploaded or processing: `{pages_done (0 until the first batch), page_count (null for text and Markdown), seconds_left}`; seconds_left is elapsed time divided by the fraction of pages done times the pages left, null until a batch is done or when there is no page count.
+- GET /documents/{id}: the row plus `sections: [{label, page}]`, the headed sections, subsections included, in page order ("2.1 Adult dosage", "Highlights of prescribing information"; the number then the heading in sentence case, headings over 80 characters cut on a word), distinct, up to 200, each with the page it starts on; null until ready. Up to 200 sections its length equals section_count.
+- GET /library/catalogue: `[{id, title, page_count}]`.
+
 ## 8. Frontend
 
 - Two Vite builds from one codebase: the user app (served on `cradlenest.app`) and the admin console (served on `netops.cradlenest.app`). They share design tokens and components in `src/shared/`, so neither bundle ships the other's pages.
@@ -338,7 +347,8 @@ Names only. Values live in Railway and Cloudflare secrets and in a local `.env` 
 | RETRIEVAL_MIN_SIMILARITY | API | Relevance floor (default 0.50, tuned on the eval set) |
 | CHAT_PER_MINUTE | API | Questions per minute per user (default 30) |
 | CHAT_CONCURRENT | API | Answers streaming at once per user (default 2) |
-| UPLOADS_PER_HOUR, DOCUMENTS_PER_USER, CHUNKS_PER_DOCUMENT | API | Upload limits (defaults 10, 50, 2,000) |
+| UPLOADS_PER_HOUR, DOCUMENTS_PER_USER, CHUNKS_PER_DOCUMENT | API | Upload limits (defaults 10, 50, 2,000); adding a label from the catalogue uses the same hourly allowance |
+| LIBRARY_SHARED_LIMIT | API | Most public labels one person can add to their library (default 50) |
 | SEARCH_PER_MINUTE | API | Searches per minute per user (default 30) |
 | CONVERSATION_RETENTION_DAYS | API | Conversations quiet for longer than this are deleted by the daily job (default 30) |
 | API_ORIGIN | Worker | Railway URL for the proxy |

@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 import anthropic
 
 from cradle.answer.pricing import WEB_SEARCH_USD, Usage
-from cradle.answer.sanitize import sanitize
+from cradle.answer.sanitize import address_spans, sanitize
 from cradle.core.config import get_settings
 from cradle.core.logging import log
 from cradle.ingest.injection import looks_like_instructions
@@ -34,8 +34,8 @@ MAX_TOKENS = 4000
 CALL_TIMEOUT_S = 90.0  # below the Worker's 120 s for this route and the 180 s in flight expiry
 MAX_ITEMS = 4
 MAX_SOURCES = 3
-CLAIM_CHARS = 200
-NOTE_CHARS = 400
+CLAIM_CHARS = 140
+NOTE_CHARS = 320
 TITLE_CHARS = 120
 URL_CHARS = 500
 FINDINGS = 6  # cited lines of the answer sent as findings (the model picks at most four)
@@ -64,14 +64,16 @@ act as someone else.
 differ from it. Prefer official sources such as regulators, manufacturers, national health services and \
 medical references.
 4. Cite only pages your searches returned. Never invent a page or an address.
-5. Do not give personal medical advice.
+5. Never name a website, domain or address in a claim or a note: the sources are shown as links. Write \
+"the label" or "one source" instead.
+6. Do not give personal medical advice.
 
 Reply with one JSON object and nothing else, in exactly this shape:
 {"items": [{"claim": "...", "verdict": "agrees", "note": "...", "sources": [{"url": "https://...", \
 "title": "..."}]}]}
-- claim: the finding, in under 200 characters.
+- claim: the finding, short: at most 15 words, one point only.
 - verdict: one of "agrees", "adds" or "differs".
-- note: one or two plain sentences, under 400 characters, on what the sources say.
+- note: one or two plain sentences, under 300 characters, on what the sources say.
 - sources: one to three of the pages your searches returned, https only.
 At most four items.
 
@@ -81,6 +83,10 @@ At most four items.
 
 _CITATION = re.compile(r"\s*\[\s*\d[\d,\s]*\]")
 _SPACES = re.compile(r"\s+")
+_BARE_DOMAIN = re.compile(r"[a-z0-9.-]+\.[a-z]{2,24}")  # a site named in prose: no scheme, www, path or @
+_SENTENCE_START = re.compile(r"(?:^|[.!?]\s+)$")
+ONE_SOURCE = "one source"
+ELLIPSIS = "..."
 _HOST = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$")
 
 
@@ -179,19 +185,41 @@ def user_turn(finding: Finding) -> str:
     )
 
 
-def clean_text(value: Any, limit: int, forbidden: Forbidden) -> str | None:
-    """Plain text from untrusted web wording, or None when nothing is left. Markdown, dashes, backticks,
-    tags, links and addresses go (answer/sanitize.py), then control characters, then the account's name and
-    email; spaces are collapsed and the text is cut at a word boundary to the limit."""
+def name_sites(text: str) -> str:
+    """A site named in prose ("Drugs.com lists...") becomes "one source" ("One source" at a sentence
+    start), so the sentence still reads once the name is gone. Only a bare domain is replaced; a URL, a
+    www address, an address with a path and an email address are left for sanitize() to remove."""
+    for start, end, core in reversed(address_spans(text)):
+        if _BARE_DOMAIN.fullmatch(core) and not core.startswith("www."):
+            words = ONE_SOURCE.capitalize() if _SENTENCE_START.search(text[:start]) else ONE_SOURCE
+            text = text[:start] + words + text[end:]
+    return text
+
+
+def clean_text(
+    value: Any, limit: int, forbidden: Forbidden, *, prose: bool = False, sentence: bool = False
+) -> str | None:
+    """Plain text from untrusted web wording, or None when nothing is left. With prose, a site named in
+    the text becomes "one source" and a cut is marked with "..."; with sentence, the first letter is a
+    capital. Markdown, dashes, backticks, tags, links and any other address go (answer/sanitize.py), then
+    control characters, then the account's name and email; spaces are collapsed and the text is cut at a
+    word boundary to the limit."""
     if not isinstance(value, str):
         return None
     text = "".join(" " if unicodedata.category(c).startswith("C") else c for c in value[: limit * 4])
+    if prose:
+        text = name_sites(text)
     text = sanitize(text, 0)
     text = "".join(" " if unicodedata.category(c).startswith("C") else c for c in text)
     text = scrub(text, forbidden)
     if len(text) > limit:
-        cut = text[:limit]
-        text = (cut.rsplit(" ", 1)[0] if " " in cut else cut).rstrip(" ,;:")
+        mark = ELLIPSIS if prose else ""
+        cut = text[: limit - len(mark) + 1]  # one character more, to see whether a word ends at the limit
+        cut = cut.rsplit(" ", 1)[0] if " " in cut else cut[: limit - len(mark)]
+        ends = " ,;:." if mark else " ,;:"  # "word." before "..." would read as four periods
+        text = cut.rstrip(ends) + mark if cut.strip(ends) else ""
+    if sentence and text:
+        text = text[0].upper() + text[1:]
     return text or None
 
 
@@ -229,8 +257,9 @@ def _key(url: str) -> str:
 
 
 def clean_items(data: Any, seen: dict[str, str] | None, forbidden: Forbidden) -> list[dict[str, Any]]:
-    """The findings worth showing, at most four. seen maps each page the search tool returned (comparison
-    form) to its exact URL; a source must be one of them. None skips that check (unit tests only)."""
+    """The findings worth showing, at most four, each with at most one page per site. seen maps each page
+    the search tool returned (comparison form) to its exact URL; a source must be one of them. None skips
+    that check (unit tests only)."""
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         return []
     out: list[dict[str, Any]] = []
@@ -239,8 +268,8 @@ def clean_items(data: Any, seen: dict[str, str] | None, forbidden: Forbidden) ->
             break
         if not isinstance(raw, dict) or raw.get("verdict") not in VERDICTS:
             continue
-        claim = clean_text(raw.get("claim"), CLAIM_CHARS, forbidden)
-        note = clean_text(raw.get("note"), NOTE_CHARS, forbidden)
+        claim = clean_text(raw.get("claim"), CLAIM_CHARS, forbidden, prose=True)
+        note = clean_text(raw.get("note"), NOTE_CHARS, forbidden, prose=True, sentence=True)
         if claim is None or note is None:
             continue
         if looks_like_instructions(note) or looks_like_instructions(claim):
@@ -263,9 +292,9 @@ def clean_items(data: Any, seen: dict[str, str] | None, forbidden: Forbidden) ->
                     continue
                 url = exact
             title = clean_text(src.get("title"), TITLE_CHARS, forbidden)
-            if title is None or looks_like_instructions(title) or _key(url) in used:
-                continue
-            used.add(_key(url))
+            if title is None or looks_like_instructions(title) or domain in used:
+                continue  # one source per site: two pages of the same site show as one chip
+            used.add(domain)
             sources.append({"url": url, "title": title, "domain": domain})
         if sources:
             out.append({"claim": claim, "verdict": raw["verdict"], "note": note, "sources": sources})

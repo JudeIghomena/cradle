@@ -476,6 +476,48 @@ def test_web_text_is_sanitized_bounded_and_loses_the_account_name_and_email():
     assert "this page" in first["note"]
 
 
+def test_a_site_named_in_a_note_becomes_one_source_and_the_note_still_reads():
+    data = {
+        "items": [
+            item(
+                claim="Lower dose when serum creatinine is 1.5 mg/dL or higher",
+                note="drugs.com adds a detail for dialysis. Drugs.com lists the same three criteria, as "
+                "does Drugs.com's page. Read https://www.drugs.com/eliquis.html or www.drugs.com.",
+            )
+        ]
+    }
+    note = clean_items(data, None, NO_ONE)[0]["note"]
+    assert note.startswith("One source adds a detail for dialysis. One source lists the same three")
+    assert "as does one source's page." in note
+    assert "drugs" not in note.lower() and "http" not in note and "www" not in note
+    assert "  " not in note  # a real URL is still removed outright, never replaced
+
+
+def test_two_pages_of_one_site_show_as_one_source():
+    sources = [
+        {"url": "https://www.drugs.com/eliquis.html", "title": "Eliquis"},
+        {"url": "https://drugs.com/dosage/eliquis.html", "title": "Eliquis dosage"},
+        {"url": "https://www.fda.gov/eliquis", "title": "FDA"},
+    ]
+    kept = clean_items({"items": [item(sources=sources)]}, None, NO_ONE)
+    assert [(s["domain"], s["url"]) for s in kept[0]["sources"]] == [
+        ("drugs.com", "https://www.drugs.com/eliquis.html"),
+        ("fda.gov", "https://www.fda.gov/eliquis"),
+    ]
+
+
+def test_a_long_claim_or_note_is_cut_at_a_word_with_an_ellipsis():
+    claim = "Reduce the dose when any two apply: age 80 or older, weight 60 kg or less, " + "or serum " * 20
+    note = "The label agrees. " + "Both sources list the same cutoffs for adults " * 10
+    kept = clean_items({"items": [item(claim=claim, note=note), item(claim="Short claim")]}, None, NO_ONE)
+    cut_claim, cut_note = kept[0]["claim"], kept[0]["note"]
+    assert len(cut_claim) <= 140 and cut_claim.endswith("...") and not cut_claim.endswith("....")
+    assert claim.startswith(cut_claim.removesuffix("...")) and claim[len(cut_claim) - 3] == " "
+    assert len(cut_note) <= 320 and cut_note.endswith("...")
+    assert note.startswith(cut_note.removesuffix("...")) and note[len(cut_note) - 3] == " "
+    assert kept[1]["claim"] == "Short claim"
+
+
 def test_findings_are_the_title_and_cited_lines_only():
     finding = findings_of(ANSWER, ["Coumadin label", "Coumadin label", " "], Forbidden(as_written=("Ana",)))
     assert finding.title == "Warfarin INR target"

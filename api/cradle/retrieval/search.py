@@ -28,7 +28,7 @@ from typing import Any
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from cradle.documents.access import searchable
+from cradle.documents.access import searchable, shared_searchable
 from cradle.models import Chunk, Document, User
 
 LEG_LIMIT = 20
@@ -109,7 +109,7 @@ def pick(
 
 def retrieve(
     db: Session,
-    user: User,
+    user: User | None,
     query: str,
     query_vector: Sequence[float],
     *,
@@ -118,10 +118,16 @@ def retrieve(
     document_ids: Sequence[uuid.UUID] | None = None,
     top_k: int = TOP_K,
 ) -> Retrieval:
+    """user None means no person: only shared, ready labels among document_ids (the answer evaluation)."""
     started = time.perf_counter()
     if document_ids is not None and not document_ids:
         return Retrieval([], False, 0)
-    visible = searchable(user, document_ids)
+    if user is None:
+        if document_ids is None:
+            raise ValueError("a search with no person must name its documents")
+        visible = shared_searchable(document_ids)
+    else:
+        visible = searchable(user, document_ids)
 
     distance = Chunk.embedding.cosine_distance(list(query_vector))
     visible_count = db.execute(

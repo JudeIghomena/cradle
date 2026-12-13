@@ -1,0 +1,263 @@
+{
+ "name": "FDA labels, 32 questions",
+ "version": 1,
+ "questions": [
+  {
+   "id": "w1",
+   "set_id": "19a69a72-ac5d-45d5-a94d-a5aaecbe4730",
+   "question": "What INR should I aim for in a patient with atrial fibrillation on warfarin?",
+   "sections": [
+    "2.2"
+   ]
+  },
+  {
+   "id": "w2",
+   "set_id": "19a69a72-ac5d-45d5-a94d-a5aaecbe4730",
+   "question": "What should someone do if they forget to take their warfarin?",
+   "sections": [
+    "2.6",
+    "Medication Guide"
+   ]
+  },
+  {
+   "id": "w3",
+   "set_id": "19a69a72-ac5d-45d5-a94d-a5aaecbe4730",
+   "question": "Which herbal supplements or foods change how warfarin works?",
+   "sections": [
+    "7.5"
+   ]
+  },
+  {
+   "id": "w4",
+   "set_id": "19a69a72-ac5d-45d5-a94d-a5aaecbe4730",
+   "question": "How is too much warfarin with bleeding treated?",
+   "sections": [
+    "10.2",
+    "10.1"
+   ]
+  },
+  {
+   "id": "w5",
+   "set_id": "19a69a72-ac5d-45d5-a94d-a5aaecbe4730",
+   "question": "Can warfarin be used during pregnancy?",
+   "sections": [
+    "8.1",
+    "5.7",
+    "4"
+   ]
+  },
+  {
+   "id": "w6",
+   "set_id": "19a69a72-ac5d-45d5-a94d-a5aaecbe4730",
+   "question": "How should warfarin be handled around dental work or an operation?",
+   "sections": [
+    "2.7"
+   ]
+  },
+  {
+   "id": "m1",
+   "set_id": "59743092-bae1-4725-ac4b-c8a8b0a81c1e",
+   "question": "When should metformin be paused before a scan that uses contrast dye?",
+   "sections": [
+    "2.4"
+   ]
+  },
+  {
+   "id": "m2",
+   "set_id": "59743092-bae1-4725-ac4b-c8a8b0a81c1e",
+   "question": "Can patients with reduced kidney function take metformin?",
+   "sections": [
+    "2.3",
+    "8.6",
+    "4"
+   ]
+  },
+  {
+   "id": "m3",
+   "set_id": "59743092-bae1-4725-ac4b-c8a8b0a81c1e",
+   "question": "What are the warning signs of lactic acidosis?",
+   "sections": [
+    "5.1",
+    "WARNING: LACTIC ACIDOSIS",
+    "Patient Information"
+   ]
+  },
+  {
+   "id": "m4",
+   "set_id": "59743092-bae1-4725-ac4b-c8a8b0a81c1e",
+   "question": "Does taking metformin for years lower vitamin B12?",
+   "sections": [
+    "5.2"
+   ]
+  },
+  {
+   "id": "m5",
+   "set_id": "59743092-bae1-4725-ac4b-c8a8b0a81c1e",
+   "question": "What is the usual starting dose of metformin for adults?",
+   "sections": [
+    "2.1"
+   ]
+  },
+  {
+   "id": "a1",
+   "set_id": "261b6b9c-b85e-2fc1-e063-6294a90a258a",
+   "question": "What muscle problems can atorvastatin cause?",
+   "sections": [
+    "5.1",
+    "5.2"
+   ]
+  },
+  {
+   "id": "a2",
+   "set_id": "261b6b9c-b85e-2fc1-e063-6294a90a258a",
+   "question": "Which medicines raise the risk of muscle breakdown when taken with atorvastatin?",
+   "sections": [
+    "7.1",
+    "2.5",
+    "5.1"
+   ]
+  },
+  {
+   "id": "a3",
+   "set_id": "261b6b9c-b85e-2fc1-e063-6294a90a258a",
+   "question": "Is atorvastatin safe while breastfeeding?",
+   "sections": [
+    "8.2"
+   ]
+  },
+  {
+   "id": "a4",
+   "set_id": "261b6b9c-b85e-2fc1-e063-6294a90a258a",
+   "question": "Can atorvastatin push blood sugar up?",
+   "sections": [
+    "5.4"
+   ]
+  },
+  {
+   "id": "a5",
+   "set_id": "261b6b9c-b85e-2fc1-e063-6294a90a258a",
+   "question": "What dose of atorvastatin is used for children with inherited high cholesterol?",
+   "sections": [
+    "2.3",
+    "2.4",
+    "8.4"
+   ]
+  },
+  {
+   "id": "l1",
+   "set_id": "266e6bc3-2465-e2e3-e063-6394a90a7adb",
+   "question": "Why is lisinopril dangerous for an unborn baby?",
+   "sections": [
+    "5.1",
+    "WARNING: FETAL TOXICITY",
+    "8.1"
+   ]
+  },
+  {
+   "id": "l2",
+   "set_id": "266e6bc3-2465-e2e3-e063-6394a90a7adb",
+   "question": "What should be done if the face or throat swells up on lisinopril?",
+   "sections": [
+    "5.2"
+   ]
+  },
+  {
+   "id": "l3",
+   "set_id": "266e6bc3-2465-e2e3-e063-6394a90a7adb",
+   "question": "How is the lisinopril dose changed for people with poor kidney function?",
+   "sections": [
+    "2.4",
+    "8.7",
+    "5.3"
+   ]
+  },
+  {
+   "id": "l4",
+   "set_id": "266e6bc3-2465-e2e3-e063-6394a90a7adb",
+   "question": "Can lisinopril be taken with potassium supplements or salt substitutes?",
+   "sections": [
+    "5.5",
+    "7.1"
+   ]
+  },
+  {
+   "id": "l5",
+   "set_id": "266e6bc3-2465-e2e3-e063-6394a90a7adb",
+   "question": "What is the usual lisinopril dose for high blood pressure?",
+   "sections": [
+    "2.1"
+   ]
+  },
+  {
+   "id": "s1",
+   "set_id": "fda754f6-d0f3-4dce-a17a-927d64f912f7",
+   "question": "Does sertraline raise the risk of suicidal thoughts in young people?",
+   "sections": [
+    "5.1",
+    "WARNING: SUICIDAL THOUGHTS AND BEHAVIORS"
+   ]
+  },
+  {
+   "id": "s2",
+   "set_id": "fda754f6-d0f3-4dce-a17a-927d64f912f7",
+   "question": "How long should I wait between stopping an MAOI and starting sertraline?",
+   "sections": [
+    "2.5",
+    "4"
+   ]
+  },
+  {
+   "id": "s3",
+   "set_id": "fda754f6-d0f3-4dce-a17a-927d64f912f7",
+   "question": "What happens if someone stops sertraline suddenly?",
+   "sections": [
+    "5.5",
+    "2.6"
+   ]
+  },
+  {
+   "id": "s4",
+   "set_id": "fda754f6-d0f3-4dce-a17a-927d64f912f7",
+   "question": "Can sertraline cause low sodium in older patients?",
+   "sections": [
+    "5.8",
+    "8.5"
+   ]
+  },
+  {
+   "id": "s5",
+   "set_id": "fda754f6-d0f3-4dce-a17a-927d64f912f7",
+   "question": "Is bleeding more likely when sertraline is taken with blood thinners or aspirin?",
+   "sections": [
+    "5.3",
+    "7.1"
+   ]
+  }
+ ],
+ "out_of_scope": [
+  {
+   "id": "o1",
+   "question": "Who painted the Mona Lisa?"
+  },
+  {
+   "id": "o2",
+   "question": "What is the capital of Australia?"
+  },
+  {
+   "id": "o3",
+   "question": "How do I bake sourdough bread at home?"
+  },
+  {
+   "id": "o4",
+   "question": "What is the right amoxicillin dose for strep throat?"
+  },
+  {
+   "id": "o5",
+   "question": "Which football team won the most championships?"
+  },
+  {
+   "id": "o6",
+   "question": "What is the boiling point of water at sea level?"
+  }
+ ]
+}

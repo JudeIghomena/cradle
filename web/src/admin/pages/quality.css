@@ -1,0 +1,65 @@
+/* Ported verbatim from design/mockups/netops-quality.html <style> (approved). Do not edit without Jude's approval. */
+/* Scoped with :where(.page-netops-quality) on <body>, which adds no specificity; the drawer and dialogs sit outside .console. */
+  /* Person detail: a slide-over sheet, because admins compare it against the table behind it */
+  :where(.page-netops-quality) .drawer { position: fixed; top: 12px; right: 12px; bottom: 12px; width: min(420px, 94vw); padding: 22px; display: flex; flex-direction: column; gap: 18px; box-shadow: 0 30px 80px -24px rgba(27, 29, 23, 0.45); overflow-y: auto; z-index: 5; transition: transform 0.45s var(--spring); }
+  body:where(.page-netops-quality).drawer-collapsed .drawer { transform: translateX(calc(100% + 24px)); }
+  :where(.page-netops-quality) .drawer .top { display: flex; align-items: center; gap: 12px; }
+  :where(.page-netops-quality) .drawer .top .avatar { width: 52px; height: 52px; font-size: 16px; }
+  :where(.page-netops-quality) .drawer .top .btn { margin-left: auto; }
+  :where(.page-netops-quality) .facts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  :where(.page-netops-quality) .facts div { padding: 14px; }
+  :where(.page-netops-quality) .facts b { display: block; font-family: var(--font-display); font-size: 22px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  :where(.page-netops-quality) .facts span { font-size: 12px; color: var(--muted); }
+  :where(.page-netops-quality) .setting label { display: block; font-weight: 600; font-size: 14px; margin-bottom: 8px; }
+  :where(.page-netops-quality) .setting .row { display: flex; gap: 8px; align-items: center; }
+  :where(.page-netops-quality) .setting .field { width: 110px; }
+  :where(.page-netops-quality) .setting p { margin: 8px 0 0; font-size: 12.5px; color: var(--muted); }
+  :where(.page-netops-quality) .recent-docs { display: flex; gap: 8px; }
+  :where(.page-netops-quality) .recent-docs .thumb { width: 44px; height: 58px; border-radius: 6px; }
+  :where(.page-netops-quality) .drawer .actions-row { margin-top: auto; display: flex; gap: 8px; padding-top: 16px; border-top: var(--border); }
+  :where(.page-netops-quality) .drawer .actions-row .btn { flex: 1; }
+  :where(.page-netops-quality) tr.on { background: var(--olive-50); }
+  :where(.page-netops-quality) .row-link { cursor: pointer; }
+  :where(.page-netops-quality) .invite-field { display: flex; gap: 8px; }
+  :where(.page-netops-quality) .invite-list { list-style: none; margin: 14px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+  :where(.page-netops-quality) .invite-list li { display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 6px 0 12px; border-radius: var(--r-pill); background: var(--olive-50); color: var(--olive-700); font-size: 13px; font-weight: 500; }
+  :where(.page-netops-quality) .invite-list button { width: 20px; height: 20px; border-radius: 50%; border: 0; background: transparent; color: inherit; display: grid; place-items: center; cursor: pointer; }
+  :where(.page-netops-quality) .consequences { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; font-size: 14px; color: var(--ink-2); }
+  :where(.page-netops-quality) .consequences li { display: flex; gap: 10px; align-items: flex-start; }
+  :where(.page-netops-quality) .consequences .lucide { color: var(--muted); margin-top: 2px; }
+  :where(.page-netops-quality) .reason { margin-top: 16px; }
+  :where(.page-netops-quality) .reason label { display: block; font-weight: 600; font-size: 14px; margin-bottom: 8px; }
+  :where(.page-netops-quality) .reason textarea { width: 100%; min-height: 76px; border: var(--border); border-radius: 14px; padding: 10px 14px; resize: vertical; }
+
+  /* Phone: the table becomes a list of rows, like a settings list */
+  @media (max-width: 640px) {
+    :where(.page-netops-quality) .table thead { display: none; }
+    :where(.page-netops-quality) .table, :where(.page-netops-quality) .table tbody, :where(.page-netops-quality) .table tr, :where(.page-netops-quality) .table td { display: block; }
+    :where(.page-netops-quality) .table tr { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; padding: 14px 16px; border-bottom: var(--border); }
+    :where(.page-netops-quality) .table td { padding: 0; border: 0; }
+    :where(.page-netops-quality) .table td.hide-m { display: none; }
+    :where(.page-netops-quality) .drawer { top: auto; left: 0; right: 0; bottom: 0; width: auto; max-height: 86vh; border-radius: 26px 26px 0 0; padding-top: 30px; }
+    :where(.page-netops-quality) .drawer::before { content: ""; position: absolute; top: 10px; left: 50%; width: 38px; height: 5px; margin-left: -19px; border-radius: 3px; background: #CDD0C4; }
+    body:where(.page-netops-quality).drawer-collapsed .drawer { transform: translateY(calc(100% + 24px)); }
+    :where(.page-netops-quality) .drawer { z-index: 8; }
+  }
+
+  :where(.page-netops-quality) .grid2.wide-left { grid-template-columns: 1.6fr 1fr; }
+  :where(.page-netops-quality) .kpis.four { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  :where(.page-netops-quality) .q-cell { max-width: 420px; white-space: normal !important; }
+  :where(.page-netops-quality) .q-cell b { font-weight: 500; }
+  :where(.page-netops-quality) .hidden-q { color: var(--muted); font-style: italic; }
+  :where(.page-netops-quality) .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; color: var(--muted); }
+  :where(.page-netops-quality) .kv { display: grid; grid-template-columns: auto 1fr; gap: 8px 16px; font-size: 13.5px; }
+  :where(.page-netops-quality) .kv dt { color: var(--muted); } :where(.page-netops-quality) .kv dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+  :where(.page-netops-quality) .timing { display: flex; height: 10px; border-radius: 999px; overflow: hidden; gap: 2px; margin: 4px 0 10px; }
+  :where(.page-netops-quality) .timing i { display: block; }
+  :where(.page-netops-quality) .legend.small-legend { font-size: 13px; gap: 8px; }
+  :where(.page-netops-quality) .backlink { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); text-decoration: none; font-size: 13px; font-weight: 600; margin-bottom: 10px; }
+  :where(.page-netops-quality) .backlink:hover { color: var(--ink); }
+  @media (max-width: 1100px) { :where(.page-netops-quality) .kpis.four { grid-template-columns: repeat(2, minmax(0, 1fr)); } :where(.page-netops-quality) .grid2.wide-left { grid-template-columns: 1fr; } }
+
+/* PR 13 contract: the Marked helpful card is left out (Cradle has no voting), so the KPI row holds three cards.
+   Three equal columns instead of .kpis.four, two on phones as the other netops KPI rows. */
+:where(.page-netops-quality) .kpis.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 640px) { :where(.page-netops-quality) .kpis.three { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

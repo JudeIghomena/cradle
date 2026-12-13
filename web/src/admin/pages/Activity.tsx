@@ -126,6 +126,8 @@ export function sentenceOf(row: ActivityRow): Sentence {
     }
     case "external_check.run":
       return { ...base, icon: "globe", tone: "ink", text: by(<>ran an external check</>) };
+    case "quality.run":
+      return { ...base, icon: "gauge", tone: "ink", text: by(<>ran an answer evaluation</>) };
     default: {
       const words = row.action.replace(/[._]+/g, " ").trim() || "an action";
       return { ...base, icon: "history", tone: "ink", text: by(<>recorded {words}{label ? <> for {target}</> : null}</>) };

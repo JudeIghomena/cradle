@@ -884,3 +884,116 @@ export async function deleteDocument(id: string): Promise<Done> {
 }
 
 export const rebuildIndex = () => send("POST", "/api/admin/index/rebuild", {}, "The index could not be rebuilt. Try again in a moment.");
+
+// PR 13: Answer quality (GET /api/admin/quality, POST /api/admin/quality/runs).
+
+export type RunStatus = "running" | "done" | "error";
+
+export type EvalRun = {
+  id: string;
+  status: RunStatus;
+  createdAt: string | null;
+  finishedAt: string | null;
+  error: string | null;
+  /** 0 to 1 scores from the judge model. */
+  faithful: number | null;
+  relevant: number | null;
+  /** Shares from 0 to 1. */
+  citationsCorrect: number | null;
+  refusalsCorrect: number | null;
+  passed: boolean | null;
+  gold: { name: string; count: number | null };
+};
+
+export type Quality = {
+  days: Period;
+  answersWithSources: { value: number | null; previous: number | null; series: (number | null)[]; prevSeries: (number | null)[]; labels: string[] };
+  latest: EvalRun | null;
+  runs: EvalRun[];
+  running: EvalRun | null;
+  canRun: { ok: boolean; reason: string | null };
+  estimate: { minutes: number | null; costUsd: number | null };
+  gold: { name: string; count: number | null };
+  /** The last seven finished runs, oldest first; empty when the API sends none (the page then uses runs). */
+  spark: { faithful: number[]; refusalsCorrect: number[] };
+};
+
+const runStatusOf = (v: unknown): RunStatus => (v === "running" ? "running" : v === "error" ? "error" : "done");
+
+/** One run; the metrics may sit in run.metrics (as stored) or on the run itself. */
+export function evalRunOf(v: unknown): EvalRun | null {
+  if (!isObj(v)) return null;
+  const m = isObj(v.metrics) ? v.metrics : v;
+  const pick = (k: string) => num(m[k]) ?? num(v[k]);
+  const g = obj(isObj(m.gold) ? m.gold : v.gold);
+  const result = str(m.result) ?? str(v.result);
+  return {
+    id: str(v.id) ?? (num(v.id) !== null ? String(v.id) : ""),
+    status: runStatusOf(v.status),
+    createdAt: str(v.started_at) ?? str(v.created_at),
+    finishedAt: str(v.finished_at),
+    error: str(v.error),
+    faithful: pick("faithful"),
+    relevant: pick("relevant"),
+    citationsCorrect: pick("citations_correct"),
+    refusalsCorrect: pick("refusals_correct"),
+    passed: result === "passed" ? true : result === "below_target" ? false : null,
+    gold: { name: str(g.name) ?? "", count: num(g.count) },
+  };
+}
+
+export function qualityOf(v: unknown): Quality {
+  const r = obj(v);
+  const a = obj(r.answers_with_sources);
+  const days = num(r.period_days);
+  const c = obj(r.can_run);
+  const e = obj(r.estimate);
+  const g = obj(r.gold);
+  return {
+    days: days === 7 || days === 30 ? days : 14,
+    answersWithSources: {
+      value: num(a.value),
+      previous: num(a.previous),
+      series: sparkOf(a.series),
+      prevSeries: sparkOf(a.prev_series),
+      labels: Array.isArray(a.labels) ? a.labels.map((x) => str(x) ?? "") : [],
+    },
+    latest: evalRunOf(r.latest),
+    runs: (Array.isArray(r.runs) ? r.runs : []).map(evalRunOf).filter((x): x is EvalRun => x !== null),
+    running: evalRunOf(r.running),
+    canRun: { ok: c.ok === true, reason: str(c.reason) },
+    estimate: { minutes: num(e.minutes), costUsd: num(e.cost_usd) },
+    gold: { name: str(g.name) ?? "", count: num(g.count) },
+    spark: {
+      faithful: sparkOf(obj(r.spark).faithful).filter((x): x is number => x !== null),
+      refusalsCorrect: sparkOf(obj(r.spark).refusals_correct).filter((x): x is number => x !== null),
+    },
+  };
+}
+
+export const loadQuality = async (days: Period, signal?: AbortSignal) => qualityOf(await getJson(`/api/admin/quality?days=${days}`, signal));
+
+export type RunStarted = { ok: true; run: EvalRun | null } | { ok: false; error: string };
+
+/** POST /api/admin/quality/runs: starts one evaluation on the server; 409, 429 and 503 carry a plain message. */
+export async function startQualityRun(): Promise<RunStarted> {
+  const fallback = "The evaluation could not start. Try again in a moment.";
+  try {
+    const response = await fetch("/api/admin/quality/runs", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { ...JSON_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (!response.ok) return { ok: false, error: await errorOf(response, fallback) };
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    return { ok: true, run: evalRunOf(obj(body).run) };
+  } catch {
+    return { ok: false, error: fallback };
+  }
+}

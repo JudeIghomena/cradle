@@ -37,7 +37,13 @@ FILTER_ACTIONS: dict[str, tuple[str, ...]] = {
         "index.rebuild_finish",
         "index.rebuild_failed",
     ),
-    "settings": ("admin.add", "admin.remove", "admin.add_refused", "settings.external_check"),
+    "settings": (
+        "admin.add",
+        "admin.remove",
+        "admin.add_refused",
+        "settings.external_check",
+        "quality.run",
+    ),
 }
 SEARCH_INDEX = "Search index"
 
@@ -133,6 +139,8 @@ def _label(entry: AuditLog, r: Any) -> str | None:
         return details.get("email") or None
     if entry.target_type == "index":
         return SEARCH_INDEX
+    if entry.target_type == "eval_run":
+        return details.get("gold") or None
     return None
 
 

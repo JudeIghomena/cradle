@@ -103,3 +103,12 @@ describe("panel wording", () => {
     );
   });
 });
+
+describe("summary layout", () => {
+  it("drops a Key findings heading the model wrote, since the card already labels the points", () => {
+    const parsed = parseAnswer("Warfarin label summary\n\nWhat it covers [1].\n\nKey findings:\n- Bleeding risk [1].", []);
+    expect(parsed.lead).toHaveLength(1);
+    expect(parsed.findings).toHaveLength(1);
+    expect(JSON.stringify(parsed)).not.toMatch(/Key findings/);
+  });
+});

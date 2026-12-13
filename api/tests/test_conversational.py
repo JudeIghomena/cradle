@@ -436,7 +436,7 @@ def test_a_summary_reads_the_main_sections_and_streams_a_cited_summary(rig, ana,
     request = rig.script.requests[-1]
     assert request["system"][0]["text"] == SUMMARY_PROMPT and request["model"] == "claude-opus-5-5"
     done = stream[-1][1]
-    assert done["outcome"] == "answered" and done["metrics"]["prompt_version"] == "summary-v1"
+    assert done["outcome"] == "answered" and done["metrics"]["prompt_version"] == "summary-v2"
     assert done["metrics"]["kind"] == "summary" and [c["number"] for c in done["citations"]] == [1, 2]
     question, _ = pair(db, done["conversation_id"])
     assert question.metrics == {}  # a summary counts as a question
@@ -768,3 +768,8 @@ def test_a_summary_with_no_readable_sections_sends_no_summary_step(rig, ana, mon
     lines = steps(events(rig.ask(ana[1], "Summarize the document for me")))
     assert lines[0] == {"id": 1, "kind": "looking", "text": "Understanding your question"}
     assert not any("summary" in s["text"] for s in lines)
+
+
+def test_the_summary_prompt_asks_for_no_heading_of_its_own():
+    # The answer card already labels the points; a heading from the model showed twice.
+    assert "Key findings" not in SUMMARY_PROMPT

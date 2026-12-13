@@ -17,7 +17,7 @@ import {
   streamingText,
   tokens,
 } from "./answer";
-import { headOf, isSummary } from "./steps";
+import { headOf, isSummary, sectionsRead } from "./steps";
 import type { Doc, Passage, Suggestion, Turn } from "./types";
 import { toneOf } from "../library";
 
@@ -79,7 +79,7 @@ function Answer({ turn, docs, selected, onSelect, onFollowUp, onAsk, busy }: Tur
     <>
       <div className="who">
         <Panda mood="pleased" size={26} />
-        <b>Cradle</b> {isSummary(turn) ? `summarized ${plural(sources.length, "section")}` : `answered from ${plural(sources.length, "passage")}`}
+        <b>Cradle</b> {isSummary(turn) ? `summarized ${plural(sectionsRead(turn), "section")}` : `answered from ${plural(sources.length, "passage")}`}
       </div>
       <div className="card answer lift">
         {parsed.title && <h2 className="h2">{parts(parsed.title)}</h2>}

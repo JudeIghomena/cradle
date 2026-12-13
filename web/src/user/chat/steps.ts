@@ -27,6 +27,8 @@ const STEP_ICON: Record<StepKind, string> = {
 export const isSummary = (turn: Pick<Turn, "steps">) => turn.steps.some((s) => s.kind === "summarizing");
 
 const readingSteps = (steps: readonly Step[]) => steps.filter((s) => s.kind === "reading");
+/** Sections a summary actually read: one reading step each (the cited ones are often fewer). */
+export const sectionsRead = (turn: Pick<Turn, "steps">) => readingSteps(turn.steps).length;
 
 /**
  * The passage a reading step reads: the server sends one reading step per passage it reads, in the order of

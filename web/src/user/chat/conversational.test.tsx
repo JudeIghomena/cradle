@@ -207,6 +207,20 @@ describe("live steps", () => {
     expect(document.querySelector(".working .work-head .h3")?.textContent).toBe("Writing the summary");
   });
 
+  it("counts the sections a summary read, not just the ones it cited", async () => {
+    const body = live();
+    serve(body.response);
+    await ask();
+    await body.push(start, frame("passages", { passages: PASSAGES, searched: { documents: 1, keyword: 0, meaning: 0 } }));
+    for (const [i, text] of ["Reading 1 Indications, page 2", "Reading 2.2 Target INR ranges, page 4", "Reading 7.1 Drug and food interactions, page 18"].entries())
+      await body.push(frame("step", { kind: "reading", text, passage: i + 1 }));
+    await body.push(frame("step", { kind: "summarizing", text: "Pulling the key points together" }), frame("step", { kind: "writing", text: "Writing the summary" }));
+    await body.push(frame("token", { text: ANSWER }));
+    await body.push(done("answered", { citations: [{ number: 1 }, { number: 2 }] }));
+    await body.close();
+    expect(await screen.findByText(/summarized 3 sections/)).toBeTruthy();
+  });
+
   it("renders step text as text, never as markup", async () => {
     const body = live();
     serve(body.response);

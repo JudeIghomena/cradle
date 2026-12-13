@@ -9,12 +9,20 @@ import type { Doc } from "./types";
 import type { Chat } from "./useChat";
 import { WorkPanel } from "./WorkPanel";
 
-type Props = { me: Me; docs: readonly Doc[]; docsLoaded?: boolean; left: number | null; chat: Chat };
+type Props = {
+  me: Me;
+  docs: readonly Doc[];
+  docsLoaded?: boolean;
+  left: number | null;
+  chat: Chat;
+  /** A saved conversation is still loading: asking now would hide its history, so sending waits. */
+  loading?: boolean;
+};
 
 // Below desktop width the panel is a sheet: it starts closed until the person opens it on this device.
 const narrow = () => typeof window.matchMedia === "function" && window.matchMedia("(max-width: 1240px)").matches;
 
-export function ChatPage({ me, docs, docsLoaded = true, left, chat }: Props) {
+export function ChatPage({ me, docs, docsLoaded = true, left, chat, loading = false }: Props) {
   const [collapsed, toggle] = useCollapsed("work-collapsed", "chat", narrow);
   const [picked, setPicked] = useState<Selected>(null);
   const thread = useStickToEnd();
@@ -71,14 +79,14 @@ export function ChatPage({ me, docs, docsLoaded = true, left, chat }: Props) {
             selected={selected}
             onSelect={select}
             onAsk={ask}
-            busy={chat.running}
+            busy={chat.running || loading}
             onRetry={chat.retry}
             onFollowUp={() => document.getElementById("q")?.focus()}
           />
         ))}
       </div>
       <div className="composer">
-        <Composer rows={1} running={chat.running} onAsk={ask} onStop={chat.stop} />
+        <Composer rows={1} running={chat.running} disabled={loading} onAsk={ask} onStop={chat.stop} />
         <p className="disclaimer">Cradle answers only from your documents and shows its sources. It is not medical advice.</p>
       </div>
     </Shell>

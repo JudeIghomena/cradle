@@ -12,6 +12,8 @@ type Props = {
   extra?: ReactNode;
   /** The send button is disabled while the field is empty (as on new.html). */
   disableEmpty?: boolean;
+  /** Nothing can be sent yet (a saved conversation is still loading). */
+  disabled?: boolean;
 };
 
 const MAX_LINES = 6;
@@ -22,11 +24,11 @@ function grow(el: HTMLTextAreaElement) {
   el.style.height = `${Math.min(el.scrollHeight, line * MAX_LINES)}px`;
 }
 
-export function Composer({ rows, running = false, onAsk, onStop, extra, disableEmpty = false }: Props) {
+export function Composer({ rows, running = false, onAsk, onStop, extra, disableEmpty = false, disabled = false }: Props) {
   const [value, setValue] = useState("");
   const field = useRef<HTMLTextAreaElement>(null);
   const send = () => {
-    if (running || !value.trim()) return;
+    if (running || disabled || !value.trim()) return;
     onAsk(value.trim());
     setValue("");
     if (field.current) field.current.style.height = "";
@@ -74,7 +76,7 @@ export function Composer({ rows, running = false, onAsk, onStop, extra, disableE
             className="btn btn-primary btn-icon btn-sm send"
             type="submit"
             aria-label="Ask"
-            disabled={disableEmpty && !value.trim()}
+            disabled={disabled || (disableEmpty && !value.trim())}
           >
             <Icon name="arrow-up" size={18} />
           </button>

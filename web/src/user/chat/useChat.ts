@@ -20,6 +20,8 @@ export type Chat = {
   stop: () => void;
   /** Empties the thread for another conversation (or none), stopping any answer. */
   reset: (conversationId: string | null) => void;
+  /** Shows a saved conversation's turns, if it is still the current one and nothing was asked meanwhile. */
+  load: (conversationId: string, turns: Omit<Turn, "id">[]) => void;
 };
 
 let nextId = 1;
@@ -103,7 +105,14 @@ export function useChat({ onConversation, onSettled }: Options = {}): Chat {
     setRunning(false);
   }, []);
 
-  return { turns, conversationId, running, ask, retry, stop, reset };
+  const load = useCallback((id: string, saved: Omit<Turn, "id">[]) => {
+    if (conversation.current !== id || controller.current || latest.current.length) return;
+    const next = saved.map((turn) => ({ ...turn, id: nextId++ }));
+    latest.current = next;
+    setTurns(next);
+  }, []);
+
+  return { turns, conversationId, running, ask, retry, stop, reset, load };
 }
 
 function blank(id: number, question: string, documentIds?: string[]): Turn {

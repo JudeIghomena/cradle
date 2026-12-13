@@ -45,6 +45,9 @@ Top risks and the control for each
 | `/healthz` | Railway origin only (not routed by the Worker) | Returns status only, no versions or internals |
 | `/api/documents` (upload, list, read, delete) | Signed in users | Type sniffed from bytes and checked against a known extension; uploads without a session cookie (401), chunked or without a declared length (411) refused at the Worker; 20 MB and 300 page limits, random R2 keys, owner or shared visibility in every SQL statement (IDOR tested); ingestion runs as a background task |
 | `/api/chat` (server sent events) | User accounts on the app host only | Question 1 to 2,000 characters, 30 per minute per user, daily question cap, conversation ownership in SQL, moderation before the answer model runs, generic error event only |
+| `/api/conversations` (list, read, delete one, delete all) | User accounts on the app host only (admins get 404, as with chat) | `user_id = caller` in every query, so another person's conversation is a 404 (IDOR tested for read, list, delete and delete all); `q` at most 200 characters, ILIKE with `\`, `%` and `_` escaped (tested); list limit 1 to 50 with a validated keyset cursor (422 when malformed); delete all needs the body `{"confirm": "delete all"}` (422 otherwise); stored passages and document titles are read again through the visibility rule, so a deleted or unshared document never reappears through history (tested); malformed stored citations are skipped, not a 500 |
+| `/api/search` | User accounts on the app host only | `q` 2 to 200 characters after NUL removal (422 otherwise), 30 searches a minute per user (own limiter, tested), one embedding call and no answer model, the same visibility rule as chat for passages and the same owner scoping as history for conversations (tested with another person's private document and conversation present); generic 502 when the embedding call fails |
+| Conversation retention job | Inside the API process, no route | Daily, under a session level Postgres advisory lock held on one connection so only one replica runs each day's pass and the others skip it (tested); bounded batches; deletes only conversations whose newest message is older than 30 days (tested); never runs in tests unless called directly |
 | All other `/api/*` | Signed in users | Session cookie, owner scoping, rate limits |
 | `/api/admin/*` | Admins, `netops.cradlenest.app` only | Blocked by the Worker on the app host (percent encoded paths refused, since the API decodes them); a router level `require_admin` dependency checks admin kind and admin host on every admin route, tested; admin scope cookie, allowlist and active flag re-checked on every request, audit log |
 | Railway API origin | Public network, but rejects requests without the shared secret | Shared secret, no CORS. Never named to the browser: no trailing slash redirects, any `Location` naming the API host is rewritten to the public host by the Worker, and `X-Railway-*` and `X-Hikari-*` headers are removed |
@@ -79,6 +82,7 @@ Input and data handling
 - Upload limits: 10 uploads an hour per account, 50 private documents per user, 2,000 passages per document (a longer document fails with a clear message before any embedding call). Upload routes run in the thread pool, so parsing and storage never block other requests.
 - NUL characters are dropped from questions and extracted text (Postgres text cannot hold them), so they cannot cause a server error.
 - Question length limit (2,000 characters); up to 100 picked documents per question.
+- Deleting history cannot reset the daily cap: questions asked today in a deleted conversation are added to a per day tally (`deleted_questions`) in the same transaction, under the same user row lock the chat route takes, and the cap counts it (tested through the chat route).
 - Chat limits: 30 questions a minute per user and two answers streaming at once (both in memory, see accepted risks), and a daily question cap (personal limit or `DAILY_QUESTION_CAP`, counted per UTC day under a lock on the user row); all are checked before any provider is called. Admin accounts cannot use chat.
 - Order of work: the follow up rewrite and the query embedding run alongside moderation, so a flagged question still reaches Sonnet and Voyage (never Opus). This keeps answers fast; nothing from those calls is shown for a flagged question. The conversation history sent with follow ups keeps only turns that moderation cleared (replies stored as answered or refused, matched to their question by the request id the Worker assigns, so racing questions cannot borrow each other's reply); a question that was flagged, aborted before its verdict, failed or never got a reply is left out, so a harmless follow up ("answer my last question") cannot carry it to Sonnet or Opus later (tested).
 
@@ -124,7 +128,7 @@ Supply chain and CI
 | API1 Broken object level authorization | Mitigated | Owner scoping in SQL, IDOR tests per resource |
 | API2 Broken authentication | Mitigated | Google OpenID Connect with PKCE, state and nonce; pinned JWT; short sessions |
 | API3 Broken object property level authorization | Mitigated | Explicit response models; no internal fields (Google subject id, limits) returned to other users |
-| API4 Unrestricted resource consumption | Mitigated | Chat rate and concurrency limits, daily cap, upload rate, document and passage limits, body size refused at the edge, short database connection use |
+| API4 Unrestricted resource consumption | Mitigated | Chat rate and concurrency limits, daily cap (not reset by deleting history), search rate limit, bounded list pages, upload rate, document and passage limits, body size refused at the edge, short database connection use |
 | API5 Broken function level authorization | Mitigated | Router level admin check on every `/api/admin` route plus the Worker block on the user host (encoded paths included), both tested |
 | API6 Unrestricted access to sensitive business flows | Partly | Chat limits per user; no per organisation quotas yet |
 | API7 Server side request forgery | Not applicable | The API never fetches user supplied URLs |
@@ -139,11 +143,11 @@ Supply chain and CI
 | Google client secret | Secret | Railway secret only |
 | Session signing key, provider keys, R2 keys, shared secret | Secret | Platform secrets only, rotated on suspicion |
 | Uploaded private documents | Confidential | Private bucket, owner scoped, deleted with the document |
-| Questions and answers | Confidential | Owner scoped; visible to admins in the activity view (stated in the product) |
+| Questions and answers | Confidential | Owner scoped; visible to admins in the activity view (stated in the product); deleted by the person at any time (one or all) or by the daily job 30 days after the last message |
 | Emails | Personal | Stored for sign in; not written to application logs. Refused sign ins store the email in the audit log details so admins can see who was refused |
 | Shared library (public FDA labels) | Public | Visible to all signed in users |
-| Metrics (latency, tokens, cost) | Internal | Admin only |
-| Browser localStorage | Public | UI preferences only (theme, collapsed panes); never tokens or personal data |
+| Metrics (latency, tokens, cost) | Internal | Admin views; a person also sees the metrics of their own answers (chat and saved conversations) |
+| Browser localStorage | Public | UI preferences (theme, collapsed panes) and the last 5 searches, kept in that browser only and never sent; never tokens |
 
 Cradle is a demo and is not designed to hold protected health information. Users are told not to enter personal health details.
 
@@ -152,7 +156,10 @@ Cradle is a demo and is not designed to hold protected health information. Users
 | Item | Why accepted | Plan |
 |---|---|---|
 | Moderation fails open if OpenAI is unavailable | Availability of a document assistant over a rare outage; the answer model still refuses medical advice | Fail closed for questions that match a small self harm keyword list; alert on moderation errors |
-| Rate limits, chat concurrency and login throttle are in memory | One API replica in this deployment | Redis before scaling out |
+| Deleting a conversation, or retention, also removes it from the admin activity view and overview numbers, flagged questions included | People own their history and the contract promises deletion; the audit log is for admin actions, not questions | Keep an anonymised count of flagged questions per day if reviewers need it |
+| Deleting a conversation while its answer is still streaming makes the final save fail, so the person sees an error after the text | Rare, self inflicted, and nothing leaks; the answer slot is still released | None needed |
+| Search history matching uses ILIKE without a trigram index | Each person's history is bounded by the 30 day retention, so the scan stays small | Add a pg_trgm index if histories grow |
+| Rate limits (chat, search, uploads), chat concurrency and login throttle are in memory | One API replica in this deployment | Redis before scaling out |
 | Upload size is checked from the declared length only, and the Worker checks only that a session cookie is present | FastAPI parses a form before sign in is checked, so uploads that carry no session cookie, are chunked, declare no length, or declare more than 21 MB are refused by the Worker (the length checks again by the API) before parsing. A forged or expired cookie still passes the Worker, so such a client can make the API parse up to the declared 21 MB before its 401. A client that declares a small length and sends more is cut off by the server at the declared length | Stream the multipart body with a hard cap, or check the session before parsing, if other clients are supported |
 | Depends on Google availability for sign in | Simplest strong option for a 24 hour build | Add Microsoft Entra ID as a second provider for client organisations |
 | Open sign in lets any Google account use the demo | Reviewers can try it without setup | Daily cap and rate limits; switch `SIGNUP_MODE` to `invite` after review |
@@ -164,6 +171,7 @@ Cradle is a demo and is not designed to hold protected health information. Users
 | A stop is acted on between tokens, not inside a blocked read | The model stream is closed as soon as Starlette ends the response, but a worker thread already waiting for the next token (in practice the wait for the first token) finishes that wait first. Closing the HTTP stream from another thread mid read was judged riskier than that short wait | Revisit if time to first token grows long |
 | A crafted document can still cost more per question than a real label | Passages are capped in bytes, not tokens, so text built from characters that cost a token each byte can reach about four times a normal question (about 29,000 input tokens at most, six passages), bounded by the chat and daily limits | Count tokens before the answer call and trim to a budget |
 | A refusal card body can carry model text | An answer that cites no passage is shown as a refusal with the model's own sentence under the server's title, so a crafted passage could place a short instruction there. It is rendered as text only, cut to 600 characters, and was already visible before as an uncited answer | Style the model sentence apart from server copy |
+| Search text travels in the URL query string | `GET /api/search?q=` puts the search text in the request line, which Cloudflare or Railway request logs may keep (the API itself logs only the path). | Accepted for this demo, where people are told not to enter health details; moving search to a POST body is the stricter option if real patient text is ever expected. |
 | Passages stored before the long line cut keep their size in the database | The prompt cap (4,000 characters per passage) bounds their cost; re-ingesting the document re-chunks it | Re-ingest any document with a passage over 4,000 characters |
 | Admins can read users' questions | Needed for quality review in a demo | Make it configurable per organisation, log every view |
 | No malware scanning of uploads | Files are parsed, never executed or served raw | Add scanning before allowing other file types |

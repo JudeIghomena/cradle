@@ -6,17 +6,18 @@ import contextvars
 import json
 import logging
 import uuid
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
 import httpx
 import pytest
 import structlog
 from sqlalchemy import select
 
-from cradle.admin.library import NEVER_FETCHED, TITLE_RULE, get_bulk_importer
+from cradle.admin.library import TITLE_RULE, BulkImporter, get_bulk_importer
+from cradle.core.config import get_settings
 from cradle.core.logging import in_request_context, log
 from cradle.documents.dailymed import DailyMedClient, get_dailymed
-from cradle.ingest.pipeline import RESTARTED_QUEUED, fail_stale, is_stale
+from cradle.ingest.pipeline import RESTARTED_QUEUED, fail_stale, get_ingestor, is_stale
 from cradle.models import AuditLog, Document
 from tests.test_documents import ADMIN_EMAIL, PDF, account, upload
 from tests.test_library import label
@@ -151,9 +152,54 @@ def test_the_worker_imports_each_label_and_a_failure_moves_on(api, db, admin, fa
     assert failed.r2_key not in store.objects
     uploads = audits(db, "document.shared_upload")
     assert sorted(e.details["set_id"] for e in uploads) == sorted([good, also_good])
-    # Never read from DailyMed, so there is nothing to reprocess.
+    # Never read from DailyMed: reprocess fetches it by its set id (review A1), once DailyMed has it.
+    api.app.dependency_overrides[get_dailymed] = lambda: DailyMedClient(transport=httpx.MockTransport(real))
     response = api.post(f"/api/admin/documents/{failed.id}/reprocess", headers=headers)
-    assert response.status_code == 409 and response.json()["error"] == NEVER_FETCHED
+    assert response.status_code == 200
+    db.expire_all()
+    again = db.get(Document, failed.id)
+    assert again is not None and again.status == "ready" and again.size_bytes == len(PDF)
+    assert store.objects[again.r2_key] == (PDF, "application/pdf")
+
+
+def test_a_label_renamed_while_queued_keeps_its_new_title(api, db, admin, fake_dailymed, store):
+    """Review A5: the worker overwrites only the placeholder title."""
+    _, headers = admin
+    held: list[list[uuid.UUID]] = []
+
+    class Held:
+        def run(self, document_ids):
+            held.append(list(document_ids))
+
+    api.app.dependency_overrides[get_bulk_importer] = lambda: Held()
+    (set_id,) = ids(1)
+    assert bulk(api, headers, [set_id]).status_code == 202
+    doc = db.execute(select(Document).where(Document.source_ref == set_id)).scalar_one()
+    assert rename(api, headers, doc.id, "Metformin, our copy").status_code == 200
+    overrides = api.app.dependency_overrides
+    importer = BulkImporter(
+        ingestor=overrides[get_ingestor](store), dailymed=overrides[get_dailymed](), settings=get_settings()
+    )
+    importer.run(held[0])
+    db.expire_all()
+    done = db.get(Document, doc.id)
+    assert done is not None and (done.status, done.error) == ("ready", None)
+    assert done.title == "Metformin, our copy"
+
+
+def test_deleting_a_queued_label_with_no_file_works(api, db, admin):
+    _, headers = admin
+
+    class Held:
+        def run(self, document_ids):
+            return None
+
+    api.app.dependency_overrides[get_bulk_importer] = lambda: Held()
+    (set_id,) = ids(1)
+    assert bulk(api, headers, [set_id]).status_code == 202
+    doc = db.execute(select(Document).where(Document.source_ref == set_id)).scalar_one()
+    assert api.delete(f"/api/admin/documents/{doc.id}", headers=headers).status_code == 204
+    assert db.execute(select(Document).where(Document.source_ref == set_id)).scalar_one_or_none() is None
 
 
 def test_a_bulk_import_has_its_own_allowance_of_one_per_ten_minutes(api, db, admin, fake_dailymed):
@@ -161,6 +207,14 @@ def test_a_bulk_import_has_its_own_allowance_of_one_per_ten_minutes(api, db, adm
     assert bulk(api, headers, ids(1)).status_code == 202
     again = bulk(api, headers, ids(1))
     assert again.status_code == 429
+
+
+def test_a_bulk_import_that_queues_nothing_does_not_spend_the_allowance(api, db, admin, fake_dailymed):
+    """Review A4."""
+    _, headers = admin
+    nothing = bulk(api, headers, ["not-a-set-id"])
+    assert nothing.status_code == 202 and nothing.json()["accepted"] == []
+    assert bulk(api, headers, ids(1)).status_code == 202
     # The single import still has its own allowance.
     assert (
         api.post("/api/admin/documents/dailymed", json={"set_id": SET_ID}, headers=headers).status_code == 201
@@ -192,9 +246,7 @@ def test_startup_fails_a_queued_label_a_restart_left_behind(api, db, admin):
     doc = db.execute(select(Document).where(Document.source_ref == set_id)).scalar_one()
     now = datetime.now(UTC)
     assert not is_stale(doc, now)
-    doc.created_at = now - timedelta(minutes=20)
-    db.flush()
-    assert is_stale(doc, now)
+    # A queued row fails at startup whatever its age (review A1): its worker died with the process.
     assert fail_stale(db, now) == 1
     db.refresh(doc)
     assert doc.status == "failed" and doc.error == RESTARTED_QUEUED

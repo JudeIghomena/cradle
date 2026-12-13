@@ -46,11 +46,10 @@ DAILYMED = "dailymed"
 ALREADY_SHARED = "This label is already in the shared library."
 STILL_READING = "This label is still being read. Wait for it to finish, then try again."
 NOT_A_PDF = "DailyMed did not send a PDF for this label, so nothing was added."
-NEVER_FETCHED = "This label was never read from DailyMed. Delete it and add it again."
 TITLE_RULE = "Enter a title of 1 to 200 characters."
 TOO_MANY_BULK = "You can add several labels once every 10 minutes. Try again later."
-NOT_SAVED = "The file could not be saved. Delete the label and add it again."
-IMPORT_FAILED = "This label could not be added. Delete it and add it again."
+NOT_SAVED = "The file could not be saved. Reprocess to try again."
+IMPORT_FAILED = "This label could not be added. Reprocess to try again."
 BULK_MAX = 50
 TITLE_CHARS = 200
 Filter = Literal["all", "shared", "people", "failed"]
@@ -392,6 +391,10 @@ class BulkAccepted(BaseModel):
     skipped: list[Skipped]
 
 
+def placeholder_title(set_id: str) -> str:
+    return f"DailyMed set {set_id[:8]}"
+
+
 @dataclass
 class BulkImporter:
     """Imports queued labels one at a time with the single import's code, then ingests each. A failure
@@ -439,7 +442,9 @@ class BulkImporter:
                     self.ingestor.store.delete(key)
                     return False
                 filename = f"{set_id}.pdf"
-                doc.title, doc.filename, doc.r2_key = info.title, filename, key
+                if doc.title == placeholder_title(set_id):  # an admin may have renamed it while queued
+                    doc.title = info.title
+                doc.filename, doc.r2_key = filename, key
                 doc.mime_type, doc.size_bytes, doc.page_count = (
                     checked.mime_type,
                     len(data),
@@ -453,7 +458,7 @@ class BulkImporter:
                     actor_id=doc.owner_id,
                     target_type="document",
                     target_id=str(doc.id),
-                    details=shared_upload_details(filename, info.title, set_id, info.version),
+                    details=shared_upload_details(filename, doc.title, set_id, info.version),
                 )
                 db.commit()
         except Exception:
@@ -491,8 +496,6 @@ def import_dailymed_bulk(
 ) -> BulkAccepted:
     """Queue up to 50 labels by set id. Each accepted id is a library row at once (status queued); one
     background worker then imports them one at a time. Its own allowance: one request per 10 minutes."""
-    if not request.app.state.bulk_import_throttle.allow(str(admin.id)):
-        raise HTTPException(429, TOO_MANY_BULK)
     skipped: list[Skipped] = []
     wanted: list[str] = []
     for raw in body.set_ids:
@@ -517,6 +520,9 @@ def import_dailymed_bulk(
         ).scalars()
     )
     fresh = [set_id for set_id in wanted if set_id not in shared]
+    # The allowance is spent only by a request that queues something.
+    if fresh and not request.app.state.bulk_import_throttle.allow(str(admin.id)):
+        raise HTTPException(429, TOO_MANY_BULK)
     added: dict[str, uuid.UUID] = {}
     if fresh:
         rows = db.execute(
@@ -527,7 +533,7 @@ def import_dailymed_bulk(
                         "id": uuid.uuid4(),
                         "owner_id": admin.id,
                         "visibility": "shared",
-                        "title": f"DailyMed set {set_id[:8]}",
+                        "title": placeholder_title(set_id),
                         "filename": f"{set_id}.pdf",
                         "r2_key": new_key(),  # nothing is stored under it until the import reaches the row
                         "mime_type": "application/pdf",
@@ -617,18 +623,19 @@ def reprocess(
     admin: User = Depends(admin_write_allowed),
     db: Session = Depends(get_db),
     ingestor: Ingestor = Depends(get_ingestor),
+    importer: BulkImporter = Depends(get_bulk_importer),
 ) -> LibraryRow:
-    """Read a shared label again from its stored file (new passages replace the old ones)."""
+    """Read a shared label again from its stored file (new passages replace the old ones). A bulk imported
+    label DailyMed never sent (a failure or a restart before its turn) is fetched again by its set id."""
     doc = _shared(db, document_id)
     now = datetime.now(UTC)
     # A label a restart left mid reading is stale (ingest/pipeline.py) and can be read again.
     if doc.status in ("queued", "uploaded", "processing") and not is_stale(doc, now):
         raise HTTPException(409, STILL_READING)
-    if doc.source_kind == DAILYMED and doc.size_bytes == 0:  # a bulk import that never got its file
-        raise HTTPException(409, NEVER_FETCHED)
+    never_fetched = doc.source_kind == DAILYMED and doc.size_bytes == 0 and bool(doc.source_ref)
     before = doc.status
     # Reading counts as started now, so the label is not stale again until STALE_AFTER passes.
-    doc.status, doc.error, doc.processing_started_at = "uploaded", None, now
+    doc.status, doc.error, doc.processing_started_at = "queued" if never_fetched else "uploaded", None, now
     audit.record(
         db,
         "document.reprocess",
@@ -638,5 +645,8 @@ def reprocess(
         details={"title": doc.title, "from": before},
     )
     db.commit()
-    background.add_task(in_request_context(ingestor.run), doc.id)
+    if never_fetched:
+        background.add_task(in_request_context(importer.run), [doc.id])
+    else:
+        background.add_task(in_request_context(ingestor.run), doc.id)
     return library_row(db, doc)

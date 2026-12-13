@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { Doc } from "./chat/types";
-import { addedLabel, isReading, timeLeft } from "./library";
+import { addedLabel, isReading, mergeCataloguePage, timeLeft } from "./library";
 
 const ME = { id: "1", name: "Ada Obi", email: "ada@example.com", kind: "user", session_expires_at: "2026-12-12T15:42:00Z", questions_left_today: 18, daily_question_limit: 50 };
 const TODAY = new Date().toISOString();
@@ -555,5 +555,18 @@ describe("ask about this document", () => {
     await waitFor(() => expect(server.calls.some((c) => c.url === "/api/chat")).toBe(true));
     const body = JSON.parse(server.calls.find((c) => c.url === "/api/chat")!.body!) as { document_ids?: string[] };
     expect(body.document_ids).toEqual(["d1"]);
+  });
+});
+
+
+describe("catalogue pages", () => {
+  const row = (id: string) => ({ id, title: id, page_count: 1 });
+  it("adds a later page only to the search it answers", () => {
+    const shown = { q: "war", rows: [row("a"), row("b")], total: 4 };
+    expect(mergeCataloguePage(shown, "war", 2, { rows: [row("c")], total: 4 })?.rows.map((r) => r.id)).toEqual(["a", "b", "c"]);
+    // A page for an older search keeps what is shown (it used to replace the list and drop earlier pages).
+    expect(mergeCataloguePage(shown, "met", 2, { rows: [row("x")], total: 9 })).toBe(shown);
+    expect(mergeCataloguePage(null, "met", 2, { rows: [row("x")], total: 9 })).toBeNull();
+    expect(mergeCataloguePage(shown, "met", 0, { rows: [row("x")], total: 9 })).toEqual({ q: "met", rows: [row("x")], total: 9 });
   });
 });

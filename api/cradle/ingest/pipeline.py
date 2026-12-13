@@ -37,7 +37,7 @@ NOT_SET_UP = "Processing is not set up yet. Delete the file and add it again lat
 EMBED_FAILED = "The search index could not be built. Delete the file and add it again."
 FAILED = "This file could not be processed. Delete it and add it again."
 RESTARTED = "Reading stopped when the server restarted. Reprocess to try again."
-RESTARTED_QUEUED = "Adding stopped when the server restarted. Delete the label and add it again."
+RESTARTED_QUEUED = "Adding stopped when the server restarted. Reprocess to try again."
 # A document still uploaded or processing this long after reading started (or, if it never started, after
 # it was added) was left behind by a restart: in process tasks do not survive one.
 STALE_AFTER = timedelta(minutes=15)
@@ -73,11 +73,13 @@ def is_stale(doc: Document, now: datetime) -> bool:
 
 def fail_stale(db: Session, now: datetime | None = None) -> int:
     """At startup: every document (shared or a person's) a restart left mid reading is marked failed, so its
-    library shows the failure and it can be reprocessed or added again. Returns how many."""
+    library shows the failure and it can be reprocessed or added again. Every queued label fails too,
+    whatever its age: the bulk import worker that would reach it ran in the process that stopped.
+    Returns how many."""
     when = now or _utcnow()
     queued = db.execute(
         update(Document)
-        .where(stale(when), Document.status == "queued")
+        .where(Document.status == "queued")
         .values(status="failed", error=RESTARTED_QUEUED, pages_done=None)
         .execution_options(synchronize_session=False)
     )

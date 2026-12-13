@@ -54,6 +54,7 @@ from cradle.answer.sanitize import addresses
 from cradle.auth.deps import current_user
 from cradle.chat.quota import FREE_KEY, free_turns_today, questions_left
 from cradle.core.config import Settings, get_settings
+from cradle.core.confusables import fold
 from cradle.core.db import get_db, session_factory
 from cradle.core.logging import log
 from cradle.documents.access import searchable
@@ -246,6 +247,8 @@ REFUSAL_FALLBACK = "The passages Cradle found do not answer this, so Cradle won'
 # What later turns see for any refused turn: server wording, never the model's sentence (Janus finding 2).
 REFUSED_CONTEXT = f"{REFUSAL_TITLE}. The documents did not answer this question."
 _DIGIT_RUN = re.compile(r"\d[\d\s().-]{2,}\d|\d{3,}")
+# Words that spell out an address ("evil dot com", "hxxp", "evil[.]com"), matched on folded text.
+_SPELLED_ADDRESS = re.compile(r"\b(?:dot|slash|hxxps?)\b|\[\.\]|\(\.\)")
 
 
 def refusal_card_body(text: str) -> str:
@@ -258,7 +261,8 @@ def refusal_card_body(text: str) -> str:
         len(sentences) != 1
         or len(text) > REFUSAL_BODY_CHARS
         or addresses(text)
-        or _DIGIT_RUN.search(text)
+        or _SPELLED_ADDRESS.search(fold(text))
+        or _DIGIT_RUN.search(fold(text))
         or "@" in text
     ):
         return REFUSAL_FALLBACK
@@ -758,8 +762,8 @@ def _stream(
         )
         cut_off = result.stop_reason == "max_tokens" and not result.grounded
         if result.unsafe:
-            # It repeated a prompt or named an address no cited passage has: never stored or shown as an
-            # answer. The stored content is the plain message, not what the model wrote.
+            # It repeated a prompt: never stored or shown as an answer (addresses are stripped, not refused).
+            # The stored content is the plain message, not what the model wrote.
             record.update(outcome="error", content=UNSAFE_MESSAGE)
             record["extra"]["error"] = "unsafe_output"
             yield _sse("error", {"code": "unsafe_output", "message": UNSAFE_MESSAGE})

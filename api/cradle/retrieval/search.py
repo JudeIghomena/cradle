@@ -6,7 +6,9 @@ so the two scores never need calibrating against each other. RRF cannot tell whe
 relevant, so the relevance floor reads the raw signals: the best cosine similarity, or a keyword match whose
 own cosine similarity clears a lower keyword floor (a passage stuffed with drug names but about something
 else does not ride along on every question, Janus finding 5). No document fills more than PER_DOCUMENT of
-the passages while another document has candidates.
+the passages while another document has a close candidate: relevant on its own and with a fused score of
+at least CLOSE_SHARE of the leader's (half: the leader found by both legs against a passage at the top of
+one). A weaker passage never takes a slot for variety.
 
 The vector leg is exact (every visible passage is compared) while the caller can see at most
 EXACT_SCAN_LIMIT passages, which is every library today. The HNSW index serves only larger ones. An
@@ -33,6 +35,7 @@ LEG_LIMIT = 20
 TOP_K = 6
 RRF_K = 60
 PER_DOCUMENT = 3
+CLOSE_SHARE = 0.5  # a replacement's fused score must be at least half the leader's
 EXACT_SCAN_LIMIT = 20_000
 
 
@@ -71,24 +74,37 @@ def rrf(legs: Sequence[Sequence[uuid.UUID]], k: int = RRF_K) -> dict[uuid.UUID, 
 
 
 def pick(
-    ordered: Sequence[uuid.UUID], document_of: dict[uuid.UUID, uuid.UUID], top_k: int
+    ordered: Sequence[uuid.UUID],
+    document_of: dict[uuid.UUID, uuid.UUID],
+    top_k: int,
+    eligible: set[uuid.UUID] | None = None,
 ) -> list[uuid.UUID]:
-    """The best top_k in order, at most PER_DOCUMENT from one document; slots no other document can fill
-    go to the next best passages, so a person with one document still gets top_k."""
-    chosen: list[uuid.UUID] = []
-    per: dict[uuid.UUID, int] = {}
-    for chunk_id in ordered:
-        if len(chosen) == top_k:
-            break
-        if per.get(document_of[chunk_id], 0) < PER_DOCUMENT:
-            chosen.append(chunk_id)
+    """At most PER_DOCUMENT passages from one document where a close alternative exists.
+
+    Start from the best top_k. While one document holds more than PER_DOCUMENT of them, its lowest ranked
+    passage gives way to the best passage left over from another document, but only to an eligible one
+    (relevant on its own and close to the leader, see retrieve). With no eligible replacement the
+    document keeps its passages, so a weak passage is never pushed in for variety, and a person with one
+    document still gets top_k.
+    """
+    rank = {chunk_id: n for n, chunk_id in enumerate(ordered)}
+    chosen = list(ordered[:top_k])
+    spare = [c for c in ordered[top_k:] if eligible is None or c in eligible]
+    while True:
+        per: dict[uuid.UUID, int] = {}
+        for chunk_id in chosen:
             per[document_of[chunk_id]] = per.get(document_of[chunk_id], 0) + 1
-    for chunk_id in ordered:
-        if len(chosen) == top_k:
+        crowded = {doc for doc, count in per.items() if count > PER_DOCUMENT}
+        if not crowded:
             break
-        if chunk_id not in chosen:
-            chosen.append(chunk_id)
-    return sorted(chosen, key=list(ordered).index)
+        replacement = next((c for c in spare if per.get(document_of[c], 0) < PER_DOCUMENT), None)
+        if replacement is None:
+            break
+        weakest = max((c for c in chosen if document_of[c] in crowded), key=rank.__getitem__)
+        chosen.remove(weakest)
+        chosen.append(replacement)
+        spare.remove(replacement)
+    return sorted(chosen, key=rank.__getitem__)
 
 
 def retrieve(
@@ -152,7 +168,17 @@ def retrieve(
             select(Chunk.id, Chunk.document_id).where(Chunk.id.in_(ordered)).limit(len(ordered) or 1)
         )
     }
-    best = pick([c for c in ordered if c in owners], owners, top_k)
+    # A passage may take a capped document's place only when it is relevant on its own (similarity at the
+    # floor, or a counted keyword match) and its fused score is at least CLOSE_SHARE of the leader's.
+    leader = fused[ordered[0]] if ordered else 0.0
+    kept_keyword = set(keyword_ids)
+    eligible = {
+        c
+        for c in ordered
+        if fused[c] >= CLOSE_SHARE * leader
+        and (similarity.get(c, 0.0) >= min_similarity or c in kept_keyword)
+    }
+    best = pick([c for c in ordered if c in owners], owners, top_k, eligible)
 
     rows = {
         row.Chunk.id: row

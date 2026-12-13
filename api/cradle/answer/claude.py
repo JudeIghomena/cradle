@@ -37,7 +37,7 @@ from cradle.answer.prompt import (
     section_label,
     user_turn,
 )
-from cradle.answer.sanitize import StreamSanitizer, cited_numbers, sanitize
+from cradle.answer.sanitize import StreamSanitizer, cited_numbers, sanitize, strip_addresses
 from cradle.core.config import get_settings
 from cradle.core.logging import log
 from cradle.retrieval.search import Passage, Retrieval
@@ -164,8 +164,10 @@ class AnswerStream:
         model: str,
         prompt_version: str = PROMPT_VERSION,
         closing: str | None = SERVER_CLOSING,
+        question: str = "",
     ):
         self._closing = closing
+        self._question = question
         self._open = open_stream
         self._request = request
         self._passages = passages
@@ -222,16 +224,22 @@ class AnswerStream:
         if tail:
             parts.append(tail)
             yield tail
-        raw = "".join(parts).strip()
+        texts = [p.text for p in self._passages]
+        # The stream sanitizer sees pieces; an address split across pieces is caught on the whole text.
+        raw = strip_addresses("".join(parts).strip(), texts)
         usage = _usage(message)
         if message.stop_reason not in ("end_turn", "stop_sequence"):
             log.warning("answer.stopped", stop_reason=message.stop_reason, model=usage.model)
         # Only cited sentences and points survive; with none the text stays as written and is a refusal.
-        grounded = ground(raw, self._closing)
+        backing = [f"{p.document_title}\n{p.heading or ''}\n{p.text}" for p in self._passages]
+        grounded = ground(raw, self._closing, backing, self._question)
+        if grounded is not None:
+            # An address only an uncited passage has is removed, not shown and not a reason to refuse.
+            cited = [texts[n - 1] for n in cited_numbers(grounded) if 1 <= n <= len(texts)]
+            grounded = strip_addresses(grounded, cited)
         text = grounded if grounded is not None else raw
         citations = _citations(grounded, self._passages) if grounded is not None else []
-        cited = [self._passages[c.number - 1].text for c in citations]
-        flagged = unsafe(raw, text, cited)
+        flagged = unsafe(raw)
         if flagged:
             log.warning("answer.unsafe_output", model=usage.model)
         self.result = AnswerResult(
@@ -298,7 +306,7 @@ class Answerer:
             "betas": [FALLBACK_BETA],
             "fallbacks": "default",
         }
-        return AnswerStream(self._open, request, passages, self.answer_model)
+        return AnswerStream(self._open, request, passages, self.answer_model, question=question)
 
     def summarize(
         self, question: str, sections: Sequence[Passage], history: Sequence[tuple[str, str]], name: str = ""
@@ -314,7 +322,13 @@ class Answerer:
             "fallbacks": "default",
         }
         return AnswerStream(
-            self._open, request, sections, self.answer_model, SUMMARY_PROMPT_VERSION, closing=None
+            self._open,
+            request,
+            sections,
+            self.answer_model,
+            SUMMARY_PROMPT_VERSION,
+            closing=None,
+            question=question,
         )
 
     def plan_turn(

@@ -86,8 +86,10 @@ class Settings(BaseSettings):
     retrieval_min_similarity: float = Field(default=0.50, ge=0, le=1)
     # A keyword match must also reach this similarity to count (Janus finding 5): a passage that only shares
     # words with the question cannot ride along. Eval set (2026-12-13, voyage-4): keyword hits that answer
-    # the question score 0.53 or more at the top of each question, unrelated questions have no keyword hit.
-    retrieval_keyword_min_similarity: float = Field(default=0.30, ge=0, le=1)
+    # the question score 0.53 or more at the top of each question, unrelated questions have no keyword hit
+    # and reach at most 0.447 by meaning. 0.45 sits above that and keeps hit rate and in scope recall at 1.00
+    # (MRR 0.809; 0.835 at 0.30 and 0.40), PR 11 review S4.
+    retrieval_keyword_min_similarity: float = Field(default=0.45, ge=0, le=1)
     # Answering (Claude). Opus writes answers; Sonnet rewrites follow ups into standalone search queries.
     anthropic_api_key: SecretStr | None = None
     answer_model: str = "claude-opus-5-5"

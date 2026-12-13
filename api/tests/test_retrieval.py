@@ -279,9 +279,9 @@ def test_one_document_fills_at_most_three_passages_while_others_have_candidates(
     user = person(db)
     loud = add_document(db, user, "loud", texts=[f"Bleeding risk note {i} bleeding risk." for i in range(8)])
     add_document(
-        db, user, "quiet", texts=["Bleeding was rare in trials.", "Risk of bleeding is low overall."]
+        db, user, "quiet", texts=["Bleeding risk was rare in trials.", "Risk of bleeding is low overall."]
     )
-    add_document(db, user, "calm", texts=["Bleeding happened once in trials.", "Risk of a bleed is small."])
+    add_document(db, user, "calm", texts=["Bleeding risk happened once.", "Risk of a bleeding is small."])
     result = search(db, user, "bleeding risk")
     per_document = Counter(p.document_id for p in result.passages)
     assert len(result.passages) == TOP_K and per_document[loud.id] == 3
@@ -300,3 +300,12 @@ def test_passages_say_whether_they_are_shared_and_instruction_like(db):
     add_document(db, own, "notes", texts=["Take it with food."])
     passage = search(db, own, "food").passages[0]
     assert not passage.shared and not passage.instruction_like
+
+
+def test_the_per_document_cap_never_pushes_in_a_weak_passage(db):
+    """Review A3: another document's passage replaces a capped one only when it is relevant and close."""
+    user = person(db)
+    loud = add_document(db, user, "loud", texts=[f"Bleeding risk note {i} bleeding risk." for i in range(8)])
+    add_document(db, user, "other", texts=["Store at room temperature away from light."])
+    result = search(db, user, "bleeding risk")
+    assert Counter(p.document_id for p in result.passages) == {loud.id: TOP_K}

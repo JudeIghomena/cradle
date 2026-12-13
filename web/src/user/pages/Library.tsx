@@ -7,7 +7,7 @@ import { Icon, PageSvg, Panda } from "../../shared/ui/primitives";
 import { plural } from "../chat/answer";
 import type { Doc } from "../chat/types";
 import {
-  type Catalogue,
+  type CatalogueView,
   type CatalogueItem,
   type DocDetail,
   addFromCatalogue,
@@ -16,6 +16,7 @@ import {
   isReading,
   kindLabel,
   loadCatalogue,
+  mergeCataloguePage,
   loadDocument,
   longDate,
   removeDocument,
@@ -27,9 +28,6 @@ import { NavContext } from "../nav";
 
 /** How long the catalogue search waits after the last key before it asks. */
 const CATALOGUE_DEBOUNCE_MS = 250;
-
-/** The catalogue as shown: the search it answers, and the labels loaded so far. */
-type CatalogueView = Catalogue & { q: string };
 
 type Filter = "all" | "ready" | "reading" | "failed";
 
@@ -159,11 +157,7 @@ export function Library({ docs, docsLoaded, onAskAbout }: Props) {
       if (abort.signal.aborted) return;
       setLoadingMore(false);
       if (!page) return;
-      setCatalogue((cur) => {
-        if (offset === 0 || !cur || cur.q !== q) return { q, rows: page.rows, total: page.total };
-        const seen = new Set(cur.rows.map((r) => r.id));
-        return { q, rows: [...cur.rows, ...page.rows.filter((r) => !seen.has(r.id))], total: page.total };
-      });
+      setCatalogue((cur) => mergeCataloguePage(cur, q, offset, page));
     });
   }, []);
   useEffect(() => {

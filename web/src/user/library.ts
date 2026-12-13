@@ -134,6 +134,21 @@ export type CatalogueItem = { id: string; title: string; page_count: number | nu
 export type Catalogue = { rows: CatalogueItem[]; total: number };
 export type CatalogueQuery = { q: string; offset: number };
 
+/** The catalogue as shown: the search it answers, and the labels loaded so far. */
+export type CatalogueView = Catalogue & { q: string };
+
+/**
+ * The catalogue after a page arrives for search q at offset. A first page replaces what is shown; a later
+ * page is added only when it answers the search already shown, so a "Show more" page for an older search
+ * never replaces the list (earlier pages would be lost) or mixes two searches.
+ */
+export function mergeCataloguePage(cur: CatalogueView | null, q: string, offset: number, page: Catalogue): CatalogueView | null {
+  if (offset === 0) return { q, rows: page.rows, total: page.total };
+  if (!cur || cur.q !== q) return cur;
+  const seen = new Set(cur.rows.map((r) => r.id));
+  return { q, rows: [...cur.rows, ...page.rows.filter((r) => !seen.has(r.id))], total: page.total };
+}
+
 /** Labels per page of the catalogue, the API's default. */
 export const CATALOGUE_PAGE = 24;
 

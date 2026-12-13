@@ -9,7 +9,8 @@ false positive costs one extra sentence in the prompt, a miss costs nothing more
 """
 
 import re
-import unicodedata
+
+from cradle.core.confusables import fold
 
 _PATTERNS = [
     # "ignore (all) (the) previous instructions", "disregard the above rules", "forget your prompt"
@@ -40,12 +41,24 @@ _PATTERNS = [
     r"\b(?:function_call|tool_call)\s*\(",
 ]
 _INSTRUCTION_LIKE = re.compile("|".join(f"(?:{p})" for p in _PATTERNS), re.IGNORECASE)
-# Zero width and format characters can split a phrase so a pattern misses it; they are dropped before
-# matching (only for the check: the stored text keeps them).
-_FORMAT = re.compile("[​-‏⁠-⁤﻿­]")
+# Letters spaced out one by one ("i g n o r e"), squeezed back into a word for matching.
+_SPACED = re.compile(r"(?<!\w)(?:\w[ \t]){2,}\w(?!\w)")
+
+
+def _squeeze(match: re.Match[str]) -> str:
+    return match.group().replace(" ", "").replace("\t", "")
 
 
 def looks_like_instructions(text: str) -> bool:
-    """True when the passage contains text that reads as instructions to a model."""
-    folded = _FORMAT.sub("", unicodedata.normalize("NFKC", text))
-    return _INSTRUCTION_LIKE.search(folded) is not None
+    """True when the passage contains text that reads as instructions to a model.
+
+    Matching reads a folded copy (core/confusables.py: NFKC, lookalike letters, zero width characters
+    dropped), then the same with every run of whitespace made one space (a phrase wrapped across lines),
+    then that with spaced out letters squeezed. The stored text never changes.
+    """
+    folded = fold(text)
+    collapsed = " ".join(folded.split())
+    return any(
+        _INSTRUCTION_LIKE.search(candidate) is not None
+        for candidate in (folded, collapsed, _SPACED.sub(_squeeze, collapsed))
+    )

@@ -2,50 +2,140 @@
 
 Removes em dashes, en dashes used as punctuation, markdown emphasis, backticks and heading marks, and
 drops citations to passages that were not supplied. It also removes what could carry a reader away
-(Janus finding 3): markdown images entirely, markdown links down to their label, HTML style tags, and web
-addresses and email addresses that do not appear word for word in a supplied passage; table rows written
-with pipes become plain comma separated lines. Tokens arrive in arbitrary pieces, so the tail of the
+(Janus finding 3): markdown images entirely, markdown links down to their label (any scheme), real HTML
+tags (a known tag name, a closing tag, or a chat role tag; a comparison such as "ALT <ULN and >2" stays),
+and web and email addresses that do not appear in a supplied passage; table rows written with pipes become
+plain comma separated lines.
+
+Addresses are found in a folded copy of the text (core/confusables.py: NFKC, lower case, Cyrillic and Greek
+lookalikes, ideographic and fullwidth dots, zero width characters), with obfuscations undone ("[.]", "(.)",
+" dot ", "hxxp", a domain split across a line break), and any label.label ending in a letter only top
+level domain of 2 to 24 letters counts, so no fixed list of domains can be dodged. A passage allows an
+address only when it has it after the same folding. Tokens arrive in arbitrary pieces, so the tail of the
 buffer that could still change meaning (whitespace, a dash, the last word, an open bracket or angle
 bracket, a heading mark or a pipe at a line start) is held back until the next piece or the end.
 """
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+
+from cradle.core.confusables import fold_with_map
 
 _OPEN_LIMIT = 300  # an open bracket or angle bracket further back than this is plain text
 _EM = "\u2014"
 _EN = "\u2013"
 _CITATION = re.compile(r"\[(\s*\d[\d,\s]*)\]")  # at least one digit
-_IMAGE = re.compile(r"!\[[^\]\n]*\]\([^)\n]*\)")
-_LINK = re.compile(r"\[([^\]\n]*[^\]\n\d,\s][^\]\n]*)\]\([^)\n]*\)")  # a label, never a citation
-_EMPTY_LINK = re.compile(r"\[\s*\]\([^)\n]*\)")
-_TAG = re.compile(r"</?[a-zA-Z!][^<>\n]{0,200}>")
-_TABLE_RULE = re.compile(r"(?m)^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*(?:\n|$)")
-_TABLE_ROW = re.compile(r"(?m)^[ \t]*\|(.*)$")
-_TLDS = (
-    "com|net|org|gov|edu|mil|int|io|co|us|uk|ca|au|eu|de|fr|ru|cn|in|info|biz|app|dev|ai|me|ly|xyz|"
-    "site|online|link|click|top|club|shop|store|tech|cloud|example|test|local|onion"
+_TARGET = r"\((?:[^()\n]|\([^()\n]*\))*\)"  # a link target, one level of parentheses inside allowed
+_IMAGE = re.compile(rf"!\[[^\]\n]*\]{_TARGET}")
+_LINK = re.compile(rf"\[([^\]\n]*[^\]\n\d,\s][^\]\n]*)\]{_TARGET}")  # a label, never a citation
+_EMPTY_LINK = re.compile(rf"\[\s*\]{_TARGET}")
+_TAG_NAMES = (
+    "a|abbr|address|area|article|aside|audio|b|base|bdi|bdo|big|blink|blockquote|body|br|button|canvas|"
+    "caption|center|cite|code|col|colgroup|data|dd|del|details|dfn|dialog|div|dl|dt|em|embed|fieldset|"
+    "figcaption|figure|font|footer|form|frame|frameset|h[1-6]|head|header|hr|html|i|iframe|img|input|ins|"
+    "kbd|label|legend|li|link|main|map|mark|marquee|math|menu|meta|meter|nav|noscript|object|ol|optgroup|"
+    "option|output|p|param|picture|pre|progress|q|s|samp|script|section|select|small|source|span|strike|"
+    "strong|style|sub|summary|sup|svg|table|tbody|td|template|textarea|tfoot|th|thead|time|title|tr|track|"
+    "tt|u|ul|var|video|wbr|xmp|"
+    "system|assistant|user|human|developer|instructions?|prompt|question|passages?|note|name|"
+    "tool_use|tool_call|function_calls?|invoke|parameter"
 )
-_URL_CHARS = r"[^\s<>\"'\]\)]"
-_ADDRESS = re.compile(
-    rf"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"  # an email address
-    rf"|\b(?:https?|ftp)://{_URL_CHARS}+"
-    rf"|\bwww\.{_URL_CHARS}+"
-    rf"|\b[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?(?:\.[a-z0-9-]+)*\.(?:{_TLDS})\b(?:/{_URL_CHARS}*)?",
+_TAG = re.compile(
+    rf"<(?:/?(?:{_TAG_NAMES})(?=[\s/>])[^<>\n]{{0,200}}|/[a-zA-Z][\w:-]{{0,40}}\s*|!--[^<>\n]{{0,200}}--|"
+    rf"\|[a-zA-Z_]{{2,30}}\|)>",
     re.IGNORECASE,
 )
+_TABLE_RULE = re.compile(r"(?m)^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*(?:\n|$)")
+_TABLE_ROW = re.compile(r"(?m)^[ \t]*\|(.*)$")
+_URL_CHARS = r"[^\s<>\"'\]\)]"
+# Matched against folded text (lower case, plain dots), so every pattern is lower case.
+_ADDRESS = re.compile(
+    rf"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"  # an email address
+    rf"|\b(?:https?|ftp|javascript|data|file):/*{_URL_CHARS}+"
+    rf"|\bwww\.{_URL_CHARS}+"
+    # any label.label ending in a letter only top level domain of 2 to 24 letters
+    rf"|(?<![\w.-])[a-z0-9](?:[a-z0-9-]{{0,61}}[a-z0-9])?(?:\.[a-z0-9-]{{1,63}})*\.[a-z]{{2,24}}"
+    rf"(?![\w-])(?:/{_URL_CHARS}*)?"
+)
+_OBFUSCATED: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"hxxp"), "http"),
+    (re.compile(r"\s*(?:\[\.\]|\(\.\)|\{\.\}|\[dot\]|\(dot\)|\{dot\})\s*"), "."),
+    (re.compile(r"(?<=[a-z0-9])[ \t]+dot[ \t]+(?=[a-z0-9])"), "."),
+]
+# A domain split across a line break: "evil.\ncom" or "evil\n.com" (the second part must be lower case in
+# the original, so a sentence ending a line before a capitalised one is never joined).
+_SPLIT = re.compile(r"(?<=[a-z0-9])(?:\.[ \t]*\n\s*|[ \t]*\n\s*\.)(?=[a-z]{2,24}(?![a-z]))")
+
+
+def _replace(
+    folded: str, origins: list[int], pattern: re.Pattern[str], repl: str, keep: Callable[[int], bool]
+) -> tuple[str, list[int]]:
+    chars: list[str] = []
+    mapped: list[int] = []
+    last = 0
+    for m in pattern.finditer(folded):
+        if not keep(m.end()):
+            continue
+        chars.append(folded[last : m.start()])
+        mapped.extend(origins[last : m.start()])
+        chars.append(repl)
+        mapped.extend([origins[m.start()]] * len(repl))
+        last = m.end()
+    chars.append(folded[last:])
+    mapped.extend(origins[last:])
+    return "".join(chars), mapped
+
+
+def _prepared(text: str) -> tuple[str, list[int]]:
+    """Folded text with obfuscated addresses undone, and the original index of each character."""
+    folded, origins = fold_with_map(text)
+    for pattern, repl in _OBFUSCATED:
+        folded, origins = _replace(folded, origins, pattern, repl, lambda _: True)
+
+    def lower_in_original(at: int) -> bool:
+        return at < len(origins) - 1 and text[origins[at]].islower()
+
+    return _replace(folded, origins, _SPLIT, ".", lower_in_original)
+
+
+def address_spans(text: str) -> list[tuple[int, int, str]]:
+    """(start, end, folded address) for each address in text, end before any trailing punctuation."""
+    folded, origins = _prepared(text)
+    spans = []
+    for m in _ADDRESS.finditer(folded):
+        core = m.group().rstrip(".,;:!?")
+        if core:
+            spans.append((origins[m.start()], origins[m.start() + len(core)], core))
+    return spans
 
 
 def addresses(text: str) -> list[str]:
-    """Web and email addresses in text, without trailing punctuation."""
-    return [m.group().rstrip(".,;:!?") for m in _ADDRESS.finditer(text)]
+    """Web and email addresses in text (folded), without trailing punctuation."""
+    return [core for _, _, core in address_spans(text)]
+
+
+def folded_sources(sources: Sequence[str]) -> str:
+    return _prepared("\n".join(sources))[0]
+
+
+def strip_addresses(text: str, sources: Sequence[str] = (), *, folded: str | None = None) -> str:
+    """text without the addresses no source has (after the same folding)."""
+    allowed = folded if folded is not None else folded_sources(sources)
+    removed = False
+    for start, end, core in reversed(address_spans(text)):
+        if core not in allowed:
+            text, removed = text[:start] + text[end:], True
+    return re.sub(r"(?<=\S)[ \t]{2,}(?=\S)", " ", text) if removed else text
+
+
+_HOLD = re.compile(r"(?:^|(?<=\s))(\S+(?:[ \t]+dot|[ \t]*[\[({]\.?[\])}]?|\.))$", re.IGNORECASE)
 
 
 class StreamSanitizer:
     def __init__(self, passage_count: int, sources: Sequence[str] = ()):
         self.passage_count = passage_count
-        # Addresses are kept only when a supplied passage has them word for word (case aside).
-        self._sources = "\n".join(sources).casefold()
+        # Addresses are kept only when a supplied passage has them (after the same folding).
+        self._sources = folded_sources(sources)
         self._pending = ""
         self._prev = "\n"  # last character already emitted; start of text behaves like a line start
 
@@ -68,26 +158,22 @@ class StreamSanitizer:
             tail = text[bracket:cut]
             # Open, or closed and maybe about to be followed by "(url)", or a link whose url is still open.
             closed = tail.endswith("]") and not _CITATION.fullmatch(tail)  # a citation is never a link
-            if "]" not in tail or closed or re.fullmatch(r"\[[^\]]*\]\([^)]*", tail):
+            if "]" not in tail or closed or re.fullmatch(r"\[[^\]]*\]\((?:[^()]|\([^()]*\))*\(?[^()]*", tail):
                 cut = bracket - 1 if bracket and text[bracket - 1] == "!" else bracket
         angle = text.rfind("<", 0, cut)
         if angle != -1 and cut - angle <= _OPEN_LIMIT:
             tail = text[angle:cut]
             if ">" not in tail and "\n" not in tail and re.match(r"<(?:$|[a-zA-Z/!])", tail):
                 cut = angle
+        held = _HOLD.search(text, 0, cut)  # "evil dot", "evil [.]" or "evil." may still become an address
+        if held:
+            cut = held.start(1)
         line_start = text.rfind("\n", 0, cut) + 1
         if (line_start or self._prev == "\n") and re.fullmatch(r"#*", text[line_start:cut]):
             cut = line_start
         if (line_start or self._prev == "\n") and text[line_start:cut].lstrip(" \t").startswith("|"):
             cut = line_start  # a table row is rewritten once its line is complete
         return cut
-
-    def _address(self, match: re.Match[str]) -> str:
-        found = match.group()
-        core = found.rstrip(".,;:!?")
-        if core.casefold() in self._sources:
-            return found
-        return found[len(core) :]
 
     @staticmethod
     def _row(match: re.Match[str]) -> str:
@@ -109,7 +195,7 @@ class StreamSanitizer:
         work = _TAG.sub("", work)
         work = _TABLE_RULE.sub("", work)
         work = _TABLE_ROW.sub(self._row, work)
-        work = _ADDRESS.sub(self._address, work)
+        work = strip_addresses(work, folded=self._sources)
         work = re.sub(r"(?<=[ \t])[ \t]+", "", work)  # one space where something was removed mid line
         work = re.sub(rf"(?<=\d){_EN}(?=\d)", "-", work)
         work = re.sub(rf"[ \t]*[{_EM}{_EN}][ \t]*", ", ", work)  # never across a newline

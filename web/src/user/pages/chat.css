@@ -246,3 +246,24 @@ body:where(.page-chat) { height: 100vh; overflow: hidden; --side-w: 280px; --wor
   @media (max-width: 640px) {
     :where(.page-chat) .notice .suggest.four { grid-template-columns: 1fr; }
   }
+
+/* External check, ported verbatim from design/mockups/external-check.html <style> (4.6b). */
+  /* Web findings kept apart from the cited answer. */
+  :where(.page-chat) .ext { margin-top: 12px; padding: 22px 26px 16px; background: var(--inset); box-shadow: none; border: var(--border); }
+  :where(.page-chat) .ext-head { display: grid; grid-template-columns: 44px 1fr; gap: 14px; align-items: center; margin-bottom: 16px; }
+  :where(.page-chat) .ext-head p { margin: 2px 0 0; }
+  :where(.page-chat) .ext .icon-badge, :where(.page-chat) .ext-head .icon-badge { width: 44px; height: 44px; border-radius: 14px; display: grid; place-items: center; background: var(--surface); color: var(--ink-2); border: var(--border); }
+  :where(.page-chat) .ext-list { list-style: none; margin: 0 0 16px; padding: 0; display: grid; gap: 14px; }
+  :where(.page-chat) .ext-list li { display: grid; grid-template-columns: 76px 1fr; gap: 14px; align-items: start; padding: 14px 16px; border-radius: 16px; background: var(--surface); border: var(--border); }
+  :where(.page-chat) .ext-list li > span { justify-self: start; }
+  :where(.page-chat) .ext-list b { display: block; font-size: 14.5px; font-weight: 600; }
+  :where(.page-chat) .ext-list p { margin: 4px 0 10px; color: var(--ink-2); font-size: 14.5px; line-height: 1.6; max-width: none; }
+  :where(.page-chat) .ext-list .links { display: flex; gap: 6px; flex-wrap: wrap; }
+  :where(.page-chat) .ext-list .links .chip { height: 28px; font-size: 12.5px; text-decoration: none; }
+  :where(.page-chat) .ext .foot .small { flex-basis: 100%; }
+  :where(.page-chat) .ext.working { padding: 22px 26px 24px; }
+  :where(.page-chat) .ext-offer { display: flex; align-items: center; gap: 10px; margin-top: 10px; padding: 8px 8px 8px 16px; border-radius: var(--r-pill); border: var(--border); background: var(--surface); font-size: 14px; color: var(--ink-2); }
+  :where(.page-chat) .ext-offer .btn { margin-left: auto; }
+  :where(.page-chat) .ext-offer.done { padding: 10px 16px; color: var(--muted); }
+  :where(.page-chat) .ext-note { flex: initial; grid-template-columns: 1fr; }
+  @media (max-width: 640px) { :where(.page-chat) .ext { padding: 20px; } :where(.page-chat) .ext-list li { grid-template-columns: 1fr; gap: 8px; } :where(.page-chat) .ext-offer { flex-wrap: wrap; border-radius: 18px; } }

@@ -9,14 +9,19 @@ import { Icon, PageSvg, useBodyClass } from "../../shared/ui/primitives";
 import {
   type Admins,
   type AdminRow,
+  type CheckMode,
+  type CheckSetting,
   type PersonDetail,
   type UserFilter,
   type UserList,
   type UserRow,
   loadAdmins,
+  loadCheckSetting,
   loadPerson,
   loadUsers,
   removeAdmin,
+  setCheckForEveryone,
+  setCheckForPerson,
   startAddAdmin,
 } from "../api";
 import { ago, count, firstName, fmt, handle, initialsOf, money, percent, shortDate } from "../format";
@@ -56,12 +61,73 @@ type SheetProps = {
   open: boolean;
   detail: PersonDetail | null;
   defaultLimit: number | null;
+  /** External check for everyone, or null until it has loaded. */
+  everyone: boolean | null;
   onClose: () => void;
   onChanged: () => void;
 };
 
+const MODES: { id: CheckMode; label: (everyone: boolean) => string }[] = [
+  { id: "default", label: (everyone) => `Same as everyone (${everyone ? "on" : "off"})` },
+  { id: "on", label: () => "On" },
+  { id: "off", label: () => "Off" },
+];
+
+/** The External check setting in the person sheet (design/mockups/netops-external-check.html). */
+function CheckSettingRow({ row, detail, everyone, onChanged }: { row: UserRow; detail: PersonDetail; everyone: boolean; onChanged: () => void }) {
+  const ext = detail.externalCheck!;
+  const [mode, setMode] = useState<CheckMode>(ext.mode);
+  const [seen, setSeen] = useState(ext.mode);
+  if (seen !== ext.mode) {
+    setSeen(ext.mode);
+    setMode(ext.mode);
+  }
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const choose = async (next: CheckMode) => {
+    if (busy || next === mode) return;
+    setBusy(true);
+    setError(null);
+    const done = await setCheckForPerson(row.id, next);
+    setBusy(false);
+    if (!done.ok) {
+      setError(done.error);
+      return;
+    }
+    setMode(next);
+    onChanged();
+  };
+  const first = firstName(row.name, row.email);
+  return (
+    <div className="setting">
+      <label id="ext-p">External check</label>
+      <div className="seg" role="radiogroup" aria-labelledby="ext-p">
+        {MODES.map((m) => (
+          <button
+            key={m.id}
+            className={mode === m.id ? "chip on" : "chip"}
+            type="button"
+            role="radio"
+            aria-checked={mode === m.id}
+            disabled={busy}
+            onClick={() => void choose(m.id)}
+          >
+            {m.label(everyone)}
+          </button>
+        ))}
+      </div>
+      <p>
+        {ext.limit !== null
+          ? `${first} has used ${fmt(ext.usedToday)} of ${fmt(ext.limit)} external checks today. Each check is recorded in Activity.`
+          : `${first} has used ${fmt(ext.usedToday)} external checks today. Each check is recorded in Activity.`}
+      </p>
+      <FormError text={error} />
+    </div>
+  );
+}
+
 /** The person sheet (aside.drawer). */
-function Sheet({ row, open, detail, defaultLimit, onClose, onChanged }: SheetProps) {
+function Sheet({ row, open, detail, defaultLimit, everyone, onClose, onChanged }: SheetProps) {
   const push = useContext(NavContext);
   const limitDialog = useRef<HTMLDialogElement>(null);
   const suspendDialog = useRef<HTMLDialogElement>(null);
@@ -157,6 +223,7 @@ function Sheet({ row, open, detail, defaultLimit, onClose, onChanged }: SheetPro
             {fallbackDefault !== null ? `Overrides the default of ${fallbackDefault} for this person only.` : "Overrides the default for this person only."}
           </p>
         </div>
+        {detail?.externalCheck && everyone !== null && <CheckSettingRow row={row} detail={detail} everyone={everyone} onChanged={onChanged} />}
         <div className="actions-row">
           <a className="btn btn-secondary btn-sm" href={path} onClick={(e) => inApp(e, push, path)}>
             <Icon name="history" size={15} />
@@ -197,6 +264,55 @@ function useAdminResult(): { added: string | null; error: boolean } {
     }
   }, []);
   return result;
+}
+
+const readCheckSetting = (_: unknown, signal: AbortSignal) => loadCheckSetting(signal);
+
+/** The External check strip above the table (section.ext-setting): Off or On for everyone. */
+function CheckStrip({ setting, limit, onChanged }: { setting: CheckSetting; limit: number | null; onChanged: (enabled: boolean) => void }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const choose = async (enabled: boolean) => {
+    if (busy || enabled === setting.enabled) return;
+    setBusy(true);
+    setError(null);
+    const done = await setCheckForEveryone(enabled);
+    setBusy(false);
+    if (done.ok) onChanged(enabled);
+    else setError(done.error);
+  };
+  return (
+    <section className="card panel ext-setting" aria-labelledby="ext-t">
+      <span className="icon-badge" aria-hidden="true">
+        <Icon name="globe" size={20} />
+      </span>
+      <div>
+        <h2 className="h3" id="ext-t">
+          External check
+        </h2>
+        <p className="small">
+          Lets people compare a cited answer with web sources, one click at a time. Web text is shown apart and never enters the answer.
+          {limit !== null ? ` ${fmt(limit)} checks a person a day.` : ""}
+        </p>
+        <FormError text={error} />
+      </div>
+      <div className="seg" role="radiogroup" aria-label="External check for everyone">
+        {[false, true].map((on) => (
+          <button
+            key={String(on)}
+            className={setting.enabled === on ? "chip on" : "chip"}
+            type="button"
+            role="radio"
+            aria-checked={setting.enabled === on}
+            disabled={busy}
+            onClick={() => void choose(on)}
+          >
+            {on ? "On for everyone" : "Off"}
+          </button>
+        ))}
+      </div>
+    </section>
+  );
 }
 
 const adminFirst = (a: AdminRow) => firstName(a.name, a.email);
@@ -473,6 +589,13 @@ export function Users({ me }: { me: Me }) {
   const detailKey = useMemo(() => ({ id: selected, attempt: detailAttempt }), [selected, detailAttempt]);
   const { data: detail } = useLoad<{ id: string | null }, PersonDetail | null>(detailKey, readPerson);
 
+  const [settingAttempt, setSettingAttempt] = useState(0);
+  const settingKey = useMemo(() => ({ attempt: settingAttempt }), [settingAttempt]);
+  const { data: loadedSetting } = useLoad<{ attempt: number }, CheckSetting>(settingKey, readCheckSetting);
+  // The switch as last saved here, until the next read of the setting replaces it.
+  const [saved, setSaved] = useState<{ from: CheckSetting; enabled: boolean } | null>(null);
+  const setting = loadedSetting && saved?.from === loadedSetting ? { ...loadedSetting, enabled: saved.enabled } : loadedSetting;
+
   const row = list?.items.find((u) => u.id === selected) ?? null;
   // The last person shown stays in the sheet while it slides away.
   const [lastRow, setLastRow] = useState<UserRow | null>(null);
@@ -512,6 +635,17 @@ export function Users({ me }: { me: Me }) {
 
   return (
     <Shell me={me} title="Users" active="users" sub={list && everyone !== null ? list.signupOpen ? `${count(all, "person", "people")}. Anyone with a Google account can sign up.` : `${count(all, "person", "people")}.` : undefined}>
+      {setting && (
+        <CheckStrip
+          setting={setting}
+          limit={setting.limit ?? detail?.externalCheck?.limit ?? null}
+          onChanged={(enabled) => {
+            setSaved({ from: loadedSetting!, enabled });
+            setSettingAttempt((n) => n + 1);
+            setDetailAttempt((n) => n + 1);
+          }}
+        />
+      )}
       <div className="toolbar">
         <label className="search">
           <span className="sr-only">Search users</span>
@@ -606,6 +740,7 @@ export function Users({ me }: { me: Me }) {
           open={open}
           detail={detail?.id === lastRow.id ? detail : null}
           defaultLimit={null}
+          everyone={setting ? setting.enabled : null}
           onClose={() => setSelected(null)}
           onChanged={refresh}
         />

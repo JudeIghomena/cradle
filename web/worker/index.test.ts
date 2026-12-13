@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { apiAllowed, CSP, scopeFor } from "./edge";
+import { apiAllowed, CSP, EXTERNAL_CHECK_TIMEOUT_MS, proxyTimeoutMs, scopeFor } from "./edge";
 import worker from "./index";
 
 const SECRET = "s".repeat(48);
@@ -439,5 +439,72 @@ describe("PR 10: visitor city and CSV exports", () => {
     const response = await call("https://netops.test/api/admin/activity/export.csv?filter=all");
     expect(response.status).toBe(200);
     expect(calls[0]!.url).toBe("https://api.internal.test/api/admin/activity/export.csv?filter=all");
+  });
+});
+
+describe("PR 12: External check routes", () => {
+  const MID = "7d444840-9dc0-11d1-b245-5ffdce74fad2";
+  const CHECK = `/api/messages/${MID}/external-check`;
+  // No body: the test's Request copy cannot hold a streamed body. The proxy forwards request.body as is.
+  const post = { method: "POST", headers: { "Content-Type": "application/json", "Content-Length": "0" } };
+
+  it("passes the check request on the user host to the API, method and path intact", async () => {
+    const calls = mockApi(new Response('{"status":"done"}', { status: 200 }));
+    const response = await call(`https://app.test${CHECK}`, post);
+    expect(response.status).toBe(200);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url).toBe(`https://api.internal.test${CHECK}`);
+    expect(calls[0]!.method).toBe("POST");
+    expect(calls[0]!.headers.get("Content-Type")).toBe("application/json");
+  });
+
+  it("gives the check request a 120 second timeout, past the API's 90 second model call, and no other route a timeout", async () => {
+    expect(EXTERNAL_CHECK_TIMEOUT_MS).toBe(120_000);
+    expect(proxyTimeoutMs("POST", CHECK)).toBe(EXTERNAL_CHECK_TIMEOUT_MS);
+    expect(proxyTimeoutMs("POST", "/api/chat")).toBeNull();
+    expect(proxyTimeoutMs("GET", "/api/me")).toBeNull();
+    expect(proxyTimeoutMs("POST", "/api/messages/not-a-uuid/external-check")).toBeNull();
+    const signals: (AbortSignal | null | undefined)[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_: RequestInfo | URL, init?: RequestInit) => {
+        signals.push(init?.signal);
+        return new Response("{}", { status: 200 });
+      }),
+    );
+    await call(`https://app.test${CHECK}`, post);
+    await call("https://app.test/api/chat", post);
+    expect(signals[0]).toBeInstanceOf(AbortSignal);
+    expect(signals[1]).toBeUndefined();
+  });
+
+  it("answers 504 when the check runs past its timeout", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        throw new DOMException("The operation timed out.", "TimeoutError");
+      }),
+    );
+    const response = await call(`https://app.test${CHECK}`, post);
+    expect(response.status).toBe(504);
+  });
+
+  it("keeps the check route off the admin host, and lets the admin host reach the new admin routes", async () => {
+    expect(apiAllowed("user", CHECK)).toBe(true);
+    expect(apiAllowed("admin", CHECK)).toBe(false);
+    expect(apiAllowed("admin", "/api/admin/settings/external-check")).toBe(true);
+    expect(apiAllowed("admin", `/api/admin/users/${MID}/external-check`)).toBe(true);
+    expect(apiAllowed("user", "/api/admin/settings/external-check")).toBe(false);
+    const calls = mockApi();
+    expect((await call(`https://netops.test${CHECK}`, post)).status).toBe(404);
+    expect((await call("https://app.test/api/admin/settings/external-check", { method: "PUT", headers: { "Content-Length": "0" } })).status).toBe(404);
+    expect(calls).toHaveLength(0);
+    const put = await call("https://netops.test/api/admin/settings/external-check", { method: "PUT", headers: { "Content-Length": "0" } });
+    const patch = await call(`https://netops.test/api/admin/users/${MID}/external-check`, { method: "PATCH", headers: { "Content-Length": "0" } });
+    expect([put.status, patch.status]).toEqual([200, 200]);
+    expect(calls.map((c) => `${c.method} ${new URL(c.url).pathname}`)).toEqual([
+      "PUT /api/admin/settings/external-check",
+      `PATCH /api/admin/users/${MID}/external-check`,
+    ]);
   });
 });

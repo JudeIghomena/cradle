@@ -33,6 +33,7 @@ from cradle.admin.common import (
 from cradle.admin.questions import QuestionRow, question_rows
 from cradle.auth.avatars import get_avatar_store, serve_avatar, url_for_viewer
 from cradle.auth.deps import admin_write_allowed, require_admin
+from cradle.chat.external import Mode, mode_of, used_today
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
 from cradle.documents.routes import times_cited
@@ -215,9 +216,16 @@ class AdminAction(BaseModel):
     created_at: datetime
 
 
+class PersonExternalCheck(BaseModel):
+    mode: Mode  # "default" follows the setting for everyone
+    used_today: int  # checks since midnight UTC
+    limit: int
+
+
 class PersonPage(BaseModel):
     user: UserRow
     limit: LimitInfo
+    external_check: PersonExternalCheck
     # Last 14 Chicago days including today. compare: the 14 days before that.
     questions_14d: Compared
     # Share of their questions answered with sources; compare: the same share across all users.
@@ -376,6 +384,11 @@ def person(
             else None,
             set_at=last_limit.created_at if last_limit else None,
         ),
+        external_check=PersonExternalCheck(
+            mode=mode_of(target),
+            used_today=used_today(db, user_id),
+            limit=settings.external_check_daily_limit,
+        ),
         questions_14d=Compared(
             value=asked, compare=int(previous), spark=[float(p.questions) for p in per_day]
         ),
@@ -521,3 +534,30 @@ def unsuspend(
     )
     db.commit()
     return _row(_person_row(db, user_id, settings))
+
+
+class ExternalCheckMode(BaseModel):
+    mode: Mode
+
+
+@router.patch("/users/{user_id}/external-check")
+def change_external_check(
+    user_id: uuid.UUID,
+    body: ExternalCheckMode,
+    admin: User = Depends(admin_write_allowed),
+    db: Session = Depends(get_db),
+) -> ExternalCheckMode:
+    """This person's External check: on, off, or the same as everyone ("default")."""
+    user = _user_account(db, user_id)
+    before = mode_of(user)
+    user.external_check = None if body.mode == "default" else body.mode
+    audit.record(
+        db,
+        "user.external_check",
+        actor_id=admin.id,
+        target_type="user",
+        target_id=str(user.id),
+        details={"from": before, "to": body.mode},
+    )
+    db.commit()
+    return ExternalCheckMode(mode=mode_of(user))

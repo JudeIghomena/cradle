@@ -5,7 +5,8 @@ import { Icon, PageSvg } from "../../shared/ui/primitives";
 import { cost, parseAnswer, plural, sectionsSummary, seconds, sentencesCiting, tokens } from "./answer";
 import { panelRows, readPassages } from "./steps";
 import { bandOf } from "./Thread";
-import type { Doc, Passage, Turn } from "./types";
+import { checkSteps } from "./external";
+import type { Doc, ExternalCheck, Passage, Turn } from "./types";
 import { Excerpt, pageOf, Viewer } from "./Viewer";
 import { toneOf } from "../library";
 
@@ -52,9 +53,61 @@ type Props = {
   onSelect: (n: number) => void;
   onHide: () => void;
   collapsed: boolean;
+  /** A focused External check result: the panel shows how it ran instead of the answer. */
+  check?: { result: ExternalCheck; used: number; limit: number } | null;
 };
 
-export function WorkPanel({ turn, docs, selected, onSelect, onHide, collapsed }: Props) {
+/** "How the external check ran": exact port of aside.card.work in design/mockups/external-check.html. */
+function CheckPanel({ check, onHide, collapsed }: { check: NonNullable<Props["check"]>; onHide: () => void; collapsed: boolean }) {
+  return (
+    <aside className="card work" aria-label="How the external check ran">
+      <header>
+        <h2 className="h3">How the external check ran</h2>
+        <button
+          className="btn btn-ghost btn-icon btn-sm"
+          type="button"
+          data-toggle="work-collapsed"
+          aria-label="Hide panel"
+          aria-expanded={!collapsed}
+          onClick={onHide}
+        >
+          <Icon name="x" />
+        </button>
+      </header>
+      <ul className="steps">
+        {checkSteps(check.result).map((s) => (
+          <li key={s.icon}>
+            <span className="tick">
+              <Icon name={s.icon} size={14} />
+            </span>
+            <div>
+              {s.title}
+              {s.small && <small>{s.small}</small>}
+            </div>
+          </li>
+        ))}
+      </ul>
+      <div className="inset source ext-note">
+        <div className="excerpt">
+          <p className="sec">What stays the same</p>
+          <p>Your answer and its citations come only from your documents. Web text is shown here, never added to the answer, and never used to answer later questions.</p>
+        </div>
+      </div>
+      <footer>
+        <span>
+          External check {check.used} of {check.limit} today
+        </span>
+      </footer>
+    </aside>
+  );
+}
+
+export function WorkPanel(props: Props) {
+  if (props.check) return <CheckPanel check={props.check} onHide={props.onHide} collapsed={props.collapsed} />;
+  return <AnswerPanel {...props} />;
+}
+
+function AnswerPanel({ turn, docs, selected, onSelect, onHide, collapsed }: Props) {
   const viewer = useRef<HTMLDialogElement>(null);
   const mirror = !!turn && turn.steps.length > 0 && turn.status !== "declined" && turn.status !== "safety";
   // While an answer is being written the panel follows the section being read; after, the cited passages.

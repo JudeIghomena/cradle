@@ -27,6 +27,10 @@ PRICES = {
 }
 
 
+# The Claude web search tool, per search (External check), on top of the tokens.
+WEB_SEARCH_USD = 0.01
+
+
 @dataclass(frozen=True)
 class Usage:
     model: str

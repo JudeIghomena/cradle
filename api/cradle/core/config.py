@@ -94,6 +94,12 @@ class Settings(BaseSettings):
     anthropic_api_key: SecretStr | None = None
     answer_model: str = "claude-opus-5-5"
     rewrite_model: str = "claude-sonnet-5-5"
+    # External check (4.6b): a separate call with the Claude web search tool, only on the person's request.
+    external_check_model: str = "claude-opus-5-5"
+    # External checks per person per UTC day.
+    external_check_daily_limit: int = Field(default=10, ge=1, le=200)
+    # Web searches one check may run.
+    external_check_max_searches: int = Field(default=3, ge=1, le=10)
     # OpenAI: moderation (2.5), the eval judge, and the comparison embedding adapter.
     openai_api_key: SecretStr | None = None
 

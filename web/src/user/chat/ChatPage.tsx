@@ -1,10 +1,11 @@
 // The chat page (design/mockups/chat.html): thread, composer and the "How Cradle answered" panel.
-import { useState } from "react";
+import { useRef, useState } from "react";
 import type { Me } from "../../shared/session";
 import { useCollapsed } from "../../shared/ui/primitives";
 import { Shell } from "../Shell";
 import { Composer } from "./Composer";
-import { type Selected, TurnView, useStickToEnd } from "./Thread";
+import { runExternalCheck } from "./external";
+import { type CheckControls, type Selected, TurnView, useStickToEnd } from "./Thread";
 import type { Doc } from "./types";
 import type { Chat } from "./useChat";
 import { WorkPanel } from "./WorkPanel";
@@ -28,6 +29,47 @@ export function ChatPage({ me, docs, docsLoaded = true, left, chat, loading = fa
   const thread = useStickToEnd();
   const { turns } = chat;
 
+  // External check: today's count follows /api/me, and each result's own count once it arrives.
+  const fromMe = me.external_check ?? null;
+  const [usage, setUsage] = useState(fromMe);
+  const [seenMe, setSeenMe] = useState(fromMe);
+  if (seenMe !== fromMe) {
+    setSeenMe(fromMe);
+    setUsage(fromMe);
+  }
+  // The result shown in the work panel, until the person picks a passage or asks again.
+  const [focusedCheck, setFocusedCheck] = useState<number | null>(null);
+  const inFlight = useRef(new Set<number>());
+  const runCheck = (turnId: number) => {
+    const turn = turns.find((t) => t.id === turnId);
+    if (!turn?.messageId || inFlight.current.has(turnId)) return;
+    inFlight.current.add(turnId);
+    chat.setCheck(turnId, { status: "checking" });
+    void runExternalCheck(turn.messageId).then((reply) => {
+      inFlight.current.delete(turnId);
+      chat.setCheck(turnId, reply.state);
+      if (reply.state.status === "limit") setUsage((u) => (u ? { ...u, used: Math.max(u.used, u.limit) } : u));
+      if (reply.used !== undefined && reply.limit !== undefined) {
+        const { used, limit } = reply;
+        setUsage((u) => (u ? { ...u, used, limit } : u));
+      }
+      if (reply.state.status === "done") {
+        setFocusedCheck(turnId);
+        if (collapsed) toggle();
+      }
+    });
+  };
+  const check: CheckControls = {
+    enabled: usage?.enabled === true,
+    used: usage?.used ?? 0,
+    limit: usage?.limit ?? 0,
+    onCheck: runCheck,
+    onFocus: (turnId) => setFocusedCheck(turnId),
+  };
+  const focused = focusedCheck !== null ? turns.find((t) => t.id === focusedCheck) : undefined;
+  const checkPanel =
+    focused?.externalCheck?.status === "done" ? { result: focused.externalCheck.result, used: check.used, limit: check.limit } : null;
+
   // The selection follows the newest answer until the person picks a passage of an earlier one.
   const latestAnswered = [...turns].reverse().find((t) => t.status === "answered" && t.cited.length);
   const pickedTurn = picked ? turns.find((t) => t.id === picked.turnId && t.status === "answered") : undefined;
@@ -38,10 +80,12 @@ export function ChatPage({ me, docs, docsLoaded = true, left, chat, loading = fa
 
   const select = (turnId: number, n: number) => {
     setPicked({ turnId, n });
+    setFocusedCheck(null);
     if (collapsed) toggle();
   };
   const ask = (question: string, documentIds?: string[]) => {
     setPicked(null);
+    setFocusedCheck(null);
     chat.ask(question, documentIds);
   };
   const ready = docs.filter((d) => d.status === "ready").length;
@@ -66,6 +110,7 @@ export function ChatPage({ me, docs, docsLoaded = true, left, chat, loading = fa
             onSelect={(n) => panelTurn && setPicked({ turnId: panelTurn.id, n })}
             onHide={toggle}
             collapsed={collapsed}
+            check={chat.running ? null : checkPanel}
           />
         ),
       }}
@@ -82,6 +127,7 @@ export function ChatPage({ me, docs, docsLoaded = true, left, chat, loading = fa
             busy={chat.running || loading}
             onRetry={chat.retry}
             onFollowUp={() => document.getElementById("q")?.focus()}
+            check={check}
           />
         ))}
       </div>

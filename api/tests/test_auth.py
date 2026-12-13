@@ -111,6 +111,7 @@ def test_me_reports_when_the_session_ends(client, google):
         "upload_max_bytes",
         "accepted_types",
         "avatar_url",
+        "external_check",
     }
 
 

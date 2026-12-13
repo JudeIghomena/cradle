@@ -254,7 +254,13 @@ export type PersonDetail = {
   recent: RecentQuestion[];
   documents: { id: string; title: string; status: string; pages: number | null; timesCited: number }[];
   actions: { action: string; actor: string | null; reason: string | null; createdAt: string; from: number | null; to: number | null }[];
+  /** This person's External check setting and today's checks; null when the API did not send it. */
+  externalCheck: { mode: CheckMode; usedToday: number; limit: number | null } | null;
 };
+
+/** default: same as everyone (the app setting). on and off override it for this person. */
+export type CheckMode = "default" | "on" | "off";
+const modeOf = (v: unknown): CheckMode => (v === "on" || v === "off" ? v : "default");
 
 export function personOf(v: unknown): PersonDetail | null {
   const r = obj(v);
@@ -313,6 +319,9 @@ export function personOf(v: unknown): PersonDetail | null {
         to: num(details.to),
       };
     }),
+    externalCheck: isObj(r.external_check)
+      ? { mode: modeOf(r.external_check.mode), usedToday: int(r.external_check.used_today), limit: num(r.external_check.limit) }
+      : null,
   };
 }
 
@@ -415,6 +424,32 @@ export const suspendUser = (id: string, reason: string) =>
 
 export const unsuspendUser = (id: string, reason: string) =>
   send("POST", userPath(id, "/unsuspend"), { reason }, "The suspension could not be lifted. Try again in a moment.");
+
+// External check (PR 12 contract): the switch for everyone and the per person setting.
+
+export type CheckSetting = { enabled: boolean; updatedAt: string | null; updatedBy: string | null; limit: number | null };
+
+export function checkSettingOf(v: unknown): CheckSetting {
+  const r = obj(v);
+  const by = r.updated_by;
+  return {
+    enabled: r.enabled === true,
+    updatedAt: str(r.updated_at),
+    updatedBy: str(by) ?? str(obj(by).email),
+    // Not in the contract's GET: shown in the strip only if the API sends it.
+    limit: num(r.limit),
+  };
+}
+
+const CHECK_SETTING = "/api/admin/settings/external-check";
+
+export const loadCheckSetting = async (signal?: AbortSignal) => checkSettingOf(await getJson(CHECK_SETTING, signal));
+
+export const setCheckForEveryone = (enabled: boolean) =>
+  send("PUT", CHECK_SETTING, { enabled }, "External check could not be changed. Try again in a moment.");
+
+export const setCheckForPerson = (id: string, mode: CheckMode) =>
+  send("PATCH", userPath(id, "/external-check"), { mode }, "The setting could not be saved. Try again in a moment.");
 
 export const removeAdmin = (email: string, reason: string) =>
   send("POST", "/api/admin/admins/remove", { email, reason }, "The admin could not be removed. Try again in a moment.");

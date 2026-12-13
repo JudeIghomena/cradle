@@ -41,3 +41,11 @@
     :where(.page-netops-users) .admins .table tr { grid-template-columns: 1fr auto; }
     :where(.page-netops-users) .admins .table td.act { grid-column: 1 / -1; }
   }
+
+/* External check switches, ported verbatim from design/mockups/netops-external-check.html <style> (4.6b). */
+  :where(.page-netops-users) .ext-setting { display: grid; grid-template-columns: 44px 1fr auto; gap: 14px; align-items: center; padding: 18px 20px; margin-bottom: 14px; }
+  :where(.page-netops-users) .ext-setting p { margin: 2px 0 0; max-width: 640px; }
+  :where(.page-netops-users) .ext-setting .icon-badge { width: 44px; height: 44px; border-radius: 14px; display: grid; place-items: center; background: var(--olive-50); color: var(--olive-700); }
+  :where(.page-netops-users) .seg { display: flex; gap: 6px; flex-wrap: wrap; }
+  :where(.page-netops-users) .drawer .setting .seg { margin-bottom: 0; }
+  @media (max-width: 760px) { :where(.page-netops-users) .ext-setting { grid-template-columns: 44px 1fr; } :where(.page-netops-users) .ext-setting .seg { grid-column: 1 / -1; } }

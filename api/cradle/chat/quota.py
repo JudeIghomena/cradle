@@ -22,6 +22,12 @@ def midnight_utc() -> datetime:
     return datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+def lock_user(db: Session, user_id: uuid.UUID) -> None:
+    """The same row lock chat takes before counting the daily cap, so a delete, a question and an External
+    check never race on one person's counts. Held until the transaction ends."""
+    db.execute(select(User.id).where(User.id == user_id).with_for_update())
+
+
 FREE_KEY = "free"
 
 

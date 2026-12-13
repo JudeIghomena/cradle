@@ -2,7 +2,7 @@
 // "/" to "/c/<id>" on the first stage event never remounts or restarts the stream.
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import { applyEvent, postChat } from "./stream";
-import type { Turn } from "./types";
+import type { CheckState, Turn } from "./types";
 
 type Options = {
   /** The conversation id from the first stage event of a new chat. */
@@ -22,6 +22,8 @@ export type Chat = {
   reset: (conversationId: string | null) => void;
   /** Shows a saved conversation's turns, if it is still the current one and nothing was asked meanwhile. */
   load: (conversationId: string, turns: Omit<Turn, "id">[]) => void;
+  /** Sets the External check shown under one answer. */
+  setCheck: (turnId: number, check: CheckState) => void;
 };
 
 let nextId = 1;
@@ -112,7 +114,11 @@ export function useChat({ onConversation, onSettled }: Options = {}): Chat {
     setTurns(next);
   }, []);
 
-  return { turns, conversationId, running, ask, retry, stop, reset, load };
+  const setCheck = useCallback((turnId: number, check: CheckState) => {
+    setTurns((all) => all.map((t) => (t.id === turnId ? { ...t, externalCheck: check } : t)));
+  }, []);
+
+  return { turns, conversationId, running, ask, retry, stop, reset, load, setCheck };
 }
 
 function blank(id: number, question: string, documentIds?: string[]): Turn {

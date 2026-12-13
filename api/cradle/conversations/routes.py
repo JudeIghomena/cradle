@@ -16,6 +16,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from cradle.auth.deps import current_user
+from cradle.chat.external import checks_for_messages
 from cradle.conversations.history import (
     BadCursor,
     Cursor,
@@ -104,7 +105,14 @@ def read_conversation(
     conversation = own_conversation(db, user, conversation_id)
     if conversation is None:
         raise HTTPException(404, NOT_FOUND)
-    return conversation_detail(db, user, conversation)
+    detail = conversation_detail(db, user, conversation)
+    # The stored External check of each answer, shown in its own card after a reload; never in the message.
+    answers = [uuid.UUID(m["id"]) for m in detail["messages"] if m["role"] == "assistant"]
+    checks = checks_for_messages(db, user, answers)
+    for m in detail["messages"]:
+        if m["role"] == "assistant":
+            m["external_check"] = checks.get(m["id"])
+    return detail
 
 
 @router.delete("/conversations/{conversation_id}", status_code=204)

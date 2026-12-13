@@ -10,6 +10,7 @@ import {
   cityHeader,
   INTERNAL_HEADERS,
   NOT_FORWARDED,
+  proxyTimeoutMs,
   publicLocation,
   type Scope,
   scopeFor,
@@ -51,6 +52,7 @@ async function proxy(request: Request, url: URL, env: Env, requestId: string): P
   if (city !== null) headers.set("X-Cradle-City", city);
 
   const target = new URL(url.pathname + url.search, env.API_ORIGIN);
+  const timeout = proxyTimeoutMs(request.method, url.pathname);
   let response: Response;
   try {
     response = await fetch(target, {
@@ -58,8 +60,13 @@ async function proxy(request: Request, url: URL, env: Env, requestId: string): P
       headers,
       body: request.method === "GET" || request.method === "HEAD" ? null : request.body, // streamed
       redirect: "manual", // sign in redirects must reach the browser, not be followed here
+      ...(timeout !== null ? { signal: AbortSignal.timeout(timeout) } : {}),
     });
   } catch (error) {
+    if (timeout !== null && error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+      console.error(JSON.stringify({ event: "proxy.timeout", requestId, timeoutMs: timeout }));
+      return json(504, "This took too long. Try again in a minute.", requestId);
+    }
     console.error(JSON.stringify({ event: "proxy.failed", requestId, message: String(error) }));
     return json(502, "Cradle is unreachable right now. Try again in a minute.", requestId);
   }

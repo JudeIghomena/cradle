@@ -4,6 +4,7 @@
 // render them as React text nodes.
 import { citedNumbers } from "./chat/answer";
 import { clarifyOptionsOf, failed, replyKindOf, stepsOf } from "./chat/stream";
+import { externalCheckOf, stateOf } from "./chat/external";
 import type { Metrics, Passage, Turn } from "./chat/types";
 
 export type Badge = "cited" | "refused" | null;
@@ -108,6 +109,8 @@ type StoredMessage = {
   outcome: string | null;
   metrics: Record<string, unknown>;
   citations: Record<string, unknown>[];
+  /** The External check saved for this answer, as the API sent it (parsed by externalCheckOf). */
+  external_check?: unknown;
 };
 
 export type Loaded = { status: "ok"; id: string; title: string; turns: Omit<Turn, "id">[] } | { status: "missing" } | { status: "failed" };
@@ -176,7 +179,17 @@ export function turnFrom(question: string, reply: StoredMessage | null, shared: 
       const passages = rebuild(reply, shared);
       const cited = citedNumbers(reply.content, passages);
       for (const p of passages) if (!cited.includes(p.number)) cited.push(p.number);
-      return { ...base, status: "answered", text: reply.content, passages, cited, metrics };
+      const check = externalCheckOf(reply.external_check);
+      return {
+        ...base,
+        status: "answered",
+        text: reply.content,
+        passages,
+        cited,
+        metrics,
+        ...(reply.id ? { messageId: reply.id } : {}),
+        ...(check ? { externalCheck: stateOf(check) } : {}),
+      };
     }
     case "refused":
       return { ...base, status: "refusal", metrics, notice: { title, body: rest.join(" "), suggestions: [] } };
@@ -203,6 +216,7 @@ function toMessage(raw: unknown): StoredMessage | null {
     outcome: typeof raw.outcome === "string" ? raw.outcome : null,
     metrics: isObj(raw.metrics) ? raw.metrics : {},
     citations: Array.isArray(raw.citations) ? raw.citations.filter(isObj) : [],
+    external_check: raw.external_check,
   };
 }
 

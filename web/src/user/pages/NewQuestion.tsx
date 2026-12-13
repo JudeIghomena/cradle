@@ -14,6 +14,8 @@ type Props = {
   onAsk: (question: string) => void;
   /** An answer is streaming: starters are disabled until it ends. */
   busy?: boolean;
+  /** Ask about this document (from the Library): the question is limited to this one document. */
+  scope?: Doc | null;
 };
 
 /** The "All N documents" chip: a label until the document picker arrives. */
@@ -26,9 +28,18 @@ export function DocumentsChip({ count }: { count: number }) {
   );
 }
 
-export function NewQuestion({ docs, docsLoaded = true, left, limit, onAsk, busy = false }: Props) {
+export function NewQuestion({ docs, docsLoaded = true, left, limit, onAsk, busy = false, scope = null }: Props) {
   const ready = docs.filter((d) => d.status === "ready").length;
-  const starters = startersFor(docs);
+  // Starters name other labels, so a question limited to one document shows none.
+  const starters = scope ? [] : startersFor(docs);
+  const chip = scope ? (
+    <span className="chip">
+      <Icon name="file-text" size={14} />
+      {scope.title}
+    </span>
+  ) : docsLoaded ? (
+    <DocumentsChip count={ready} />
+  ) : undefined;
   return (
     <div className="wrap">
       <div className="hello">
@@ -36,8 +47,11 @@ export function NewQuestion({ docs, docsLoaded = true, left, limit, onAsk, busy 
           <Panda mood="idle" size={80} />
         </span>
         <h1 className="h1">What do you want to check?</h1>
-        <p>Cradle answers only from your {docsLoaded ? plural(ready, "document") : "documents"} and shows the page behind every claim.</p>
-        <Composer rows={2} onAsk={onAsk} extra={docsLoaded ? <DocumentsChip count={ready} /> : undefined} disableEmpty />
+        <p>
+          Cradle answers only from {scope ? scope.title : `your ${docsLoaded ? plural(ready, "document") : "documents"}`} and shows the page behind
+          every claim.
+        </p>
+        <Composer rows={2} onAsk={onAsk} extra={chip} disableEmpty />
         {left !== null && limit !== null && (
           <div className="scope-row">
             <span className="small">

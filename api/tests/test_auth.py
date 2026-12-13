@@ -108,6 +108,8 @@ def test_me_reports_when_the_session_ends(client, google):
         "session_expires_at",
         "questions_left_today",
         "daily_question_limit",
+        "upload_max_bytes",
+        "accepted_types",
     }
 
 

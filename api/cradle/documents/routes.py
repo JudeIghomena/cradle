@@ -1,36 +1,63 @@
-"""Documents: upload, list, read and delete.
+"""Documents: upload, list, read and delete, and the library of shared labels.
 
-Users add private documents on the app host. Admins add shared documents, visible to every user, on the
-admin host. Every query carries the visibility rule in SQL (own documents or shared ones), so another
-user's document is indistinguishable from one that does not exist: both are 404.
+Users add private documents on the app host. Admins add shared labels on the admin host; those form a
+catalogue, and a user puts a label into their own library with POST /api/library/{id}. Every query
+carries the visibility rule in SQL (documents/access.py: own documents, or shared ones in the caller's
+library), so another user's document is indistinguishable from one that does not exist: both are 404.
+These routes are for user accounts only; admins get 404, as on POST /api/chat.
 """
 
+import math
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
+from typing import Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, Response, UploadFile
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import CursorResult, delete, distinct, exists, func, select
+from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from cradle import audit
 from cradle.admin import router as admin_router
 from cradle.auth.deps import current_user, require_admin
+from cradle.chat.routes import suggestion_label
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
 from cradle.core.logging import log
-from cradle.documents.access import visible_to
+from cradle.documents.access import addable, catalogue_for, in_library, visible_to
 from cradle.documents.files import FileRefused, check_file, clean_filename, title_from
 from cradle.ingest.pipeline import Ingestor, get_ingestor
-from cradle.models import Document, User
+from cradle.models import Chunk, Conversation, Document, LibraryEntry, Message, User
 from cradle.storage import ObjectStore, get_store, new_key
 
 router = APIRouter(prefix="/api/documents")
+library_router = APIRouter(prefix="/api/library")
 
 LIST_LIMIT = 200
+SECTIONS_LIMIT = 200
+CATALOGUE_LIMIT = 50
 NOT_FOUND = "Document not found."
 TOO_MANY_UPLOADS = "Too many uploads in an hour. Try again later."
+TOO_MANY_ADDS = "Too many documents added in an hour. Try again later."
+TOO_MANY_LISTS = "Too many requests. Wait a minute and try again."
 DOCUMENT_LIMIT = "You can keep up to {limit} documents. Delete one to add another."
+LIBRARY_LIMIT = "You can add up to {limit} public labels. Remove one to add another."
+
+
+class ProgressOut(BaseModel):
+    """While a document is uploaded or processing. seconds_left is null until one batch is embedded;
+    page_count is null for text and Markdown files."""
+
+    pages_done: int
+    page_count: int | None
+    seconds_left: int | None
+
+
+class SectionOut(BaseModel):
+    label: str
+    page: int
 
 
 class DocumentOut(BaseModel):
@@ -45,9 +72,64 @@ class DocumentOut(BaseModel):
     visibility: str
     mine: bool
     created_at: datetime
+    kind: Literal["label", "upload"]
+    section_count: int | None
+    times_cited: int
+    progress: ProgressOut | None
 
 
-def _out(doc: Document, user: User) -> DocumentOut:
+class DocumentDetailOut(DocumentOut):
+    sections: list[SectionOut] | None
+
+
+class CatalogueItem(BaseModel):
+    id: uuid.UUID
+    title: str
+    page_count: int | None
+
+
+def progress_of(doc: Document, now: datetime | None = None) -> ProgressOut | None:
+    """Reading progress: elapsed time over the fraction of pages done gives the time still to go."""
+    if doc.status not in ("uploaded", "processing"):
+        return None
+    done = doc.pages_done or 0
+    seconds_left = None
+    if doc.status == "processing" and done > 0 and doc.page_count and doc.processing_started_at is not None:
+        elapsed = max(((now or datetime.now(UTC)) - doc.processing_started_at).total_seconds(), 0.0)
+        seconds_left = math.ceil(elapsed / done * max(doc.page_count - done, 0))
+    return ProgressOut(pages_done=done, page_count=doc.page_count, seconds_left=seconds_left)
+
+
+def times_cited(db: Session, user: User, document_ids: list[uuid.UUID]) -> dict[uuid.UUID, int]:
+    """How many of the caller's own assistant messages cite each document, in one grouped query.
+
+    Stored citations are JSON, so their document ids are compared as text: a malformed one simply
+    matches nothing.
+    """
+    if not document_ids:
+        return {}
+    element = func.jsonb_array_elements(Message.citations, type_=JSONB)
+    cited = (
+        select(Message.id.label("message_id"), element["document_id"].astext.label("document_id"))
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Conversation.user_id == user.id,
+            Message.role == "assistant",
+            func.jsonb_typeof(Message.citations) == "array",
+        )
+        .subquery()
+    )
+    wanted = {str(d): d for d in document_ids}
+    rows = db.execute(
+        select(cited.c.document_id, func.count(distinct(cited.c.message_id)))
+        .where(cited.c.document_id.in_(list(wanted)))
+        .group_by(cited.c.document_id)
+        .limit(len(wanted))
+    ).all()
+    return {wanted[document_id]: count for document_id, count in rows}
+
+
+def _out(doc: Document, user: User, cited: int = 0) -> DocumentOut:
     return DocumentOut(
         id=doc.id,
         title=doc.title,
@@ -60,7 +142,35 @@ def _out(doc: Document, user: User) -> DocumentOut:
         visibility=doc.visibility,
         mine=doc.owner_id == user.id,
         created_at=doc.created_at,
+        kind="label" if doc.visibility == "shared" else "upload",
+        section_count=doc.section_count if doc.status == "ready" else None,
+        times_cited=cited,
+        progress=progress_of(doc),
     )
+
+
+def _sections(db: Session, doc: Document) -> list[SectionOut] | None:
+    """The document's headed sections, subsections included, in page order, each with its first page."""
+    if doc.status != "ready":
+        return None
+    first_page = func.min(Chunk.page_start)
+    rows = db.execute(
+        select(Chunk.section, Chunk.heading, first_page)
+        .where(Chunk.document_id == doc.id, Chunk.heading.is_not(None))
+        .group_by(Chunk.section, Chunk.heading)
+        .order_by(first_page, func.min(Chunk.ordinal))
+        .limit(SECTIONS_LIMIT)
+    ).all()
+    out: list[SectionOut] = []
+    for section, heading, page in rows:
+        name = suggestion_label(heading) or heading  # sentence case, as in the mockup: "2.1 Adult dosage"
+        out.append(SectionOut(label=f"{section} {name}" if section else name, page=page))
+    return out
+
+
+def _users_only(user: User) -> None:
+    if user.kind != "user":  # documents and the library are for user accounts; admins never reach them
+        raise HTTPException(404, "Not found")
 
 
 def _read_capped(upload: UploadFile, limit: int) -> bytes:
@@ -142,6 +252,7 @@ def upload_document(
     settings: Settings = Depends(get_settings),
     ingestor: Ingestor = Depends(get_ingestor),
 ) -> DocumentOut:
+    _users_only(user)
     _upload_allowed(request, user)
     kept = db.execute(
         select(func.count(Document.id)).where(Document.owner_id == user.id, Document.visibility == "private")
@@ -155,23 +266,41 @@ def upload_document(
 
 
 @router.get("")
-def list_documents(user: User = Depends(current_user), db: Session = Depends(get_db)) -> list[DocumentOut]:
-    rows = db.execute(
-        select(Document).where(visible_to(user)).order_by(Document.created_at.desc()).limit(LIST_LIMIT)
-    ).scalars()
-    return [_out(doc, user) for doc in rows]
+def list_documents(
+    request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)
+) -> list[DocumentOut]:
+    _users_only(user)
+    if not request.app.state.documents_list_throttle.allow(str(user.id)):
+        raise HTTPException(429, TOO_MANY_LISTS)
+    docs = list(
+        db.execute(
+            select(Document).where(visible_to(user)).order_by(Document.created_at.desc()).limit(LIST_LIMIT)
+        ).scalars()
+    )
+    cited = times_cited(db, user, [doc.id for doc in docs])
+    return [_out(doc, user, cited.get(doc.id, 0)) for doc in docs]
 
 
-@router.get("/{document_id}")
-def get_document(
-    document_id: uuid.UUID, user: User = Depends(current_user), db: Session = Depends(get_db)
-) -> DocumentOut:
+def _visible(db: Session, user: User, document_id: uuid.UUID) -> Document:
     doc = db.execute(
         select(Document).where(Document.id == document_id, visible_to(user))
     ).scalar_one_or_none()
     if doc is None:
         raise HTTPException(404, NOT_FOUND)
-    return _out(doc, user)
+    return doc
+
+
+def _detail(db: Session, user: User, doc: Document) -> DocumentDetailOut:
+    row = _out(doc, user, times_cited(db, user, [doc.id]).get(doc.id, 0))
+    return DocumentDetailOut(**row.model_dump(), sections=_sections(db, doc))
+
+
+@router.get("/{document_id}")
+def get_document(
+    document_id: uuid.UUID, user: User = Depends(current_user), db: Session = Depends(get_db)
+) -> DocumentDetailOut:
+    _users_only(user)
+    return _detail(db, user, _visible(db, user, document_id))
 
 
 def _delete(doc: Document, db: Session, store: ObjectStore) -> None:
@@ -192,15 +321,82 @@ def delete_document(
     db: Session = Depends(get_db),
     store: ObjectStore = Depends(get_store),
 ) -> None:
-    # Only the owner's own private documents: shared ones are managed on the admin host.
+    """The owner's own private document and its file; or, for a shared label in the caller's library,
+    only the caller's library entry (the label itself is managed on the admin host)."""
+    _users_only(user)
     doc = db.execute(
         select(Document).where(
             Document.id == document_id, Document.owner_id == user.id, Document.visibility == "private"
         )
     ).scalar_one_or_none()
+    if doc is not None:
+        _delete(doc, db, store)
+        return
+    listed = db.execute(select(Document.id).where(Document.id == document_id, in_library(user))).scalar()
+    if listed is None:
+        raise HTTPException(404, NOT_FOUND)
+    db.execute(
+        delete(LibraryEntry).where(LibraryEntry.user_id == user.id, LibraryEntry.document_id == listed)
+    )
+    db.commit()
+
+
+# The catalogue of shared labels and adding one to the caller's library.
+
+
+@library_router.get("/catalogue")
+def catalogue(user: User = Depends(current_user), db: Session = Depends(get_db)) -> list[CatalogueItem]:
+    _users_only(user)
+    rows = db.execute(
+        select(Document.id, Document.title, Document.page_count)
+        .where(catalogue_for(user))
+        .order_by(Document.title, Document.id)
+        .limit(CATALOGUE_LIMIT)
+    ).all()
+    return [CatalogueItem(id=row.id, title=row.title, page_count=row.page_count) for row in rows]
+
+
+@library_router.post("/{document_id}", status_code=201)
+def add_to_library(
+    document_id: uuid.UUID,
+    request: Request,
+    response: Response,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> DocumentOut:
+    """201 when added, 200 when it was already there. A private, unready or missing document is 404."""
+    _users_only(user)
+    # Its own allowance, checked before the lookup so ids cannot be probed past it.
+    if not request.app.state.library_add_throttle.allow(str(user.id)):
+        raise HTTPException(429, TOO_MANY_ADDS)
+    doc = db.execute(select(Document).where(Document.id == document_id, addable())).scalar_one_or_none()
     if doc is None:
         raise HTTPException(404, NOT_FOUND)
-    _delete(doc, db, store)
+    # The same user row lock chat takes: parallel adds count and insert one at a time, so the limit holds.
+    db.execute(select(User.id).where(User.id == user.id).with_for_update())
+    already = db.execute(
+        select(exists().where(LibraryEntry.user_id == user.id, LibraryEntry.document_id == doc.id))
+    ).scalar_one()
+    if not already:
+        added = db.execute(
+            select(func.count()).select_from(LibraryEntry).where(LibraryEntry.user_id == user.id)
+        ).scalar_one()
+        if added >= settings.library_shared_limit:
+            raise HTTPException(409, LIBRARY_LIMIT.format(limit=settings.library_shared_limit))
+        try:
+            with db.begin_nested():
+                result = db.execute(
+                    insert(LibraryEntry).values(user_id=user.id, document_id=doc.id).on_conflict_do_nothing()
+                )
+        except IntegrityError as exc:  # the label was deleted after the lookup
+            db.rollback()
+            raise HTTPException(404, NOT_FOUND) from exc
+        db.commit()
+        already = isinstance(result, CursorResult) and result.rowcount == 0  # added by a parallel request
+    if already:
+        response.status_code = 200
+    return _out(doc, user, times_cited(db, user, [doc.id]).get(doc.id, 0))
 
 
 # Shared library, admin host only (the admin router already requires an admin account).

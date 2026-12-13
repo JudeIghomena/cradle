@@ -79,11 +79,23 @@ export type Turn = {
   error?: TurnError;
 };
 
+/** Reading progress of a document being read (GET /api/documents, null unless uploaded or processing).
+ * page_count is null for text and Markdown files, which have no pages. */
+export type Progress = { pages_done: number; page_count: number | null; seconds_left: number | null };
+
 export type Doc = {
   id: string;
   title: string;
   page_count: number | null;
   status: string;
+  /** The library fields; absent in older answers and in fixtures that only need the four above. */
+  kind?: "label" | "upload";
+  mime_type?: string;
+  error?: string | null;
+  section_count?: number | null;
+  times_cited?: number;
+  progress?: Progress | null;
+  created_at?: string;
 };
 
 export type ChatEvent = { event: string; data: Record<string, unknown> };

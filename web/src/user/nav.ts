@@ -12,6 +12,10 @@ export type Nav = {
   activeId: string | null;
   /** Re-reads the Recent list (after a delete). */
   refreshRecent: () => void;
+  /** Opens the Add documents sheet. */
+  openAdd: () => void;
+  /** Re-reads the documents, for the sidebar, the starters and the Library (after add, upload or remove). */
+  refreshDocs: () => Promise<void>;
 };
 
 export const NavContext = createContext<Nav>({
@@ -19,6 +23,8 @@ export const NavContext = createContext<Nav>({
   recent: [],
   activeId: null,
   refreshRecent: () => undefined,
+  openAdd: () => undefined,
+  refreshDocs: () => Promise.resolve(),
 });
 
 /** True on Apple devices, where the shortcut key is Cmd; elsewhere it is Ctrl. */

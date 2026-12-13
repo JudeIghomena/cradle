@@ -82,6 +82,26 @@ class Document(Base):
     status: Mapped[str] = mapped_column(String(12), nullable=False, default="uploaded")
     error: Mapped[str | None] = mapped_column(Text)
     embed_model: Mapped[str | None] = mapped_column(String(100))
+    # Ingest progress, shown while the document is read: pages covered by finished embedding batches (0 once
+    # parsing is done), and when the current run started. Both reset at the start of every run.
+    pages_done: Mapped[int | None] = mapped_column(Integer)
+    processing_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Distinct headed sections the chunker found, stored when ingest finishes; null until ready.
+    section_count: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[datetime] = _created()
+
+
+class LibraryEntry(Base):
+    """A shared label a user account has put in its library. Shared documents are visible only through
+    an entry (documents/access.py); deleting either side removes the entry."""
+
+    __tablename__ = "library_entries"
+    __table_args__ = (Index("library_entries_document", "document_id"),)
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("documents.id", ondelete="CASCADE"), primary_key=True
+    )
     created_at: Mapped[datetime] = _created()
 
 

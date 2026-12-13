@@ -1,13 +1,14 @@
 // Signed in user shell: rail, app bar, top bar and phone tab bar. Exact port of the frame of
 // design/mockups/new.html, and on chat pages of design/mockups/chat.html (work panel and its toggles),
 // with the approved account menu (account-signout.html). History and Search pages add their own page rules
-// (history.html, search.html) on top of new.html's frame.
+// (history.html, search.html, library.html) on top of new.html's frame.
 import { type ReactNode, useContext, useEffect, useRef } from "react";
 // Page styles first: the account rules must come after them, as in the mockup's single style block.
 import "./pages/shell.css";
 import "./pages/chat.css";
 import "./pages/history.css";
 import "./pages/search.css";
+import "./pages/library.css";
 import type { Me } from "../shared/session";
 import { ACCOUNT_CARD_ID, AccountMenu, initials } from "../shared/ui/AccountMenu";
 import { Icon, PageSvg, Panda, ThemeSwitch, useBodyClass, useCollapsed } from "../shared/ui/primitives";
@@ -22,8 +23,8 @@ type Props = {
   me: Me;
   title: string;
   /** home: New question (new.html). chat: a conversation (chat.html, with the work panel). history and
-   * search: history.html and search.html (new.html's frame plus their own rules). */
-  page?: "home" | "chat" | "history" | "search" | "other";
+   * search and library: history.html, search.html and library.html (new.html's frame plus their own rules). */
+  page?: "home" | "chat" | "history" | "search" | "library" | "other";
   docs?: readonly Doc[];
   /** Questions left today; null when unknown, then the rail footer shows the email. */
   left?: number | null;
@@ -50,12 +51,12 @@ export function Shell({ me, title, page = "other", docs = [], left = null, chip,
   // chat.html's styles differ from new.html's only by keeping the work panel column.
   useBodyClass(chat ? "page-chat" : "page-shell");
   useEffect(() => {
-    if (page !== "history" && page !== "search") return;
+    if (page !== "history" && page !== "search" && page !== "library") return;
     const name = `page-${page}`;
     document.body.classList.add(name);
     return () => document.body.classList.remove(name);
   }, [page]);
-  const { push, recent, activeId } = useContext(NavContext);
+  const { push, recent, activeId, openAdd } = useContext(NavContext);
   const [collapsed, toggle] = useCollapsed("side-collapsed", "user");
   const anchor = useRef<HTMLButtonElement>(null);
   const sheet = useRef<HTMLDialogElement>(null);
@@ -99,11 +100,11 @@ export function Shell({ me, title, page = "other", docs = [], left = null, chip,
             </div>
             <div className="nav-section">
               <div className="nav-label">Documents</div>
-              <a href="/library" title="Library">
+              <a href="/library" title="Library" onClick={(e) => inApp(e, push, "/library")}>
                 <Icon name="library" />
                 <span className="hide-rail">Library</span>
               </a>
-              <button type="button" title="Add documents">
+              <button type="button" title="Add documents" onClick={openAdd}>
                 <Icon name="upload" />
                 <span className="hide-rail">Add documents</span>
               </button>
@@ -155,7 +156,7 @@ export function Shell({ me, title, page = "other", docs = [], left = null, chip,
           <div className="promo hide-rail">
             <b>Bring your own labels</b>
             <small>Add a PDF and every answer cites its page.</small>
-            <button className="btn btn-sm" type="button">
+            <button className="btn btn-sm" type="button" onClick={openAdd}>
               <Icon name="upload" size={14} />
               Add documents
             </button>
@@ -233,11 +234,17 @@ export function Shell({ me, title, page = "other", docs = [], left = null, chip,
           <Icon name="message-square" size={22} />
           Ask
         </a>
-        <a href="/library">
+        <a href="/library" className={page === "library" ? "on" : undefined} onClick={(e) => inApp(e, push, "/library")}>
           <Icon name="library" size={22} />
           Library
         </a>
-        <a href="#" onClick={(event) => event.preventDefault()}>
+        <a
+          href="#"
+          onClick={(event) => {
+            event.preventDefault();
+            openAdd();
+          }}
+        >
           <Icon name="upload" size={22} />
           Add
         </a>

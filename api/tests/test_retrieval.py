@@ -9,7 +9,7 @@ import pytest
 from cradle.embeddings.client import passage_text
 from cradle.ingest.chunk import ChunkDraft, chunk_document
 from cradle.ingest.parse import pdf_lines
-from cradle.models import Chunk, Document, User
+from cradle.models import Chunk, Document, LibraryEntry, User
 from cradle.retrieval.search import LEG_LIMIT, RRF_K, TOP_K, retrieve, rrf
 from tests.fakes import bag_of_words
 
@@ -31,8 +31,13 @@ def person(db, kind: str = "user") -> User:
     return user
 
 
-def add_document(db, owner: User, name: str, *, visibility="private", status="ready", texts=None) -> Document:
-    """A processed document, inserted directly: the label's real passages with fake embeddings."""
+def add_document(
+    db, owner: User, name: str, *, visibility="private", status="ready", texts=None, readers=()
+) -> Document:
+    """A processed document, inserted directly: the label's real passages with fake embeddings.
+
+    readers: user accounts that have this shared label in their library.
+    """
     doc = Document(
         owner_id=owner.id,
         visibility=visibility,
@@ -64,6 +69,7 @@ def add_document(db, owner: User, name: str, *, visibility="private", status="re
         )
         for d in parts
     )
+    db.add_all(LibraryEntry(user_id=reader.id, document_id=doc.id) for reader in readers)
     db.flush()
     return doc
 
@@ -77,28 +83,28 @@ def search(db, user, query, **kwargs):
 
 
 def test_an_exact_drug_term_is_found_by_the_keyword_leg(db):
-    admin = person(db, "admin")
-    warfarin = add_document(db, admin, "warfarin", visibility="shared")
-    add_document(db, admin, "metformin", visibility="shared")
-    result = search(db, person(db), "INR target range")
+    admin, reader = person(db, "admin"), person(db)
+    warfarin = add_document(db, admin, "warfarin", visibility="shared", readers=[reader])
+    add_document(db, admin, "metformin", visibility="shared", readers=[reader])
+    result = search(db, reader, "INR target range")
     assert result.relevant and len(result.passages) == TOP_K
     top = result.passages[0]
     assert top.document_id == warfarin.id and top.keyword_rank is not None and "INR" in top.text
 
 
 def test_a_dosing_question_lands_on_the_dosing_section(db):
-    admin = person(db, "admin")
-    add_document(db, admin, "metformin", visibility="shared")
-    add_document(db, admin, "lisinopril", visibility="shared")
-    result = search(db, person(db), "metformin eGFR renal impairment")
+    admin, reader = person(db, "admin"), person(db)
+    add_document(db, admin, "metformin", visibility="shared", readers=[reader])
+    add_document(db, admin, "lisinopril", visibility="shared", readers=[reader])
+    result = search(db, reader, "metformin eGFR renal impairment")
     sections = [p.section for p in result.passages[:3]]
     assert "2.3" in sections or "8.6" in sections
 
 
 def test_passages_carry_what_the_citation_needs(db):
-    admin = person(db, "admin")
-    add_document(db, admin, "metformin", visibility="shared")
-    passage = search(db, person(db), "lactic acidosis hemodialysis").passages[0]
+    admin, reader = person(db, "admin"), person(db)
+    add_document(db, admin, "metformin", visibility="shared", readers=[reader])
+    passage = search(db, reader, "lactic acidosis hemodialysis").passages[0]
     assert (
         passage.document_title == "Metformin"
         and passage.page_start >= 1
@@ -108,9 +114,9 @@ def test_passages_carry_what_the_citation_needs(db):
 
 
 def test_results_are_ordered_by_fused_score_and_capped(db):
-    admin = person(db, "admin")
-    add_document(db, admin, "sertraline", visibility="shared")
-    result = search(db, person(db), "serotonin syndrome")
+    admin, reader = person(db, "admin"), person(db)
+    add_document(db, admin, "sertraline", visibility="shared", readers=[reader])
+    result = search(db, reader, "serotonin syndrome")
     scores = [p.score for p in result.passages]
     assert scores == sorted(scores, reverse=True) and len(scores) == TOP_K
 
@@ -119,16 +125,16 @@ def test_results_are_ordered_by_fused_score_and_capped(db):
 
 
 def test_an_unrelated_question_is_not_relevant(db):
-    admin = person(db, "admin")
-    add_document(db, admin, "metformin", visibility="shared")
-    result = search(db, person(db), "Who painted the Mona Lisa?")
+    admin, reader = person(db, "admin"), person(db)
+    add_document(db, admin, "metformin", visibility="shared", readers=[reader])
+    result = search(db, reader, "Who painted the Mona Lisa?")
     assert not result.relevant
 
 
 def test_a_keyword_match_alone_is_enough(db):
-    admin = person(db, "admin")
-    add_document(db, admin, "warfarin", visibility="shared")
-    result = search(db, person(db), "warfarin", min_similarity=1.0)  # vector floor out of reach
+    admin, reader = person(db, "admin"), person(db)
+    add_document(db, admin, "warfarin", visibility="shared", readers=[reader])
+    result = search(db, reader, "warfarin", min_similarity=1.0)  # vector floor out of reach
     assert result.relevant
 
 
@@ -158,7 +164,7 @@ def test_another_users_private_document_is_never_retrieved(db):
 def test_own_and_shared_documents_are_both_searched(db):
     ana, admin = person(db), person(db, "admin")
     own = add_document(db, ana, "warfarin")
-    shared = add_document(db, admin, "metformin", visibility="shared")
+    shared = add_document(db, admin, "metformin", visibility="shared", readers=[ana])
     found = {
         p.document_id for p in search(db, ana, "warfarin INR metformin lactic acidosis", top_k=20).passages
     }
@@ -175,7 +181,8 @@ def test_documents_that_are_not_ready_are_skipped(db, status):
 def test_picking_documents_limits_the_search(db):
     user, admin = person(db), person(db, "admin")
     warfarin = add_document(db, user, "warfarin")
-    add_document(db, admin, "metformin", visibility="shared")
+    metformin = add_document(db, admin, "metformin", visibility="shared", readers=[user])
+    assert metformin.id in {p.document_id for p in search(db, user, "dose", top_k=20).passages}
     result = search(db, user, "dose", document_ids=[warfarin.id], top_k=20)
     assert result.passages and {p.document_id for p in result.passages} == {warfarin.id}
     assert search(db, user, "dose", document_ids=[]).passages == []
@@ -192,9 +199,9 @@ def test_picking_someone_elses_document_id_finds_nothing(db):
     ["metformin' OR 1=1 --", "!!! & | :* <-> ()", '"unterminated', "'); DROP TABLE chunks; --", ""],
 )
 def test_hostile_or_odd_query_text_is_just_text(db, query):
-    admin = person(db, "admin")
-    add_document(db, admin, "metformin", visibility="shared")
-    result = search(db, person(db), query)
+    admin, reader = person(db, "admin"), person(db)
+    add_document(db, admin, "metformin", visibility="shared", readers=[reader])
+    result = search(db, reader, query)
     assert isinstance(result.passages, list)
     assert db.query(Chunk).count() > 0
 

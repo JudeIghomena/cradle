@@ -305,7 +305,6 @@ class Answerer:
         self,
         history: Sequence[tuple[str, str]],
         question: str,
-        name: str,
         titles: Sequence[str],
     ) -> tuple[Plan, Usage | None]:
         """Plan the turn with one structured Sonnet call. Any failure gives the plain question plan."""
@@ -314,9 +313,7 @@ class Answerer:
                 model=self.rewrite_model,
                 max_tokens=PLAN_MAX_TOKENS,
                 system=PLAN_PROMPT,
-                messages=[
-                    {"role": "user", "content": transcript(history, question, titles, name, HISTORY_TURNS)}
-                ],
+                messages=[{"role": "user", "content": transcript(history, question, titles, HISTORY_TURNS)}],
                 output_config={"effort": "low", "format": {"type": "json_schema", "schema": PLAN_SCHEMA}},
                 betas=[FALLBACK_BETA],
                 fallbacks="default",

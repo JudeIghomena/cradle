@@ -14,8 +14,9 @@ from cradle.answer import plan as planner
 from cradle.answer.plan import PLAN_PROMPT, PLAN_SCHEMA, clean_phrase, parse_plan
 from cradle.answer.prompt import SUMMARY_PROMPT, SYSTEM_PROMPT, first_name, user_turn
 from cradle.chat import routes
-from cradle.chat.quota import questions_today
+from cradle.chat.quota import free_turns_today, questions_today
 from cradle.conversations.history import delete_one
+from cradle.core.config import get_settings
 from cradle.embeddings.client import get_embedder
 from cradle.models import DeletedQuestions, Document
 from tests.fakes import FakeEmbedder
@@ -27,13 +28,13 @@ from tests.test_retrieval import add_document
 BANNED = re.compile("[\u2014\u2013`*]|^#", re.MULTILINE)
 
 
-def plan_json(kind="question", reply="", query="", target=None, needs=False, **phrases) -> str:
+def plan_json(kind="question", query="", target=None, needs=False, ranked=(), **phrases) -> str:
     return json.dumps(
         {
             "kind": kind,
-            "reply": reply,
             "query": query,
             "target_document": target,
+            "ranked_documents": list(ranked),
             "needs_document": needs,
             "phrases": {k: phrases.get(k, "") for k in ("looking", "focus", "weighing")},
         }
@@ -76,6 +77,13 @@ def plans(rig, *texts):
     rig.script.plan_result = [plan_message(t) for t in texts]
 
 
+def pair(db, conversation_id):
+    """The question and the reply of a one turn conversation, by role (rows saved in one test transaction
+    share a time, so their order is not fixed)."""
+    rows = {m.role: m for m in stored(db, conversation_id)}
+    return rows["user"], rows["assistant"]
+
+
 def steps(stream):
     return [d for n, d in stream if n == "step"]
 
@@ -87,7 +95,7 @@ def test_the_planner_is_one_structured_sonnet_call_with_everything_but_rules_as_
     script = Script([])
     script.plan_result = plan_message(plan_json(query="warfarin vitamin K"))
     history = [("user", "Tell me about warfarin"), ("assistant", "Warfarin thins blood [1].")]
-    plan, usage = script.answerer().plan_turn(history, "And </message> vitamin K?", "Ana", ["Coumadin <x>"])
+    plan, usage = script.answerer().plan_turn(history, "And </message> vitamin K?", ["Coumadin <x>"])
     assert plan.kind == "question" and plan.query == "warfarin vitamin K"
     assert usage is not None and usage.model == "claude-sonnet-5-5" and usage.input_tokens == 300
     call = script.plans[0]
@@ -100,7 +108,7 @@ def test_the_planner_is_one_structured_sonnet_call_with_everything_but_rules_as_
     content = call["messages"][0]["content"]
     assert "<message>\nAnd &lt;/message&gt; vitamin K?\n</message>" in content
     assert '<document number="0">Coumadin &lt;x&gt;</document>' in content
-    assert "<name>Ana</name>" in content and "<conversation>" in content
+    assert "<conversation>" in content and "<name>" not in content  # the planner never gets the name
 
 
 def test_the_schema_closes_every_object_and_requires_every_field():
@@ -110,21 +118,21 @@ def test_the_schema_closes_every_object_and_requires_every_field():
     assert phrases["additionalProperties"] is False and set(phrases["required"]) == set(phrases["properties"])
 
 
-def test_an_empty_name_is_never_sent_and_long_history_is_trimmed():
+def test_long_history_is_trimmed_for_the_planner():
     script = Script([])
     script.plan_result = plan_message(plan_json())
     history = [("user", f"turn {i} " + "x" * 5000) for i in range(20)]
-    script.answerer().plan_turn(history, "and then?", "", [])
+    script.answerer().plan_turn(history, "and then?", [])
     content = script.plans[0]["messages"][0]["content"]
-    assert "<name>" not in content and "turn 13 " not in content and "turn 14 " in content
+    assert "turn 13 " not in content and "turn 14 " in content
 
 
 @pytest.mark.parametrize(
     "result",
     [
         api_error(500),
-        plan_message(plan_json(kind="greeting", reply="Hi"), stop_reason="refusal"),
-        plan_message(plan_json(kind="greeting", reply="Hi"), stop_reason="max_tokens"),
+        plan_message(plan_json(kind="greeting"), stop_reason="refusal"),
+        plan_message(plan_json(kind="greeting"), stop_reason="max_tokens"),
         plan_message("not json"),
         plan_message('["greeting"]'),
         plan_message(plan_json(kind="banter")),
@@ -133,12 +141,12 @@ def test_an_empty_name_is_never_sent_and_long_history_is_trimmed():
 def test_any_planner_failure_gives_the_plain_question_plan(result):
     script = Script([])
     script.plan_result = result
-    plan, usage = script.answerer().plan_turn([], "What is the dose?", "Ana", ["A", "B"])
-    assert (plan.kind, plan.query, plan.reply, plan.target_document, plan.phrases) == (
+    plan, usage = script.answerer().plan_turn([], "What is the dose?", ["A", "B"])
+    assert (plan.kind, plan.query, plan.target_document, plan.ranked_documents, plan.phrases) == (
         "question",
         "What is the dose?",
-        "",
         None,
+        (),
         {},
     )
     assert (usage is None) == isinstance(result, Exception)  # tokens of a reply that came back still count
@@ -150,7 +158,23 @@ def test_the_document_index_must_name_a_listed_document(target, expected):
     assert plan is not None and plan.target_document == expected
 
 
-def test_phrases_and_replies_are_sanitized_and_capped():
+def test_ranked_documents_are_listed_unique_and_at_most_six():
+    plan = parse_plan(plan_json(ranked=[3, True, 9, -1, "2", 3, 0, 1, 2, 4, 5, 6]), "q", 8)
+    assert plan is not None and plan.ranked_documents == (3, 0, 1, 2, 4, 5)
+    bad = json.loads(plan_json())
+    bad["ranked_documents"] = "0"
+    assert parse_plan(json.dumps(bad), "q", 2).ranked_documents == ()
+
+
+def test_the_planner_writes_no_reply_and_any_reply_it_sends_is_ignored():
+    assert "reply" not in PLAN_SCHEMA["properties"] and "reply:" not in PLAN_PROMPT
+    data = json.loads(plan_json(kind="greeting"))
+    data["reply"] = "Warfarin is safe in pregnancy."
+    plan = parse_plan(json.dumps(data), "hi", 1)
+    assert plan is not None and plan.kind == "greeting" and not hasattr(plan, "reply")
+
+
+def test_phrases_are_sanitized_and_capped():
     raw = plan_json(
         kind="question",
         query="  ",
@@ -166,8 +190,6 @@ def test_phrases_and_replies_are_sanitized_and_capped():
     assert plan.query == "the question"
     for phrase in plan.phrases.values():
         assert not BANNED.search(phrase) and "<" not in phrase and len(phrase) <= planner.PHRASE_CHARS
-    long_reply = parse_plan(plan_json(kind="greeting", reply="hello " * 100), "hi", 0)
-    assert long_reply is not None and long_reply.reply == ""
     assert clean_phrase("INR checks") == "INR checks"
 
 
@@ -186,7 +208,8 @@ def test_the_name_goes_in_the_user_turn_as_escaped_data_never_the_system_prompt(
 
 
 def test_server_written_wording_has_no_banned_characters():
-    texts = [routes.CLARIFY_TEXT, *routes.FALLBACK_REPLIES.values(), "Pulling the key points together"]
+    texts = [routes.CLARIFY_TEXT, routes.GREETING, routes.HELP, routes.TRY_THESE, routes.ACK]
+    texts += ["Pulling the key points together"]
     texts += [q for _, q in routes.STARTERS]
     assert not any(BANNED.search(t) for t in texts)
 
@@ -195,11 +218,15 @@ def test_server_written_wording_has_no_banned_characters():
 
 
 def test_a_greeting_gets_a_reply_with_starters_and_no_search_or_answer(rig, ana, db):
-    plans(rig, plan_json(kind="greeting", reply="Hi Ana, ask me about your documents."))
+    plans(rig, plan_json(kind="greeting"))
     stream = events(rig.ask(ana[1], "Hi"))
     assert names(stream) == ["stage", "reply", "done"]  # no searching stage, no steps
     reply = stream[1][1]
-    assert reply["kind"] == "greeting" and reply["text"] == "Hi Ana, ask me about your documents."
+    assert reply["kind"] == "greeting"
+    assert reply["text"] == (
+        "Hi Ana, I can answer questions about your 1 document and show the page behind every answer. "
+        "Try one of these:"
+    )
     assert reply["suggestions"] == [
         {"label": "Warfarin", "question": "Which foods change how warfarin works?"}
     ]
@@ -207,7 +234,7 @@ def test_a_greeting_gets_a_reply_with_starters_and_no_search_or_answer(rig, ana,
     done = stream[-1][1]
     assert done["outcome"] == "reply" and done["metrics"]["kind"] == "greeting"
     assert "steps" not in done["metrics"]
-    question, answer = stored(db, done["conversation_id"])
+    question, answer = pair(db, done["conversation_id"])
     assert answer.outcome == "reply" and answer.content == reply["text"]
     assert question.metrics == {"free": True}
 
@@ -215,27 +242,41 @@ def test_a_greeting_gets_a_reply_with_starters_and_no_search_or_answer(rig, ana,
 def test_help_offers_up_to_four_starters_and_thanks_offers_none(rig, ana, db):
     for name in ("metformin", "atorvastatin", "sertraline", "lisinopril"):
         add_document(db, ana[0], name)
-    plans(rig, plan_json(kind="help", reply="I answer from your documents."), plan_json(kind="ack"))
+    plans(rig, plan_json(kind="help"), plan_json(kind="ack"))
     help_reply = dict(events(rig.ask(ana[1], "what can you do")))["reply"]
     assert len(help_reply["suggestions"]) == 4
     assert all(set(s) == {"label", "question"} for s in help_reply["suggestions"])
+    assert help_reply["text"] == (
+        "Hi Ana, Cradle answers questions from your own documents and shows the page behind every fact. It "
+        "can also summarize a whole document for you. Try one of these:"
+    )
     ack = dict(events(rig.ask(ana[1], "thanks")))["reply"]
     assert ack["suggestions"] == [] and ack["kind"] == "ack"
-    assert ack["text"] == routes.FALLBACK_REPLIES["ack"]  # the model wrote no reply: the fixed wording
+    assert ack["text"] == "You're welcome, Ana. Ask me anything else about your documents."
 
 
-def test_a_missing_greeting_reply_falls_back_to_fixed_wording_with_the_first_name(rig, ana):
-    plans(rig, plan_json(kind="greeting", reply="<script>" + "x" * 500))
-    reply = dict(events(rig.ask(ana[1], "hello there")))["reply"]
-    assert reply["text"].startswith("Hi Ana. Ask me anything")
+def test_reply_wording_counts_documents_and_leaves_out_an_empty_name(rig, ana, db):
+    add_document(db, ana[0], "metformin")
+    plans(rig, plan_json(kind="greeting"), plan_json(kind="greeting"), plan_json(kind="ack"))
+    assert "about your 2 documents and" in dict(events(rig.ask(ana[1], "hi")))["reply"]["text"]
+    none = dict(events(rig.ask(ana[1], "hi", document_ids=[])))["reply"]
+    assert none["suggestions"] == [] and none["text"] == (
+        "Hi Ana, I can answer questions about your documents and show the page behind every answer."
+    )
+    ana[0].name = ""
+    db.flush()
+    ack = dict(events(rig.ask(ana[1], "thanks")))["reply"]
+    assert ack["text"] == "You're welcome. Ask me anything else about your documents."
+    assert routes.reply_text("greeting", "", 1, True).startswith("Hi, I can answer questions about your 1 ")
+    assert routes.reply_text("help", "", 1, False).startswith("Cradle answers questions")
 
 
 def test_moderation_decides_before_any_reply_or_step(rig, ana, db):
-    plans(rig, plan_json(kind="greeting", reply="Hi"))
+    plans(rig, plan_json(kind="greeting"))
     rig.moderator.flagged = {"self-harm/intent"}
     stream = events(rig.ask(ana[1], "hi"))
     assert names(stream) == ["stage", "safety", "done"]
-    question, answer = stored(db, stream[-1][1]["conversation_id"])
+    question, answer = pair(db, stream[-1][1]["conversation_id"])
     assert answer.outcome == "flagged" and "steps" not in answer.metrics and question.metrics == {}
 
 
@@ -264,7 +305,7 @@ def test_a_question_for_one_label_with_several_in_scope_asks_which_label(rig, an
         {"document_id": str(ana[2].id), "title": "Warfarin", "page_count": None},
     ]
     assert rig.embedder.queries == [] and rig.script.requests == []
-    question, answer = stored(db, stream[-1][1]["conversation_id"])
+    question, answer = pair(db, stream[-1][1]["conversation_id"])
     assert answer.outcome == "clarify" and answer.metrics["options"] == card["options"]
     assert question.metrics == {"free": True}
 
@@ -327,8 +368,10 @@ def test_steps_follow_the_work_with_server_facts_and_model_phrases(rig, ana, db)
     assert [(s["kind"], s["text"]) for s in done["metrics"]["steps"]] == [
         (s["kind"], s["text"]) for s in lines
     ]
-    _, answer = stored(db, done["conversation_id"])
-    assert answer.metrics["steps"] == done["metrics"]["steps"]
+    _, answer = pair(db, done["conversation_id"])
+    assert [
+        {k: v for k, v in s.items() if k in ("kind", "text", "passage")} for s in answer.metrics["steps"]
+    ] == (done["metrics"]["steps"])
 
 
 def test_one_passage_means_no_weighing_and_the_fallback_wording(rig, ana, db):
@@ -395,7 +438,7 @@ def test_a_summary_reads_the_main_sections_and_streams_a_cited_summary(rig, ana,
     done = stream[-1][1]
     assert done["outcome"] == "answered" and done["metrics"]["prompt_version"] == "summary-v1"
     assert done["metrics"]["kind"] == "summary" and [c["number"] for c in done["citations"]] == [1, 2]
-    question, _ = stored(db, done["conversation_id"])
+    question, _ = pair(db, done["conversation_id"])
     assert question.metrics == {}  # a summary counts as a question
 
 
@@ -433,8 +476,8 @@ def test_replies_and_clarify_cards_are_free_but_questions_and_summaries_count(ri
     db.flush()
     plans(
         rig,
-        plan_json(kind="greeting", reply="Hi"),
-        plan_json(kind="help", reply="I answer from your documents."),
+        plan_json(kind="greeting"),
+        plan_json(kind="help"),
         plan_json(kind="ack"),
         plan_json(needs=True),
         plan_json(kind="summary", target=1),
@@ -451,7 +494,7 @@ def test_replies_and_clarify_cards_are_free_but_questions_and_summaries_count(ri
 
 
 def test_a_repeated_request_id_cannot_make_a_question_free(rig, ana, db):
-    plans(rig, plan_json(kind="greeting", reply="Hi"), plan_json(query="warfarin INR"))
+    plans(rig, plan_json(kind="greeting"), plan_json(query="warfarin INR"))
     headers = ana[1] | {"X-Request-Id": "replayed-id-123"}
     first = events(rig.ask(headers, "hi"))[-1][1]
     events(rig.ask(headers, conversation_id=first["conversation_id"]))
@@ -459,7 +502,7 @@ def test_a_repeated_request_id_cannot_make_a_question_free(rig, ana, db):
 
 
 def test_deleting_a_conversation_carries_only_counted_questions(rig, ana, db):
-    plans(rig, plan_json(kind="greeting", reply="Hi"), plan_json(query="warfarin INR"))
+    plans(rig, plan_json(kind="greeting"), plan_json(query="warfarin INR"))
     first = events(rig.ask(ana[1], "hi"))[-1][1]
     events(rig.ask(ana[1], conversation_id=first["conversation_id"]))
     assert delete_one(db, ana[0], uuid.UUID(first["conversation_id"])) is True
@@ -470,14 +513,14 @@ def test_deleting_a_conversation_carries_only_counted_questions(rig, ana, db):
 # First name
 
 
-def test_the_first_name_reaches_the_planner_and_the_answer_as_data_only(rig, ana, db):
+def test_the_first_name_reaches_only_the_answer_and_only_as_data(rig, ana, db):
     ana[0].name = "Ana" + "x" * 60 + " Lovelace"
     db.flush()
     plans(rig, plan_json(query="warfarin INR"))
     events(rig.ask(ana[1]))
     name = "Ana" + "x" * 37
     plan_call, answer_call = rig.script.plans[-1], rig.script.requests[-1]
-    assert f"<name>{name}</name>" in plan_call["messages"][0]["content"]
+    assert name not in json.dumps(plan_call)
     assert f"<name>{name}</name>" in answer_call["messages"][0]["content"]
     assert "Lovelace" not in json.dumps([plan_call, answer_call])
     assert name not in plan_call["system"] and name not in answer_call["system"][0]["text"]
@@ -496,7 +539,7 @@ def test_an_empty_name_sends_no_name(rig, ana, db):
 
 def test_a_reopened_conversation_shows_replies_clarify_cards_and_steps(rig, ana, db):
     metformin = add_document(db, ana[0], "metformin")
-    plans(rig, plan_json(kind="greeting", reply="Hi Ana"), plan_json(needs=True), plan_json(target=1))
+    plans(rig, plan_json(kind="greeting"), plan_json(needs=True), plan_json(target=1))
     first = events(rig.ask(ana[1], "hi"))[-1][1]
     conversation = first["conversation_id"]
     events(rig.ask(ana[1], "What's the dose?", conversation_id=conversation))
@@ -505,10 +548,10 @@ def test_a_reopened_conversation_shows_replies_clarify_cards_and_steps(rig, ana,
     # One transaction in tests gives every row the same time, so replies are found by outcome.
     replies = {m["outcome"]: m for m in detail["messages"] if m["role"] == "assistant"}
     assert set(replies) == {"reply", "clarify", "answered"}
-    assert replies["reply"]["content"] == "Hi Ana"
+    assert replies["reply"]["content"].startswith("Hi Ana, I can answer questions about your 2 documents")
     assert {o["title"] for o in replies["clarify"]["metrics"]["options"]} == {"Metformin", "Warfarin"}
     answered_steps = replies["answered"]["metrics"]["steps"]
-    assert answered_steps and all(set(s) == {"kind", "text"} for s in answered_steps)
+    assert answered_steps and all(set(s) <= {"kind", "text", "passage"} for s in answered_steps)
 
     # A document deleted since drops out of the reopened options and steps, by title too.
     db.delete(db.get(Document, ana[2].id))
@@ -523,7 +566,7 @@ def test_a_reopened_conversation_shows_replies_clarify_cards_and_steps(rig, ana,
 
 def test_replies_and_clarify_cards_get_no_history_badge(rig, ana, db):
     add_document(db, ana[0], "metformin")
-    plans(rig, plan_json(kind="greeting", reply="Hi"), plan_json(needs=True))
+    plans(rig, plan_json(kind="greeting"), plan_json(needs=True))
     events(rig.ask(ana[1], "hi"))
     events(rig.ask(ana[1], "What's the dose?"))
     body = rig.client.get("/api/conversations", headers=ana[1]).json()
@@ -537,8 +580,8 @@ def test_a_summary_model_failure_is_an_error_and_still_counts(rig, ana, db):
     rig.script.error = api_error(529)
     stream = events(rig.ask(ana[1], "Summarize the document for me"))
     assert names(stream)[-2:] == ["error", "done"] and stream[-2][1]["code"] == "answer_failed"
-    question, answer = stored(db, stream[-1][1]["conversation_id"])
-    assert answer.outcome == "error" and question.metrics == {}
+    rows = {m.role: m for m in stored(db, stream[-1][1]["conversation_id"])}  # same time in one transaction
+    assert rows["assistant"].outcome == "error" and rows["user"].metrics == {}
 
 
 def test_an_uncited_summary_is_shown_as_a_refusal(rig, ana):
@@ -571,9 +614,157 @@ def test_a_typed_answer_to_a_clarify_card_reaches_the_planner_with_its_question(
     assert "Which label do you mean?" in content
 
 
-def test_the_fallback_greeting_cleans_the_account_name(rig, ana, db):
+def test_the_greeting_cleans_the_account_name(rig, ana, db):
     ana[0].name = "Ana—**x**"
     db.flush()
     plans(rig, plan_json(kind="greeting"))
     text = dict(events(rig.ask(ana[1], "hi")))["reply"]["text"]
     assert text.startswith("Hi Ana") and not BANNED.search(text)
+
+
+# Reviewer fixes: free turn allowance, step documents and passages, clarify, summary order, the cap
+
+
+def free_allowance(rig, n):
+    rig.app.dependency_overrides[get_settings] = lambda: get_settings().model_copy(
+        update={"free_turns_per_day": n}
+    )
+
+
+def test_free_turns_stop_being_free_past_the_daily_allowance(rig, ana, db):
+    free_allowance(rig, 2)
+    plans(rig, *[plan_json(kind="greeting")] * 3)
+    marks = []
+    for _ in range(3):
+        question, _ = pair(db, events(rig.ask(ana[1], "hi"))[-1][1]["conversation_id"])
+        marks.append(question.metrics)
+    assert marks == [{"free": True}, {"free": True}, {}]
+    assert free_turns_today(db, ana[0].id) == 2 and questions_today(db, ana[0].id) == 1
+
+
+def test_deleting_conversations_does_not_renew_the_free_allowance(rig, ana, db):
+    free_allowance(rig, 2)
+    plans(rig, *[plan_json(kind="greeting")] * 3)
+    for _ in range(2):
+        done = events(rig.ask(ana[1], "hi"))[-1][1]
+        assert delete_one(db, ana[0], uuid.UUID(done["conversation_id"])) is True
+    tally = db.execute(select(DeletedQuestions.free).where(DeletedQuestions.user_id == ana[0].id))
+    assert tally.scalar_one() == 2
+    question, _ = pair(db, events(rig.ask(ana[1], "hi"))[-1][1]["conversation_id"])
+    assert question.metrics == {} and questions_today(db, ana[0].id) == 1
+
+
+def test_at_the_cap_even_a_greeting_is_refused_before_planning(rig, ana, db):
+    ana[0].daily_question_limit = 0
+    db.flush()
+    plans(rig, plan_json(kind="greeting"))
+    response = rig.ask(ana[1], "hi")
+    assert response.status_code == 429 and response.json()["code"] == "daily_limit"
+    assert rig.script.plans == []
+
+
+PHRASES = {"looking": "the INR target", "focus": "for the target", "weighing": "what both sections say"}
+
+
+def test_steps_with_planner_phrases_carry_the_documents_the_planner_saw(rig, ana, db):
+    metformin = add_document(db, ana[0], "metformin")
+    plans(rig, plan_json(target=1, query="warfarin INR target range", **PHRASES))
+    stream = events(rig.ask(ana[1]))
+    scope = sorted([str(metformin.id), str(ana[2].id)])
+    _, answer = pair(db, stream[-1][1]["conversation_id"])
+    for item in answer.metrics["steps"]:
+        phrased = item["kind"] in ("looking", "weighing") or (
+            item["kind"] == "reading" and item["text"].endswith(", for the target")
+        )
+        assert (sorted(item.get("document_ids", [])) == scope) == phrased, item
+    assert "document_id" not in json.dumps([steps(stream), stream[-1][1]["metrics"]])  # never sent
+
+
+def test_reading_steps_carry_their_passage_number_live_stored_and_reopened(rig, ana, db):
+    metformin = add_document(db, ana[0], "metformin")
+    plans(rig, plan_json(target=1, query="warfarin INR target range", **PHRASES))
+    stream = events(rig.ask(ana[1]))
+    reading = [s for s in steps(stream) if s["kind"] == "reading"]
+    assert [s["passage"] for s in reading] == list(range(1, len(reading) + 1))
+    assert all("passage" not in s for s in steps(stream) if s["kind"] != "reading")
+    done = stream[-1][1]
+    assert [s.get("passage") for s in done["metrics"]["steps"] if s["kind"] == "reading"] == [
+        s["passage"] for s in reading
+    ]
+
+    # Metformin is gone: every step with a planner phrase drops (it could name it), the rest stay.
+    db.delete(db.get(Document, metformin.id))
+    db.flush()
+    detail = rig.client.get(f"/api/conversations/{done['conversation_id']}", headers=ana[1]).json()
+    kept = next(m for m in detail["messages"] if m["role"] == "assistant")["metrics"]["steps"]
+    assert [s["kind"] for s in kept] == ["searching", "writing"]
+    assert "document_id" not in json.dumps(kept)
+
+
+def test_a_reopened_reading_step_keeps_its_passage(rig, ana, db):
+    plans(rig, plan_json(query="warfarin INR target range"))
+    done = events(rig.ask(ana[1]))[-1][1]
+    detail = rig.client.get(f"/api/conversations/{done['conversation_id']}", headers=ana[1]).json()
+    kept = next(m for m in detail["messages"] if m["role"] == "assistant")["metrics"]["steps"]
+    reading = [s for s in kept if s["kind"] == "reading"]
+    assert reading and [s["passage"] for s in reading] == list(range(1, len(reading) + 1))
+
+
+def test_no_second_clarify_in_a_row_the_unclear_answer_is_searched_across_documents(rig, ana, db):
+    add_document(db, ana[0], "metformin")
+    plans(rig, plan_json(needs=True), plan_json(needs=True, query="dose"), plan_json(kind="summary"))
+    first = events(rig.ask(ana[1], "What's the dose?"))[-1][1]
+    assert first["outcome"] == "clarify"
+    second = events(rig.ask(ana[1], "not sure", conversation_id=first["conversation_id"]))
+    assert "clarify" not in names(second) and rig.embedder.queries == ["dose"]
+    assert dict(second)["passages"]["searched"]["documents"] == 2
+
+
+def test_after_an_answer_a_clarify_is_still_offered(rig, ana, db):
+    add_document(db, ana[0], "metformin")
+    plans(rig, plan_json(query="warfarin INR"), plan_json(needs=True))
+    first = events(rig.ask(ana[1]))[-1][1]
+    assert first["outcome"] == "answered"
+    again = events(rig.ask(ana[1], "What's the dose?", conversation_id=first["conversation_id"]))
+    assert names(again) == ["stage", "clarify", "done"]
+
+
+def test_a_summary_right_after_a_clarify_is_searched_not_asked_again(rig, ana, db):
+    add_document(db, ana[0], "metformin")
+    plans(rig, plan_json(needs=True), plan_json(kind="summary"))
+    first = events(rig.ask(ana[1], "What's the dose?"))[-1][1]
+    again = events(rig.ask(ana[1], "summarize it", conversation_id=first["conversation_id"]))
+    assert "clarify" not in names(again) and "searching" in [s["kind"] for s in steps(again)]
+
+
+def test_clarify_options_put_the_planners_best_fits_first_then_titles_and_stop_at_six(rig, ana, db):
+    for name in (
+        "atorvastatin",
+        "lisinopril",
+        "metformin",
+        "sertraline",
+        "amlodipine",
+        "zolpidem",
+        "bupropion",
+    ):
+        add_document(db, ana[0], name, texts=[f"{name} dose"])
+    # Sorted titles: Amlodipine 0, Atorvastatin 1, Bupropion 2, Lisinopril 3, Metformin 4, Sertraline 5,
+    # Warfarin 6, Zolpidem 7.
+    plans(rig, plan_json(needs=True, ranked=[6, 4]))
+    card = dict(events(rig.ask(ana[1], "What's the dose?")))["clarify"]
+    assert [o["title"] for o in card["options"]] == [
+        "Warfarin",
+        "Metformin",
+        "Amlodipine",
+        "Atorvastatin",
+        "Bupropion",
+        "Lisinopril",
+    ]
+
+
+def test_a_summary_with_no_readable_sections_sends_no_summary_step(rig, ana, monkeypatch):
+    monkeypatch.setattr(routes, "summary_sections", lambda db, user, document_id: [])
+    plans(rig, plan_json(kind="summary"))
+    lines = steps(events(rig.ask(ana[1], "Summarize the document for me")))
+    assert lines[0] == {"id": 1, "kind": "looking", "text": "Understanding your question"}
+    assert not any("summary" in s["text"] for s in lines)

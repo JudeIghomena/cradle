@@ -31,13 +31,16 @@ const readingSteps = (steps: readonly Step[]) => steps.filter((s) => s.kind === 
 /**
  * The passage a reading step reads: the server sends one reading step per passage it reads, in the order of
  * the passages event (the first three of a search, every section of a summary), so the nth reading step
- * reads passage number n. A reopened answer keeps only its cited passages, under the same numbers, so a
- * step whose passage was not cited shows its own text. The step text is never parsed.
+ * reads passage number n. The server also names that number on the step (passage), which wins when sent:
+ * a reopened conversation drops steps of documents no longer visible, so the nth step can shift. A reopened
+ * answer keeps only its cited passages, under the same numbers, so a step whose passage was not cited shows
+ * its own text. The step text is never parsed.
  */
 export function passageOfStep(turn: Pick<Turn, "steps" | "passages">, step: Step): Passage | null {
   if (step.kind !== "reading") return null;
   const index = readingSteps(turn.steps).indexOf(step);
-  return index >= 0 ? (turn.passages.find((p) => p.number === index + 1) ?? null) : null;
+  const number = step.passage ?? (index >= 0 ? index + 1 : 0);
+  return turn.passages.find((p) => p.number === number) ?? null;
 }
 
 /** The passages read so far, in the order the steps read them, each once. */

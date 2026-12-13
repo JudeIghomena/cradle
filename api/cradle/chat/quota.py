@@ -3,7 +3,9 @@
 A greeting, a help request, a thank you, or a question answered with "which label do you mean?" uses no
 search and no answer call, so it does not count. The chat stream marks such a question's own row as free
 once its reply is stored (metrics.free on the user message, written by the server, never by the browser);
-a question still running, failed or stopped has no mark and counts.
+a question still running, failed or stopped has no mark and counts. Free turns are themselves limited to
+FREE_TURNS_PER_DAY per person per UTC day (deleted conversations included); past that a greeting counts
+like a question.
 """
 
 import uuid
@@ -28,6 +30,28 @@ def counted_question() -> ColumnElement[bool]:
     carries only its counted questions into the tally."""
     counted: ColumnElement[bool] = and_(Message.role == "user", not_(Message.metrics.has_key(FREE_KEY)))
     return counted
+
+
+def free_question() -> ColumnElement[bool]:
+    """A user message marked free: a reply or clarify turn within the day's free allowance."""
+    free: ColumnElement[bool] = and_(Message.role == "user", Message.metrics.has_key(FREE_KEY))
+    return free
+
+
+def free_turns_today(db: Session, user_id: uuid.UUID) -> int:
+    """Free turns since midnight UTC, including ones in conversations deleted since."""
+    midnight = midnight_utc()
+    stored: int = db.execute(
+        select(func.count(Message.id))
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(Conversation.user_id == user_id, free_question(), Message.created_at >= midnight)
+    ).scalar_one()
+    deleted = db.execute(
+        select(DeletedQuestions.free).where(
+            DeletedQuestions.user_id == user_id, DeletedQuestions.day == midnight.date()
+        )
+    ).scalar_one_or_none()
+    return stored + (deleted or 0)
 
 
 def questions_today(db: Session, user_id: uuid.UUID) -> int:

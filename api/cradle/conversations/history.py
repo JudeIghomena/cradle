@@ -17,7 +17,7 @@ from sqlalchemy import CursorResult, and_, delete, exists, func, not_, or_, sele
 from sqlalchemy.dialects.postgresql import JSONB, distinct_on, insert
 from sqlalchemy.orm import Session, aliased
 
-from cradle.chat.quota import counted_question, midnight_utc
+from cradle.chat.quota import counted_question, free_question, midnight_utc
 from cradle.documents.access import searchable
 from cradle.models import Chunk, Conversation, DeletedQuestions, Document, Message, User
 from cradle.retrieval.present import passage_out
@@ -238,15 +238,24 @@ def visible_citations(citations: Any, visible: dict[uuid.UUID, Any]) -> list[Any
 def visible_metrics(db: Session, user: User, metrics: Any) -> Any:
     """Stored metrics for a reopened conversation, minus what names a document the caller can no longer see.
 
-    Steps carry the document they name; clarify options are read again through the visibility rule, so a
-    deleted or unshared document never comes back through history by title.
+    A step carries the document it names (document_id) or, when its wording came from the planner, the
+    documents the planner saw (document_ids); it is dropped when any of them is no longer visible. Clarify
+    options are read again through the visibility rule, so a deleted or unshared document never comes back
+    through history by title. A reading step keeps its passage number; the ids themselves are not returned.
     """
     if not isinstance(metrics, dict) or not ("steps" in metrics or "options" in metrics):
         return metrics
-    ids: set[uuid.UUID] = set()
-    for item in list(metrics.get("steps") or []) + list(metrics.get("options") or []):
-        if isinstance(item, dict) and (doc := _uuid(item.get("document_id"))) is not None:
-            ids.add(doc)
+    steps = [item for item in metrics.get("steps") or [] if isinstance(item, dict)]
+    options = [item for item in metrics.get("options") or [] if isinstance(item, dict)]
+
+    def named(item: dict[str, Any]) -> list[uuid.UUID | None]:
+        many = item.get("document_ids")
+        found = [_uuid(value) for value in many] if isinstance(many, list) else []
+        if item.get("document_id") is not None:
+            found.append(_uuid(item.get("document_id")))
+        return found
+
+    ids = {doc for item in steps + options for doc in named(item) if doc is not None}
     visible = (
         {
             row.id: row
@@ -261,19 +270,23 @@ def visible_metrics(db: Session, user: User, metrics: Any) -> Any:
     )
     out = dict(metrics)
     if isinstance(metrics.get("steps"), list):
-        out["steps"] = [
-            {"kind": item.get("kind"), "text": item.get("text")}
-            for item in metrics["steps"]
-            if isinstance(item, dict)
-            and (item.get("document_id") is None or _uuid(item.get("document_id")) in visible)
-        ]
+        shown = []
+        for item in steps:
+            if not all(doc in visible for doc in named(item)):  # an unreadable id counts as not visible
+                continue
+            step: dict[str, Any] = {"kind": item.get("kind"), "text": item.get("text")}
+            passage = item.get("passage")
+            if isinstance(passage, int) and not isinstance(passage, bool):
+                step["passage"] = passage
+            shown.append(step)
+        out["steps"] = shown
     if isinstance(metrics.get("options"), list):
-        options = []
-        for item in metrics["options"]:
-            row = visible.get(_uuid(item.get("document_id"))) if isinstance(item, dict) else None
+        kept = []
+        for item in options:
+            row = visible.get(_uuid(item.get("document_id")))
             if row is not None:
-                options.append({"document_id": str(row.id), "title": row.title, "page_count": row.page_count})
-        out["options"] = options
+                kept.append({"document_id": str(row.id), "title": row.title, "page_count": row.page_count})
+        out["options"] = kept
     return out
 
 
@@ -362,20 +375,27 @@ def lock_user(db: Session, user: User) -> None:
 
 
 def _keep_todays_questions(db: Session, user: User, where: Any) -> None:
-    """Carry today's questions from the conversations about to be deleted into the daily tally."""
+    """Carry today's questions and free turns from the conversations about to be deleted into the tally."""
     midnight = midnight_utc()
-    count: int = db.execute(
-        select(func.count(Message.id))
+    row = db.execute(
+        select(
+            func.count(Message.id).filter(counted_question()),
+            func.count(Message.id).filter(free_question()),
+        )
         .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(where, Conversation.user_id == user.id, counted_question(), Message.created_at >= midnight)
-    ).scalar_one()
-    if count == 0:
+        .where(where, Conversation.user_id == user.id, Message.created_at >= midnight)
+    ).one()
+    count, free = int(row[0]), int(row[1])
+    if count == 0 and free == 0:
         return
-    upsert = insert(DeletedQuestions).values(user_id=user.id, day=midnight.date(), count=count)
+    upsert = insert(DeletedQuestions).values(user_id=user.id, day=midnight.date(), count=count, free=free)
     db.execute(
         upsert.on_conflict_do_update(
             index_elements=[DeletedQuestions.user_id, DeletedQuestions.day],
-            set_={"count": DeletedQuestions.count + upsert.excluded.count},
+            set_={
+                "count": DeletedQuestions.count + upsert.excluded.count,
+                "free": DeletedQuestions.free + upsert.excluded.free,
+            },
         )
     )
 

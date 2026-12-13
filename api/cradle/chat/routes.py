@@ -8,9 +8,10 @@ the final save), never while a provider is working. Every question and every out
 metrics, including answers cut short by the browser.
 
 Every question is first read by the turn planner (one Sonnet call, alongside moderation): a greeting, a
-help request or a thank you gets a short reply with no search; a question that needs one label picked gets
-"which label do you mean?"; a whole document summary reads the document's main sections; anything else is
-searched and answered as before. Live progress steps are sent only for work that really happens.
+help request or a thank you gets fixed server wording with no search; a question that needs one label
+picked gets "which label do you mean?" (never twice in a row); a whole document summary reads the
+document's main sections; anything else is searched and answered as before. Live progress steps are
+sent only for work that really happens.
 
 Events: stage, step, passages, token, reply, clarify, followups, safety, declined, refusal, error, done.
 Data is always one JSON object.
@@ -49,7 +50,7 @@ from cradle.answer.plan import REPLY_KINDS, Plan, clean_text
 from cradle.answer.pricing import Usage
 from cradle.answer.prompt import NAME_CHARS, first_name
 from cradle.auth.deps import current_user
-from cradle.chat.quota import FREE_KEY, questions_left
+from cradle.chat.quota import FREE_KEY, free_turns_today, questions_left
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db, session_factory
 from cradle.core.logging import log
@@ -86,13 +87,14 @@ READING_STEPS = 3
 SUMMARY_SECTIONS = 12
 SUMMARY_SCAN = 40  # first chunks of top level sections read before the label's own parts are skipped
 STARTER_COUNT = 4
-FALLBACK_REPLIES = {
-    "greeting": "Hi{name}. Ask me anything about your documents and I will answer from them, with the page "
-    "each fact comes from.",
-    "help": "I answer questions from your own documents and show the page each fact comes from. I can also "
-    "summarize a document for you. Try one of these.",
-    "ack": "Glad that helped. Ask another question whenever you like.",
-}
+# Replies to a greeting, a help request and a thank you: fixed wording (approved mockup), never model text.
+GREETING = "Hi{name}, I can answer questions about your {documents} and show the page behind every answer."
+HELP = (
+    "{greeting}Cradle answers questions from your own documents and shows the page behind every fact. It can "
+    "also summarize a whole document for you."
+)
+TRY_THESE = " Try one of these:"
+ACK = "You're welcome{name}. Ask me anything else about your documents."
 # Starter questions for known labels, the same wording as the web library's starters; any other document
 # gets a generic one. Only titles of documents the person may search are used.
 STARTERS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -131,9 +133,11 @@ def _sse(event: str, data: dict[str, Any]) -> bytes:
     return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n".encode()
 
 
-# Outcomes that only follow a question moderation let through (or could not check, see Security.md).
-# A clarify card is stored only after a cleared verdict, so a typed answer ("the warfarin one") still
-# reaches the planner with the question it answers.
+# Assistant outcomes whose turn is carried as context. Each is stored only after moderation let the
+# question through (or could not check, see Security.md). A clarify card is included so a typed answer
+# ("the warfarin one") reaches the planner with the question it answers. A reply (greeting, help, thanks)
+# also follows a cleared verdict but is left out: it is fixed wording nothing later refers to, and it would
+# push a real turn out of the two kept.
 CLEARED = frozenset({"answered", "refused", "clarify"})
 # Outcomes with no search and no answer call: their question does not count toward the daily cap.
 FREE_OUTCOMES = frozenset({"reply", "clarify"})
@@ -252,6 +256,8 @@ class Turn:
     usages: list[Usage] = field(default_factory=list)
     first_name: str = ""  # the only personal data sent to Claude (Security.md)
     user_message_id: uuid.UUID | None = None  # marked free when the reply turns out not to count
+    free_turns: int = 0  # free turns allowed per UTC day (FREE_TURNS_PER_DAY)
+    after_clarify: bool = False  # the conversation's last reply asked "which label do you mean?"
 
 
 @dataclass(frozen=True)
@@ -445,10 +451,12 @@ def chat(
                 .limit(HISTORY_SCAN)
             ).all()
             history = clean_history([(r.role, r.content, r.outcome, r.request_id) for r in reversed(recent)])
+            last_reply = next((r.outcome for r in recent if r.role == "assistant"), None)
         else:
             conversation = Conversation(user_id=user.id, title=question[:TITLE_CHARS])
             db.add(conversation)
             history = []
+            last_reply = None
         db.flush()
         user_message_id = uuid.uuid4()
         db.add(
@@ -474,6 +482,8 @@ def chat(
             release=lambda: in_flight.release(key, ticket),
             first_name=first_name(user.name),
             user_message_id=user_message_id,
+            free_turns=settings.free_turns_per_day,
+            after_clarify=last_reply == "clarify",
         )
         response = AnswerResponse(
             _stream(turn, sessions, embedder, answerer, moderator),
@@ -523,12 +533,12 @@ def searching_text(found: Retrieval, document_count: int, only_title: str | None
     return f"Searching {document_count} documents, {matches}"
 
 
-def reading_steps(passages: list[Passage], focus: str = "") -> list[tuple[str, uuid.UUID]]:
-    """One line per passage the answer reads first (at most three), with where it is."""
+def reading_steps(passages: list[Passage], focus: str = "") -> list[tuple[str, uuid.UUID, int]]:
+    """One line per passage the answer reads first (at most three): where it is, and its passage number."""
     tail = f", {focus}" if focus else ""
     return [
-        (f"Reading {step_section(p)}, page {p.page_start}{tail}", p.document_id)
-        for p in passages[:READING_STEPS]
+        (f"Reading {step_section(p)}, page {p.page_start}{tail}", p.document_id, n)
+        for n, p in enumerate(passages[:READING_STEPS], start=1)
     ]
 
 
@@ -551,11 +561,31 @@ def followup_passages(passages: list[Passage], cited: set[int]) -> list[Passage]
     ]
 
 
-def reply_text(plan: Plan, name: str) -> str:
-    if plan.reply:
-        return plan.reply
+def reply_text(kind: str, name: str, document_count: int, has_starters: bool) -> str:
+    """The fixed reply to a greeting, a help request or a thank you. No model text is ever used."""
     shown = clean_text(name, NAME_CHARS) or ""  # an account name is not trusted to follow the writing rules
-    return FALLBACK_REPLIES[plan.kind].format(name=f" {shown}" if shown else "")
+    if kind == "ack":
+        return ACK.format(name=f", {shown}" if shown else "")
+    if kind == "help":
+        text = HELP.format(greeting=f"Hi {shown}, " if shown else "")
+    else:
+        documents = "documents" if document_count == 0 else _count(document_count, "document")
+        text = GREETING.format(name=f" {shown}" if shown else "", documents=documents)
+    return text + TRY_THESE if has_starters else text
+
+
+def _count(n: int, noun: str) -> str:
+    return f"1 {noun}" if n == 1 else f"{n} {noun}s"
+
+
+def clarify_options(scope: DocScope, ranked: tuple[int, ...]) -> list[ScopeDocument]:
+    """Up to six documents for "which label do you mean?": the planner's best fits first, then by title.
+
+    Only documents in scope (the person may search them) are offered; with more than six, not all are.
+    """
+    picked = [scope.documents[n] for n in ranked if n < len(scope.documents)]
+    picked += [d for d in scope.documents if d not in picked]
+    return picked[:CLARIFY_OPTIONS]
 
 
 def _stream(
@@ -574,14 +604,31 @@ def _stream(
     answer_usage: list[Usage] = []  # at most one: the answer call, whole or partial
     steps: list[dict[str, Any]] = []
 
-    def step(kind: str, text: str, document_id: uuid.UUID | None = None) -> bytes:
-        """A live progress line. Each new one means the one before is done; done or error ends the last."""
+    def step(
+        kind: str,
+        text: str,
+        document_id: uuid.UUID | None = None,
+        *,
+        document_ids: list[uuid.UUID] | None = None,
+        passage: int | None = None,
+    ) -> bytes:
+        """A live progress line. Each new one means the one before is done; done or error ends the last.
+
+        document_id is the document the line names; document_ids, for a line using a planner phrase, are the
+        documents whose titles the planner saw (the phrase could name any of them). On reopen the step is
+        dropped once any of them is no longer visible. passage is the reading step's passage number.
+        """
         stored: dict[str, Any] = {"kind": kind, "text": text}
         if document_id is not None:
-            stored["document_id"] = str(document_id)  # dropped on reopen once the document is not visible
+            stored["document_id"] = str(document_id)
+        if document_ids:
+            stored["document_ids"] = [str(d) for d in document_ids]
+        event: dict[str, Any] = {"id": len(steps) + 1, "kind": kind, "text": text}
+        if passage is not None:
+            stored["passage"] = event["passage"] = passage
         steps.append(stored)
         record["extra"]["steps"] = steps
-        return _sse("step", {"id": len(steps), "kind": kind, "text": text})
+        return _sse("step", event)
 
     def count_answer_usage() -> None:
         """Bill the tokens of an answer that failed or was stopped (the final message never came)."""
@@ -608,6 +655,8 @@ def _stream(
             **totals,
             **record["extra"],
         }
+        # Lock and count before the reply row is added: the user row first, as chat and delete take it.
+        free = record["outcome"] in FREE_OUTCOMES and turn.user_message_id is not None and free_left(db)
         message = Message(
             conversation_id=turn.conversation_id,
             role="assistant",
@@ -618,7 +667,7 @@ def _stream(
             request_id=turn.request_id,
         )
         db.add(message)
-        if record["outcome"] in FREE_OUTCOMES and turn.user_message_id is not None:
+        if free:
             # No search and no answer call: the question does not count toward the daily cap. Written in
             # the same transaction as the reply, on this turn's own question row only.
             db.execute(
@@ -631,8 +680,18 @@ def _stream(
                 .values(metrics={FREE_KEY: True})
             )
         db.commit()
-        record["metrics"] = metrics
+        # The browser gets steps as {kind, text, passage?}; the document ids stay in the stored metrics.
+        shown_steps = [
+            {key: item[key] for key in ("kind", "text", "passage") if key in item} for item in steps
+        ]
+        record["metrics"] = {**metrics, "steps": shown_steps} if "steps" in metrics else metrics
         return message.id
+
+    def free_left(db: Session) -> bool:
+        """Whether today's free turns are not used up. The user row lock (the one chat takes before the cap
+        count) keeps two answers streaming at once from both taking the last free turn."""
+        db.execute(select(User.id).where(User.id == turn.user.id).with_for_update())
+        return free_turns_today(db, turn.user.id) < turn.free_turns
 
     def search(query: str, document_ids: list[uuid.UUID] | None) -> tuple[Retrieval, int]:
         nonlocal retrieval_ms
@@ -706,8 +765,12 @@ def _stream(
     def ask(plan: Plan, scope: DocScope, target: ScopeDocument | None) -> Generator[bytes]:
         """A question: search (narrowed to the document the planner named when none were picked), answer."""
         nonlocal first_output, passages_count
+        seen = [d.id for d in scope.documents]  # the titles the planner saw, any of which a phrase may name
         looking = plan.phrases.get("looking")
-        yield step("looking", f"Looking for {looking}" if looking else "Understanding your question")
+        if looking:
+            yield step("looking", f"Looking for {looking}", document_ids=seen)
+        else:
+            yield step("looking", "Understanding your question")
         narrowed = target is not None and turn.document_ids is None
         document_ids = [target.id] if narrowed and target is not None else turn.document_ids
         yield _sse("stage", {"stage": "searching"})
@@ -741,11 +804,15 @@ def _stream(
                 "searched": searched(found, document_count),
             },
         )
-        for text, document_id in reading_steps(found.passages, plan.phrases.get("focus", "")):
-            yield step("reading", text, document_id)
+        focus = plan.phrases.get("focus", "")
+        for text, document_id, number in reading_steps(found.passages, focus):
+            yield step("reading", text, document_id, document_ids=seen if focus else None, passage=number)
         if weighs(found.passages):
             weighing = plan.phrases.get("weighing")
-            yield step("weighing", f"Weighing {weighing}" if weighing else "Weighing what the sections say")
+            if weighing:
+                yield step("weighing", f"Weighing {weighing}", document_ids=seen)
+            else:
+                yield step("weighing", "Weighing what the sections say")
         yield _sse("stage", {"stage": "reading"})
         yield step("writing", "Writing the answer")
         yield from answer_tokens(stream, found.passages, searched(found, document_count))
@@ -753,15 +820,15 @@ def _stream(
     def summarize(plan: Plan, scope: DocScope, doc: ScopeDocument) -> Generator[bytes]:
         """A whole document summary from the opening passage of each main section. Counts as one question."""
         nonlocal passages_count, retrieval_ms
-        pages = f", {doc.page_count} pages" if doc.page_count else ""
-        yield step("looking", f"Planning a summary of {doc.title}{pages}", doc.id)
         started = time.monotonic()
         with sessions() as db:
             sections = summary_sections(db, turn.user, doc.id)
         retrieval_ms = int((time.monotonic() - started) * 1000)
-        if not sections:  # nothing readable: search the request like any question
+        if not sections:  # nothing readable: search the request like any question, with no summary step
             yield from ask(plan, scope, doc)
             return
+        pages = f", {doc.page_count} pages" if doc.page_count else ""
+        yield step("looking", f"Planning a summary of {doc.title}{pages}", doc.id)
         passages_count = len(sections)
         searched_data = {"documents": 1, "keyword": 0, "meaning": 0}
         yield _sse(
@@ -771,20 +838,20 @@ def _stream(
                 "searched": searched_data,
             },
         )
-        for p in sections:
-            yield step("reading", f"Reading {step_section(p)}, page {p.page_start}", p.document_id)
+        for n, p in enumerate(sections, start=1):
+            yield step("reading", f"Reading {step_section(p)}, page {p.page_start}", p.document_id, passage=n)
         yield step("summarizing", "Pulling the key points together")
         yield _sse("stage", {"stage": "reading"})
         yield step("writing", "Writing the summary")
         stream = answerer.summarize(turn.question, sections, turn.history, turn.first_name)
         yield from answer_tokens(stream, sections, searched_data)
 
-    def clarify(scope: DocScope) -> bytes:
+    def clarify(scope: DocScope, plan: Plan) -> bytes:
         nonlocal first_output
         first_output = time.monotonic()
         options = [
             {"document_id": str(d.id), "title": d.title, "page_count": d.page_count}
-            for d in scope.documents[:CLARIFY_OPTIONS]
+            for d in clarify_options(scope, plan.ranked_documents)
         ]
         record.update(outcome="clarify", content=CLARIFY_TEXT)
         record["extra"]["options"] = options
@@ -800,12 +867,16 @@ def _stream(
                 with sessions() as db:
                     scope = load_scope(db, turn)
                 plan, plan_usage = answerer.plan_turn(
-                    turn.history, turn.question, turn.first_name, [d.title for d in scope.documents]
+                    turn.history, turn.question, [d.title for d in scope.documents]
                 )
             except Exception:
                 safety.cancel()
                 raise
-            # Nothing the model wrote and no document title is sent before the safety verdict.
+            # The question, the recent history and the document titles reach the planner (Sonnet) in
+            # parallel with moderation, so a question moderation later flags has still been read by the
+            # planner. Nothing the planner wrote and no document title reaches the browser before the
+            # verdict, and nothing it wrote is used at all on a flagged turn except the search query that
+            # finds sections for the decline card.
             verdict = safety.result()
         if plan_usage is not None:
             turn.usages.append(plan_usage)
@@ -839,28 +910,24 @@ def _stream(
             record["extra"]["kind"] = plan.kind
             index = plan.target_document
             target = scope.documents[index] if index is not None and index < len(scope.documents) else None
+            # Never two clarify cards in a row: after one, an unclear answer is searched across documents.
+            may_clarify = scope.count > 1 and not turn.after_clarify
             if plan.kind in REPLY_KINDS:
                 first_output = time.monotonic()
-                text = reply_text(plan, turn.first_name)
+                offered = starters(scope.documents) if plan.kind != "ack" else []
+                text = reply_text(plan.kind, turn.first_name, scope.count, bool(offered))
                 record.update(outcome="reply", content=text)
-                yield _sse(
-                    "reply",
-                    {
-                        "kind": plan.kind,
-                        "text": text,
-                        "suggestions": starters(scope.documents) if plan.kind != "ack" else [],
-                    },
-                )
+                yield _sse("reply", {"kind": plan.kind, "text": text, "suggestions": offered})
             elif plan.kind == "summary":
                 doc = target or (scope.documents[0] if scope.count == 1 and scope.documents else None)
                 if doc is not None:
                     yield from summarize(plan, scope, doc)
-                elif scope.count > 1:
-                    yield clarify(scope)
+                elif may_clarify:
+                    yield clarify(scope, plan)
                 else:
                     yield from ask(plan, scope, None)
-            elif plan.needs_document and target is None and scope.count > 1:
-                yield clarify(scope)
+            elif plan.needs_document and target is None and may_clarify:
+                yield clarify(scope, plan)
             else:
                 yield from ask(plan, scope, target)
         with sessions() as db:

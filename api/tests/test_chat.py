@@ -129,7 +129,12 @@ def test_an_answer_streams_every_event_in_order_and_is_stored_with_metrics(rig, 
     assert (question.role, question.content) == ("user", QUESTION)
     assert answer.role == "assistant" and str(answer.id) == done["message_id"]
     assert answer.outcome == "answered" and answer.content == text
-    assert answer.citations == done["citations"] and answer.metrics == metrics
+    assert answer.citations == done["citations"]
+    # The done event shows steps without the document ids the stored copy keeps for reopening.
+    shown = [
+        {k: v for k, v in s.items() if k in ("kind", "text", "passage")} for s in answer.metrics["steps"]
+    ]
+    assert {**answer.metrics, "steps": shown} == metrics
     assert answer.request_id and answer.request_id == question.request_id
     conversation = db.get(Conversation, uuid.UUID(done["conversation_id"]))
     assert conversation.user_id == ana[0].id and conversation.title == QUESTION

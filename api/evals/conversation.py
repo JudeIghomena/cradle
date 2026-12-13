@@ -45,7 +45,7 @@ def main() -> int:
         return 2
     passed = 0
     for case in CASES:
-        plan, usage = answerer.plan_turn(list(case.history), case.message, "Ana", case.titles)
+        plan, usage = answerer.plan_turn(list(case.history), case.message, case.titles)
         if usage is None:
             print(f"CALL FAILED  {case.message!r}: the planner call raised (see the log), fallback plan used")
             continue
@@ -54,7 +54,8 @@ def main() -> int:
         passed += ok
         cost = usage.cost_usd(answerer.rewrite_model) if usage else 0.0
         print(f"{'PASS' if ok else 'FAIL'}  {case.message!r}: kind={plan.kind} needs={plan.needs_document}")
-        print(f"      reply={plan.reply!r} query={plan.query!r} phrases={plan.phrases} cost=${cost:.5f}")
+        print(f"      ranked={plan.ranked_documents} query={plan.query!r} phrases={plan.phrases}")
+        print(f"      cost=${cost:.5f}")
     print(f"{passed}/{len(CASES)} cases passed")
     return 0 if passed == len(CASES) else 1
 

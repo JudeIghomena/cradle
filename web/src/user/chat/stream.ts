@@ -56,7 +56,9 @@ export function stepOf(raw: unknown): Step | null {
   if (!obj(raw)) return null;
   const kind = STEP_KINDS.find((k) => k === raw.kind);
   const text = str(raw.text).trim();
-  return kind && text ? { kind, text } : null;
+  if (!kind || !text) return null;
+  const passage = raw.passage;
+  return kind === "reading" && typeof passage === "number" && Number.isInteger(passage) && passage > 0 ? { kind, text, passage } : { kind, text };
 }
 
 export function stepsOf(raw: unknown): Step[] {

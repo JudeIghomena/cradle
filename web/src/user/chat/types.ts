@@ -30,7 +30,8 @@ export type Citation = { number: number };
 /** The live steps of an answer (PR 7b contract section 3). Each new step means the previous one is done. */
 export const STEP_KINDS = ["looking", "searching", "reading", "weighing", "writing", "summarizing"] as const;
 export type StepKind = (typeof STEP_KINDS)[number];
-export type Step = { kind: StepKind; text: string };
+/** passage: on a reading step, the number of the passage it reads (in the passages event). */
+export type Step = { kind: StepKind; text: string; passage?: number };
 
 /** A starter question on a greeting or help reply. */
 export type ReplySuggestion = { label: string; question: string };

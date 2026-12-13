@@ -342,6 +342,42 @@ describe("reopened conversations", () => {
     expect(rows[6]!.textContent).toBe("Writing the answer3.4 s, 0 tokens, $0.000");
   });
 
+  it("picks a reading step's passage by its number when a middle step was dropped on reopen", () => {
+    const shared = PASSAGES.map((p, i) => ({ ...p, message_id: "m1", chunk_id: `k${i + 1}`, number: i === 0 ? 1 : 3 }));
+    const [turn] = turnsFrom(
+      [
+        { role: "user", content: "Vitamin K?" },
+        {
+          id: "m1",
+          role: "assistant",
+          content: "Title\n\nKeep it steady.[1] Target 2.0 to 3.0.[3]",
+          outcome: "answered",
+          citations: [{ number: 1 }, { number: 3 }],
+          // The step reading passage 2 (a document no longer visible) was removed by the server.
+          metrics: {
+            steps: [
+              { kind: "reading", text: "Reading 7.1 Drug and food interactions, page 18", passage: 1 },
+              { kind: "reading", text: "Reading 2.2 Target INR ranges, page 4", passage: 3 },
+              { kind: "writing", text: "Writing the answer" },
+            ],
+          },
+        },
+      ],
+      shared,
+    );
+    expect(turn!.steps[1]).toEqual({ kind: "reading", text: "Reading 2.2 Target INR ranges, page 4", passage: 3 });
+    render(<WorkPanel turn={{ ...turn!, id: 9 }} docs={DOCS} selected={null} onSelect={() => {}} onHide={() => {}} collapsed={false} />);
+    const rows = [...panel().querySelectorAll(".steps li")].map((r) => r.textContent);
+    expect(rows[2]).toBe("Reading 2.2 Target INR rangesCoumadin (warfarin), page 4");
+  });
+
+  it("uses the passage a live step names, and ignores it on other kinds", () => {
+    let turn = blank({ passages: PASSAGES.map((p) => ({ ...p, document_id: "d2" })) });
+    turn = applyEvent(turn, { event: "step", data: { kind: "reading", text: "Reading 2.2", passage: 2 } });
+    turn = applyEvent(turn, { event: "step", data: { kind: "writing", text: "Writing the answer", passage: 1 } });
+    expect(turn.steps).toEqual([{ kind: "reading", text: "Reading 2.2", passage: 2 }, { kind: "writing", text: "Writing the answer" }]);
+  });
+
   it("renders the reply and clarify cards, and a clarify option still asks", () => {
     const onAsk = vi.fn();
     const props = { docs: DOCS, selected: null, onSelect: () => {}, onAsk, busy: false, onRetry: () => {}, onFollowUp: () => {} };

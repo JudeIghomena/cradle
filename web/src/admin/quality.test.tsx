@@ -280,6 +280,16 @@ describe("answer quality", () => {
     expect(runButton().classList.contains("run-eval")).toBe(true);
   });
 
+  it("lets the Evaluation runs heading text span the width of its panel", async () => {
+    const css = readFileSync(resolve(__dirname, "pages/quality.css"), "utf8");
+    expect(css).toMatch(/\.runs-head\s*\{[^}]*flex:\s*1 1 auto/);
+    quality = { ...QUALITY, can_run: { ok: false, reason: "Set EVAL_JUDGE_MODEL on Railway to run evaluations." } };
+    api();
+    render(<App />);
+    await screen.findByText("Dec 11, 09:00");
+    expect(screen.getByTestId("run-blocked").parentElement?.classList.contains("runs-head")).toBe(true);
+  });
+
   it("shows why Run evaluation is disabled as visible text, readable on phones", async () => {
     const reason = "Set EVAL_JUDGE_MODEL and its prices on Railway to run evaluations.";
     quality = { ...QUALITY, can_run: { ok: false, reason, code: "quality_judge_prices_unset" } };

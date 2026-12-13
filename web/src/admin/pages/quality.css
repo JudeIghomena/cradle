@@ -68,3 +68,6 @@
 .run-eval:disabled { opacity: 0.35; cursor: default; }
 .run-eval:disabled:hover { background: var(--olive-600); }
 .run-eval:disabled:active { transform: none; }
+
+/* The Evaluation runs heading text uses the full width of its panel instead of wrapping at its own width. */
+:where(.page-netops-quality) .runs-head { flex: 1 1 auto; min-width: 0; }

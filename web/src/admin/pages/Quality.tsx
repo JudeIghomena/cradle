@@ -165,7 +165,7 @@ function Body({ data }: { data: Data }) {
 
       <section className="card panel" style={{ marginBottom: 12 }}>
         <div className="panel-head">
-          <div>
+          <div className="runs-head">
             <h2 className="h3">Evaluation runs</h2>
             <p className="small">
               {count !== null ? `${fmt(count)} questions with known answers` : "Questions with known answers"}, scored by an independent judge model

@@ -100,3 +100,34 @@ export function initialsOf(name: string, email: string): string {
   const letters = words.length > 1 ? words[0]![0]! + words[words.length - 1]![0]! : (words[0] ?? email).slice(0, 2);
   return letters.toUpperCase();
 }
+
+/** "6.2 GB", "340 MB". */
+export function storage(bytes: number): string {
+  const gb = bytes / 1024 ** 3;
+  if (gb >= 1) return `${gb.toFixed(1).replace(/\.0$/, "")} GB`;
+  const mb = bytes / 1024 ** 2;
+  return mb >= 1 ? `${Math.round(mb)} MB` : `${Math.max(0, Math.round(bytes / 1024))} KB`;
+}
+
+/** "4 minutes", "40 seconds", "1 minute". */
+export function duration(secs: number): string {
+  if (secs < 60) {
+    const s = Math.max(1, Math.round(secs));
+    return s === 1 ? "1 second" : `${s} seconds`;
+  }
+  const m = Math.round(secs / 60);
+  if (m < 60) return m === 1 ? "1 minute" : `${m} minutes`;
+  const h = Math.round(m / 6) / 10;
+  return h === 1 ? "1 hour" : `${h} hours`;
+}
+
+/** "Claude Sonnet 5.5" from "claude-sonnet-5-5", "Claude Haiku 5" from "claude-haiku-5"; any other id as given. */
+export function modelName(id: string): string {
+  const m = /^claude-([a-z]+)-(\d+)(?:-(\d+))?$/.exec(id.trim());
+  if (!m) return id;
+  const family = m[1]!.charAt(0).toUpperCase() + m[1]!.slice(1);
+  return `Claude ${family} ${m[3] !== undefined ? `${m[2]}.${m[3]}` : m[2]}`;
+}
+
+/** "Voyage" for any voyage-* embedding model, as the mockup names it; any other id as given. */
+export const embedderName = (model: string) => (/^voyage-/i.test(model.trim()) ? "Voyage" : model);

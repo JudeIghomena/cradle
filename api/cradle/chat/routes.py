@@ -55,6 +55,7 @@ from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db, session_factory
 from cradle.core.logging import log
 from cradle.documents.access import searchable
+from cradle.embeddings import live
 from cradle.embeddings.client import Embedder, get_embedder
 from cradle.guardrails import moderation
 from cradle.models import Chunk, Conversation, Document, Message, User
@@ -502,7 +503,7 @@ def _search(
     turn: Turn, db: Session, embedder: Embedder, query: str, document_ids: list[uuid.UUID] | None
 ) -> tuple[Retrieval, int]:
     """Passages for the question, and how many documents were searched (shown on passages and refusals)."""
-    vector = embedder.embed_query(query)
+    vector = live.query_embedder(db, embedder).embed_query(query)  # the model the stored passages use
     found = retrieve(
         db,
         turn.user,
@@ -652,6 +653,7 @@ def _stream(
             "ttft_ms": int((first_output - turn.started) * 1000) if first_output else None,
             "retrieval_ms": retrieval_ms,
             "passages": passages_count,
+            "answer_model": answerer.answer_model,
             **totals,
             **record["extra"],
         }
@@ -699,6 +701,7 @@ def _stream(
         with sessions() as db:  # closed before any answer call starts
             found, count = _search(turn, db, embedder, query, document_ids)
         retrieval_ms = int((time.monotonic() - started) * 1000)
+        record["extra"]["documents_searched"] = count
         return found, count
 
     def answer_tokens(
@@ -857,12 +860,20 @@ def _stream(
         record["extra"]["options"] = options
         return _sse("clarify", {"text": CLARIFY_TEXT, "options": options})
 
+    def timed_check() -> moderation.Verdict:
+        """Moderation, timed inside the worker thread so the planner running alongside is not counted."""
+        started = time.monotonic()
+        try:
+            return moderation.check(moderator, turn.question)
+        finally:
+            record["extra"]["safety_ms"] = int((time.monotonic() - started) * 1000)
+
     saved = False
     try:
         # The conversation id comes first, so a new chat is never lost even if the stream fails.
         yield _sse("stage", {"stage": "checking", "conversation_id": str(turn.conversation_id)})
         with ThreadPoolExecutor(max_workers=1) as pool:
-            safety = pool.submit(moderation.check, moderator, turn.question)
+            safety = pool.submit(timed_check)
             try:
                 with sessions() as db:
                     scope = load_scope(db, turn)

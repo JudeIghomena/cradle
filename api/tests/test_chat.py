@@ -938,3 +938,12 @@ def test_a_long_uncited_answer_is_cut_to_a_short_refusal_body():
     body = routes.refusal_card_body("word " * 400)
     assert len(body) <= routes.REFUSAL_BODY_CHARS + 3 and body.endswith("word...")
     assert routes.refusal_card_body("  Short sentence.  ") == "Short sentence."
+
+
+def test_new_answers_store_safety_time_answer_model_and_documents_searched(rig, ana, db):
+    """PR 10: the netops question detail reads these (older rows show null)."""
+    done = events(rig.ask(ana[1]))[-1][1]
+    _, answer = stored(db, done["conversation_id"])
+    assert isinstance(answer.metrics["safety_ms"], int) and answer.metrics["safety_ms"] >= 0
+    assert answer.metrics["answer_model"] == "claude-opus-5-5"
+    assert answer.metrics["documents_searched"] >= 1

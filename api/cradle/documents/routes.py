@@ -205,7 +205,12 @@ def _store_document(
     visibility: str,
     db: Session,
     store: ObjectStore,
+    *,
+    title: str | None = None,
+    source: tuple[str, str, str] | None = None,
 ) -> Document:
+    """source: (kind, ref, version) of a shared label fetched from elsewhere, such as a DailyMed set id.
+    A second shared document with the same source fails the unique index and raises IntegrityError."""
     filename, checked = upload
     key = new_key()
     try:
@@ -217,13 +222,16 @@ def _store_document(
     doc = Document(
         owner_id=owner.id,
         visibility=visibility,
-        title=title_from(filename),
+        title=title or title_from(filename),
         filename=filename,
         r2_key=key,
         mime_type=checked.mime_type,
         size_bytes=len(data),
         page_count=checked.page_count,
         status="uploaded",
+        source_kind=source[0] if source else None,
+        source_ref=source[1] if source else None,
+        source_version=source[2] if source else None,
     )
     try:
         db.add(doc)
@@ -235,7 +243,8 @@ def _store_document(
                 actor_id=owner.id,
                 target_type="document",
                 target_id=str(doc.id),
-                details={"filename": filename},
+                details={"filename": filename, "title": doc.title}
+                | ({"source": source[0], "set_id": source[1], "version": source[2]} if source else {}),
             )
         db.commit()
     except Exception:
@@ -463,6 +472,6 @@ def delete_shared_document(
         actor_id=admin.id,
         target_type="document",
         target_id=str(doc.id),
-        details={"filename": doc.filename},
+        details={"filename": doc.filename, "title": doc.title},
     )
     _delete(doc, db, store)

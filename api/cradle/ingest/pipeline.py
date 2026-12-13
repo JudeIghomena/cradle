@@ -12,10 +12,10 @@ import uuid
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import Depends
-from sqlalchemy import delete
+from sqlalchemy import ColumnElement, delete, func, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
@@ -23,6 +23,7 @@ from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 from cradle.core.config import get_settings
 from cradle.core.db import session_factory
 from cradle.core.logging import log
+from cradle.embeddings import live
 from cradle.embeddings.client import Embedder, EmbeddingError, get_embedder, passage_text
 from cradle.ingest.chunk import ChunkDraft, chunk_document
 from cradle.ingest.parse import lines_for
@@ -34,6 +35,10 @@ TOO_LONG = "This document is too long to search ({limit} passages at most). Spli
 NOT_SET_UP = "Processing is not set up yet. Delete the file and add it again later."
 EMBED_FAILED = "The search index could not be built. Delete the file and add it again."
 FAILED = "This file could not be processed. Delete it and add it again."
+RESTARTED = "Reading stopped when the server restarted. Reprocess to try again."
+# A document still uploaded or processing this long after reading started (or, if it never started, after
+# it was added) was left behind by a restart: in process tasks do not survive one.
+STALE_AFTER = timedelta(minutes=15)
 # Passages per embedding call from the pipeline. Small enough that a label reports progress several times;
 # the embedder still splits further by its provider's own limits.
 EMBED_BATCH = 16
@@ -47,6 +52,33 @@ def section_count(drafts: Sequence[ChunkDraft]) -> int:
     """Distinct headed sections, as stored on the chunks (heading capped at 300). Migration 0006 backfills
     ready documents with the same count in SQL."""
     return len({(d.section, d.heading[:300]) for d in drafts if d.heading})
+
+
+def stale(now: datetime) -> ColumnElement[bool]:
+    """Uploaded or processing, and reading started (or, never started, the file was added) STALE_AFTER ago."""
+    started = func.coalesce(Document.processing_started_at, Document.created_at)
+    left: ColumnElement[bool] = Document.status.in_(("uploaded", "processing")) & (
+        started < now - STALE_AFTER
+    )
+    return left
+
+
+def is_stale(doc: Document, now: datetime) -> bool:
+    started = doc.processing_started_at or doc.created_at
+    return doc.status in ("uploaded", "processing") and started is not None and started < now - STALE_AFTER
+
+
+def fail_stale(db: Session, now: datetime | None = None) -> int:
+    """At startup: every document (shared or a person's) a restart left mid reading is marked failed, so its
+    library shows the failure and it can be reprocessed or added again. Returns how many."""
+    result = db.execute(
+        update(Document)
+        .where(stale(now or _utcnow()))
+        .values(status="failed", error=RESTARTED, pages_done=None)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return int(getattr(result, "rowcount", 0) or 0)
 
 
 class _Refused(Exception):
@@ -68,7 +100,9 @@ class Ingestor:
             if doc is None:  # deleted before the job started
                 return
             doc.status, doc.error = "processing", None
-            doc.pages_done, doc.processing_started_at, doc.section_count = None, None, None
+            # processing_started_at marks when reading started (the stale rule, wall clock) until parsing
+            # finishes, when it is set again from self.now() for the estimate.
+            doc.pages_done, doc.processing_started_at, doc.section_count = None, _utcnow(), None
             db.commit()
             try:
                 count = self._index(db, doc)
@@ -94,20 +128,43 @@ class Ingestor:
         limit = get_settings().chunks_per_document
         if len(drafts) > limit:  # bounds the paid embedding calls and storage one upload can cause
             raise _Refused(TOO_LONG.format(limit=limit))
+        # Embed with the model the stored passages use (embeddings/live.py), and, while a rebuild runs,
+        # also with the model it builds, so the new passages are ready on both sides of the swap.
+        seen = live.state(db)
+        embedder = live.resolve(seen.live_model, self.embedder)
+        building = seen.building_model
+        next_embedder = (
+            live.resolve(building, self.embedder) if building and building != embedder.model else None
+        )
         # Parsed. The estimate is timed from here, so download and parsing never inflate it; seconds_left
         # stays unknown until the first batch is embedded.
         doc.pages_done, doc.processing_started_at = 0, self.now()
         db.commit()
-        vectors: list[list[float]] = []
+        texts = [passage_text(d.section, d.heading, d.text) for d in drafts]
+        vectors: dict[str, list[list[float]]] = {embedder.model: []}
+        if next_embedder is not None:
+            vectors[next_embedder.model] = []
         reached = 0
         for start in range(0, len(drafts), EMBED_BATCH):
-            group = drafts[start : start + EMBED_BATCH]
-            vectors.extend(
-                self.embedder.embed_documents([passage_text(d.section, d.heading, d.text) for d in group])
-            )
-            reached = max(reached, *(d.page_end for d in group))
+            group = texts[start : start + EMBED_BATCH]
+            vectors[embedder.model].extend(embedder.embed_documents(group))
+            if next_embedder is not None:
+                vectors[next_embedder.model].extend(next_embedder.embed_documents(group))
+            reached = max(reached, *(d.page_end for d in drafts[start : start + EMBED_BATCH]))
             doc.pages_done = self._pages_done(doc, reached, last=start + EMBED_BATCH >= len(drafts))
             db.commit()
+        # The index_state row lock orders this insert against a rebuild's swap, which takes the same row
+        # FOR UPDATE: the state is read again here, so a swap that finished meanwhile is honoured. The first
+        # ingest on an empty index records its model, so it takes the row for update.
+        state = live.state(db, lock="update" if seen.live_model is None else "share")
+        model = state.live_model or embedder.model
+        if model not in vectors:  # the live model changed since embedding and is not one we have
+            vectors[model] = live.resolve(model, self.embedder).embed_documents(texts)
+        if state.live_model is None:
+            state.live_model = model
+        nexts: list[list[float]] | list[None] = vectors.get(state.building_model or "") or [None] * len(
+            drafts
+        )
         db.execute(delete(Chunk).where(Chunk.document_id == doc.id))  # a rerun replaces, never duplicates
         db.add_all(
             Chunk(
@@ -120,10 +177,11 @@ class Ingestor:
                 text=d.text,
                 token_count=d.token_count,
                 embedding=vector,
+                embedding_next=following,
             )
-            for d, vector in zip(drafts, vectors, strict=True)
+            for d, vector, following in zip(drafts, vectors[model], nexts, strict=True)
         )
-        doc.status, doc.embed_model, doc.section_count = "ready", self.embedder.model, section_count(drafts)
+        doc.status, doc.embed_model, doc.section_count = "ready", model, section_count(drafts)
         db.commit()
         return len(drafts)
 

@@ -126,11 +126,18 @@ class OpenAIEmbedder(_HttpEmbedder):
 
 @lru_cache
 def get_embedder() -> Embedder | None:
-    """The production embedder, or None until VOYAGE_API_KEY is set."""
+    """The production embedder for EMBED_MODEL, or None until VOYAGE_API_KEY is set."""
+    return embedder_for_model(get_settings().embed_model)
+
+
+@lru_cache
+def embedder_for_model(model: str) -> Embedder | None:
+    """A Voyage embedder for a given model: the live index model can differ from EMBED_MODEL until a
+    rebuild swaps it (embeddings/live.py). None until VOYAGE_API_KEY is set."""
     settings = get_settings()
     if settings.voyage_api_key is None:
         return None
-    return VoyageEmbedder(settings.voyage_api_key.get_secret_value(), settings.embed_model)
+    return VoyageEmbedder(settings.voyage_api_key.get_secret_value(), model)
 
 
 def passage_text(section: str | None, heading: str | None, text: str) -> str:

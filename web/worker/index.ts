@@ -7,6 +7,7 @@
 import {
   apiAllowed,
   bodyTooLarge,
+  cityHeader,
   INTERNAL_HEADERS,
   NOT_FORWARDED,
   publicLocation,
@@ -44,6 +45,10 @@ async function proxy(request: Request, url: URL, env: Env, requestId: string): P
   headers.set("X-Cradle-Host", url.host);
   headers.set("X-Cradle-Client-IP", request.headers.get("CF-Connecting-IP") ?? "unknown");
   headers.set("X-Request-Id", requestId);
+  // The visitor's city for the audit log. Any client value was dropped above (NOT_FORWARDED); this is set
+  // only from Cloudflare's own request.cf, percent encoded so any city name is a safe header value.
+  const city = cityHeader(request);
+  if (city !== null) headers.set("X-Cradle-City", city);
 
   const target = new URL(url.pathname + url.search, env.API_ORIGIN);
   let response: Response;

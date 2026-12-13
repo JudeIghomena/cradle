@@ -1,6 +1,6 @@
 // Pieces the netops pages share: the pager, the segmented period switch, dialogs, status and outcome
 // pills and the load error card. Each renders the mockups' markup so the approved CSS applies unchanged.
-import { type ReactNode, type RefObject, useLayoutEffect, useRef } from "react";
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef, useState } from "react";
 import "../shared/styles/states.css";
 import { Icon } from "../shared/ui/primitives";
 import type { Outcome, Status } from "./api";
@@ -184,3 +184,90 @@ export function LoadError({ what, onRetry }: { what: string; onRetry: () => void
 /** Cover colours for page drawings, in the mockups' order (default olive first). */
 export const TONES = ["var(--olive-700)", "#3E5A6B", "#7A4E2D", "#5B4A78", "#8A8F7E"];
 export const toneAt = (i: number) => TONES[i % TONES.length];
+
+export type MenuItem = { label: string; icon: string; onSelect: () => void; risk?: boolean };
+
+/**
+ * A row's "More actions" button and its small menu. No mockup draws this menu, so it reuses the approved
+ * account card (.account, .account-item; account.css loads with the Shell). Opened from state, placed under the button, closed by Escape, a
+ * click outside or a choice. Clicks never reach the row behind it.
+ */
+export function RowMenu({ label, items }: { label: string; items: MenuItem[] }) {
+  const [open, setOpen] = useState(false);
+  const [at, setAt] = useState<{ top: number; right: number }>({ top: 0, right: 0 });
+  const button = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      const t = e.target as Node;
+      if (!menu.current?.contains(t) && !button.current?.contains(t)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setOpen(false);
+        button.current?.focus();
+      }
+    };
+    const onScroll = () => setOpen(false);
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    window.addEventListener("resize", onScroll);
+    menu.current?.querySelector<HTMLButtonElement>("button")?.focus();
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [open]);
+  const toggle = () => {
+    const r = button.current?.getBoundingClientRect();
+    if (r) setAt({ top: r.bottom + 6, right: Math.max(8, window.innerWidth - r.right) });
+    setOpen((o) => !o);
+  };
+  return (
+    <>
+      <button
+        className="btn btn-ghost btn-icon btn-sm"
+        type="button"
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        ref={button}
+        onClick={(e) => {
+          e.stopPropagation();
+          toggle();
+        }}
+      >
+        <Icon name="more-horizontal" size={16} />
+      </button>
+      {open && (
+        <div
+          className="account"
+          role="menu"
+          aria-label={label}
+          ref={menu}
+          style={{ position: "fixed", top: at.top, right: at.right, width: 200, zIndex: 20 }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          {items.map((item) => (
+            <button
+              key={item.label}
+              className="account-item"
+              type="button"
+              role="menuitem"
+              style={item.risk ? { color: "var(--risk)" } : undefined}
+              onClick={() => {
+                setOpen(false);
+                item.onSelect();
+              }}
+            >
+              <Icon name={item.icon} size={16} />
+              {item.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </>
+  );
+}

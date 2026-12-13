@@ -780,7 +780,9 @@ def test_recent_questions_hide_safety_responses(client, google, db, settings):
     declined, safety, answered = body["rows"]
     assert safety["user"] is None and safety["question"] is None and safety["outcome"] == "safety"
     assert "secret words" not in str(body)
-    assert declined["outcome"] == "declined" and declined["question"] == "bad idea"
+    # Declined follows the Questions page rule: shown like a safety row, no person, no question.
+    assert declined["user"] is None and declined["question"] is None and declined["outcome"] == "safety"
+    assert "bad idea" not in str(body)
     assert answered["user"]["initials"] == "AR" and answered["sources"] == 3
     assert answered["latency_ms"] == 1000 and answered["cost_usd"] == 0.01
     assert (

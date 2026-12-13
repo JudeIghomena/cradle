@@ -8,17 +8,23 @@ from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
+from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from cradle.admin import admins as _admins  # noqa: F401  (each module adds its routes to admin_router)
+from cradle.admin import activity as _activity  # noqa: F401  (each module adds its routes to admin_router)
+from cradle.admin import admins as _admins  # noqa: F401
+from cradle.admin import index as _index  # noqa: F401
+from cradle.admin import library as _library  # noqa: F401
 from cradle.admin import overview as _overview  # noqa: F401
 from cradle.admin import people as _people  # noqa: F401
 from cradle.admin import questions as _questions  # noqa: F401
 from cradle.admin import router as admin_router
+from cradle.admin.index import recover_interrupted
 from cradle.auth.routes import router as auth_router
 from cradle.chat.routes import router as chat_router
 from cradle.conversations.retention import retention_task
 from cradle.conversations.routes import router as conversations_router
+from cradle.core import client_info
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_engine
 from cradle.core.edge import (
@@ -34,6 +40,7 @@ from cradle.core.logging import configure_logging, log
 from cradle.core.throttle import InFlight, SlidingWindow
 from cradle.documents.routes import library_router
 from cradle.documents.routes import router as documents_router  # also adds the admin document routes
+from cradle.ingest.pipeline import fail_stale
 
 PUBLIC_PATHS = frozenset({"/healthz"})
 # The body Starlette gives a path no route matches; a user route on the admin host answers the same.
@@ -86,10 +93,22 @@ def upload_size_refusal(request: Request, settings: Settings) -> tuple[int, str]
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Starts the daily conversation retention job; never in tests, which call it directly."""
+    """Marks a search index rebuild the last process left running as failed, and documents a restart left
+    mid reading as failed, then starts the daily
+    retention job; never in tests, which call both directly."""
     if get_settings().environment == "test":
         yield
         return
+    try:
+        with Session(get_engine()) as db:
+            recover_interrupted(db)
+    except Exception:
+        log.exception("index.recover_failed")
+    try:
+        with Session(get_engine()) as db:
+            fail_stale(db)
+    except Exception:
+        log.exception("ingest.recover_failed")
     async with retention_task(get_engine()):
         yield
 
@@ -130,10 +149,14 @@ def create_app() -> FastAPI:
         request.state.request_id = request_id
         structlog.contextvars.clear_contextvars()
         structlog.contextvars.bind_contextvars(request_id=request_id, path=request.url.path)
+        client_info.set_current(client_info.NOWHERE)
 
         if request.url.path not in PUBLIC_PATHS:
             # Requests that skip the Worker are refused without saying why.
-            if not came_through_worker(request, settings):
+            trusted = came_through_worker(request, settings)
+            if trusted:  # the Worker's city header means something only once the secret checks out
+                client_info.set_current(client_info.from_request(request))
+            if not trusted:
                 log.warning("edge.refused", reason="proxy_secret")
                 response: Response = _error(404, "Not found", request_id)
             elif (scope := scope_for_host(public_host(request), settings)) is None:

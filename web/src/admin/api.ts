@@ -448,3 +448,353 @@ export async function startAddAdmin(email: string): Promise<Started> {
     return { ok: false, error: fallback };
   }
 }
+
+// PR 10: shared library and search index, the Questions page and the Activity log (PR 10 contract).
+
+/** The person on a row (PersonRef in api/cradle/admin/common.py). */
+export type PersonRef = { id: string; name: string; email: string; initials: string; avatarUrl: string | null };
+
+function personRefOf(v: unknown): PersonRef | null {
+  if (!isObj(v)) return null;
+  return { id: str(v.id) ?? "", name: str(v.name) ?? "", email: str(v.email) ?? "", initials: str(v.initials) ?? "", avatarUrl: str(v.avatar_url) };
+}
+
+export type LibraryFilter = "all" | "shared" | "people" | "failed";
+export type DocStatus = "ready" | "reading" | "failed";
+
+const docStatusOf = (v: unknown): DocStatus => (v === "ready" ? "ready" : v === "failed" ? "failed" : "reading");
+
+export type LibraryRow = {
+  id: string;
+  title: string;
+  /** "DailyMed, set 4a0166c7" or "Upload, 3.1 MB", written by the API. */
+  source: string;
+  /** null for a shared label. */
+  owner: PersonRef | null;
+  shared: boolean;
+  pages: number | null;
+  passages: number | null;
+  cited14d: number;
+  status: DocStatus;
+  error: string | null;
+  addedAt: string | null;
+};
+
+export type Library = {
+  summary: {
+    shared: number;
+    people: number;
+    peopleThisPeriod: number;
+    passages: number;
+    storageBytes: number;
+    storageCapBytes: number | null;
+  };
+  counts: Record<LibraryFilter, number>;
+  items: LibraryRow[];
+  total: number;
+};
+
+export function libraryOf(v: unknown): Library {
+  const r = obj(v);
+  const s = obj(r.summary);
+  const c = obj(r.counts);
+  return {
+    summary: {
+      shared: int(s.shared),
+      people: int(s.people),
+      peopleThisPeriod: int(s.people_this_period),
+      passages: int(s.passages),
+      storageBytes: int(s.storage_bytes),
+      storageCapBytes: num(s.storage_cap_bytes),
+    },
+    counts: { all: int(c.all), shared: int(c.shared), people: int(c.people), failed: int(c.failed) },
+    total: int(r.total),
+    items: rows(r.rows).map((d, i) => {
+      const owner = personRefOf(d.owner);
+      return {
+        id: str(d.id) ?? String(i),
+        title: str(d.title) ?? "",
+        source: str(d.source) ?? "",
+        owner,
+        // A row is a shared label only when the API says so and names no owner.
+        shared: d.visibility === "shared" && owner === null,
+        pages: num(d.pages),
+        passages: num(d.passages),
+        cited14d: int(d.cited_14d),
+        status: docStatusOf(d.status),
+        error: str(d.error),
+        addedAt: str(d.added),
+      };
+    }),
+  };
+}
+
+export type SearchIndex = {
+  model: string;
+  dimensions: number | null;
+  passages: number;
+  splitting: string;
+  search: string;
+  lastRebuilt: { finishedAt: string | null; seconds: number | null; passages: number | null; actor: string | null } | null;
+  running: { startedAt: string | null; done: number; total: number } | null;
+  estimate: { seconds: number | null; costUsd: number | null };
+  /** The latest rebuild that failed after the last one that finished, or null. */
+  lastFailed: { finishedAt: string | null; error: string | null; actor: string | null } | null;
+  /** Rebuild is refused until this time (ISO), or null. */
+  cooldownUntil: string | null;
+};
+
+export function indexOf(v: unknown): SearchIndex {
+  const r = obj(v);
+  const last = isObj(r.last_rebuilt) ? r.last_rebuilt : null;
+  const running = isObj(r.running) ? r.running : null;
+  const estimate = obj(r.estimate);
+  const actor = last ? last.actor : null;
+  return {
+    model: str(r.model) ?? "",
+    dimensions: num(r.dimensions),
+    passages: int(r.passages),
+    splitting: str(r.splitting) ?? "",
+    search: str(r.search) ?? "",
+    lastRebuilt: last
+      ? {
+          finishedAt: str(last.finished_at),
+          seconds: num(last.seconds),
+          passages: num(last.passages),
+          actor: isObj(actor) ? str(actor.email) : str(actor),
+        }
+      : null,
+    running: running ? { startedAt: str(running.started_at), done: int(running.done), total: int(running.total) } : null,
+    estimate: { seconds: num(estimate.seconds), costUsd: num(estimate.cost_usd) },
+    lastFailed: isObj(r.last_failed)
+      ? {
+          finishedAt: str(r.last_failed.finished_at),
+          error: str(r.last_failed.error),
+          actor: isObj(r.last_failed.actor) ? str(r.last_failed.actor.email) : str(r.last_failed.actor),
+        }
+      : null,
+    cooldownUntil: str(r.cooldown_until),
+  };
+}
+
+export type QuestionFilter = "all" | "cited" | "not_in_documents" | "safety" | "failed";
+
+export type QuestionRow = {
+  id: string;
+  at: string;
+  /** null for a safety response or a declined request: the person and the question are hidden. */
+  user: PersonRef | null;
+  question: string | null;
+  outcome: Outcome;
+  hidden: boolean;
+  sources: number;
+  latencyMs: number | null;
+  tokens: number | null;
+  costUsd: number | null;
+};
+
+export type QuestionList = { counts: Record<QuestionFilter, number>; items: QuestionRow[]; total: number; q: string };
+
+/** Safety responses and declined requests are folded together on the Questions page (amendment 3). */
+const isHidden = (o: Outcome) => o === "safety" || o === "declined";
+
+function questionRowOf(q: Row, i: number): QuestionRow {
+  const outcome = outcomeOf(q.outcome);
+  const hidden = isHidden(outcome);
+  return {
+    id: str(q.id) ?? String(i),
+    at: str(q.at) ?? str(q.created_at) ?? "",
+    // Hidden even if a name or the question text were sent by mistake.
+    user: hidden ? null : personRefOf(q.user),
+    question: hidden ? null : str(q.question),
+    outcome: hidden ? "safety" : outcome,
+    hidden,
+    sources: int(q.sources),
+    latencyMs: num(q.latency_ms),
+    tokens: num(q.tokens),
+    costUsd: num(q.cost_usd) ?? num(q.cost),
+  };
+}
+
+export function questionsOf(v: unknown): Omit<QuestionList, "q"> {
+  const r = obj(v);
+  const c = obj(r.counts);
+  return {
+    counts: {
+      all: int(c.all),
+      cited: int(c.cited),
+      not_in_documents: int(c.not_in_documents),
+      safety: int(c.safety),
+      failed: int(c.failed),
+    },
+    total: int(r.total),
+    items: rows(r.rows).map(questionRowOf),
+  };
+}
+
+export type QuestionSource = { n: number; documentTitle: string; section: string; page: number | null };
+
+export type QuestionDetail = {
+  id: string;
+  at: string;
+  user: PersonRef | null;
+  question: string;
+  answer: string;
+  outcome: Outcome;
+  sources: QuestionSource[];
+  timing: { safetyMs: number | null; searchMs: number | null; writeMs: number | null; totalMs: number | null };
+  model: string | null;
+  tokensIn: number | null;
+  tokensOut: number | null;
+  costUsd: number | null;
+  requestId: string | null;
+  documentsSearched: number | null;
+};
+
+export function questionDetailOf(v: unknown): QuestionDetail | null {
+  const r = obj(v);
+  const outcome = outcomeOf(r.outcome);
+  // A safety response or declined request never has a detail; refuse one sent by mistake.
+  if (!str(r.id) || isHidden(outcome)) return null;
+  const t = obj(r.timing);
+  return {
+    id: str(r.id)!,
+    at: str(r.at) ?? str(r.created_at) ?? "",
+    user: personRefOf(r.user),
+    question: str(r.question) ?? "",
+    answer: str(r.answer) ?? "",
+    outcome,
+    sources: rows(r.sources).map((s, i) => ({
+      n: num(s.n) ?? i + 1,
+      documentTitle: str(s.document_title) ?? str(s.title) ?? "",
+      section: str(s.section) ?? "",
+      page: num(s.page),
+    })),
+    timing: { safetyMs: num(t.safety_ms), searchMs: num(t.search_ms), writeMs: num(t.write_ms), totalMs: num(t.total_ms) },
+    model: str(r.model),
+    tokensIn: num(r.tokens_in),
+    tokensOut: num(r.tokens_out),
+    costUsd: num(r.cost_usd) ?? num(r.cost),
+    requestId: str(r.request_id),
+    documentsSearched: num(r.documents_searched),
+  };
+}
+
+export type ActivityFilter = "all" | "signins" | "people" | "limits" | "documents" | "settings";
+
+export type ActivityRow = {
+  id: string;
+  at: string;
+  actor: { name: string; email: string } | null;
+  action: string;
+  target: { type: string | null; id: string | null; label: string | null };
+  reason: string | null;
+  details: Record<string, unknown>;
+  city: string | null;
+  browser: string | null;
+  os: string | null;
+};
+
+export function activityOf(v: unknown): { items: ActivityRow[]; total: number } {
+  const r = obj(v);
+  return {
+    total: int(r.total),
+    items: rows(r.rows).map((a, i) => {
+      const actor = isObj(a.actor) ? a.actor : null;
+      const target = obj(a.target);
+      return {
+        id: a.id === undefined || a.id === null ? String(i) : String(a.id),
+        at: str(a.at) ?? str(a.created_at) ?? "",
+        actor: actor ? { name: str(actor.name) ?? "", email: str(actor.email) ?? "" } : null,
+        action: str(a.action) ?? "",
+        target: { type: str(target.type), id: str(target.id), label: str(target.label) },
+        reason: str(a.reason),
+        details: obj(a.details),
+        city: str(a.city),
+        browser: str(a.browser),
+        os: str(a.os),
+      };
+    }),
+  };
+}
+
+type ListQuery<F> = { filter: F; q: string; limit: number; offset: number };
+
+function listParams<F extends string>(query: ListQuery<F>, extra: Record<string, string> = {}): URLSearchParams {
+  const params = new URLSearchParams({ ...extra, filter: query.filter, limit: String(query.limit), offset: String(query.offset) });
+  if (query.q) params.set("q", query.q);
+  return params;
+}
+
+/** The filters a CSV export carries: the page's own, without paging. */
+function exportParams(filter: string, q: string, extra: Record<string, string> = {}): string {
+  const params = new URLSearchParams({ ...extra, filter });
+  if (q) params.set("q", q);
+  return params.toString();
+}
+
+export const loadLibrary = async (query: ListQuery<LibraryFilter>, signal?: AbortSignal) =>
+  libraryOf(await getJson(`/api/admin/library?${listParams(query).toString()}`, signal));
+
+export const loadIndex = async (signal?: AbortSignal) => indexOf(await getJson("/api/admin/index", signal));
+
+export async function loadQuestions(query: ListQuery<QuestionFilter> & { days: Period }, signal?: AbortSignal): Promise<QuestionList> {
+  const params = listParams(query, { days: String(query.days) });
+  return { ...questionsOf(await getJson(`/api/admin/questions?${params.toString()}`, signal)), q: query.q };
+}
+
+/** null when the question has no detail (404: missing, or a safety response); throws on other failures. */
+export async function loadQuestion(id: string, signal?: AbortSignal): Promise<QuestionDetail | null> {
+  const response = await fetch(`/api/admin/questions/${encodeURIComponent(id)}`, { credentials: "same-origin", headers: JSON_HEADERS, signal });
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return questionDetailOf(await response.json());
+}
+
+export const questionsCsv = (days: Period, filter: QuestionFilter, q: string) =>
+  `/api/admin/questions/export.csv?${exportParams(filter, q, { days: String(days) })}`;
+
+export const loadActivity = async (query: ListQuery<ActivityFilter>, signal?: AbortSignal) =>
+  activityOf(await getJson(`/api/admin/activity?${listParams(query).toString()}`, signal));
+
+export const activityCsv = (filter: ActivityFilter, q: string) => `/api/admin/activity/export.csv?${exportParams(filter, q)}`;
+
+/** A DailyMed set ID: a UUID, compared in lower case. */
+export const SET_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export const setIdOf = (text: string): string | null => {
+  const id = text.trim().toLowerCase();
+  return SET_ID.test(id) ? id : null;
+};
+
+const docPath = (id: string, rest = "") => `/api/admin/documents/${encodeURIComponent(id)}${rest}`;
+
+export const addDailyMed = (setId: string) =>
+  send("POST", "/api/admin/documents/dailymed", { set_id: setId }, "The label could not be added. Try again in a moment.");
+
+/** POST /api/admin/documents (multipart, field "file"): a label PDF as a shared document. */
+export async function uploadSharedPdf(file: File): Promise<Done> {
+  const fallback = "The label could not be added. Try again in a moment.";
+  const form = new FormData();
+  form.append("file", file, file.name);
+  try {
+    const response = await fetch("/api/admin/documents", { method: "POST", credentials: "same-origin", headers: JSON_HEADERS, body: form });
+    return response.ok ? { ok: true } : { ok: false, error: await errorOf(response, fallback) };
+  } catch {
+    return { ok: false, error: fallback };
+  }
+}
+
+export const reprocessDocument = (id: string) =>
+  send("POST", docPath(id, "/reprocess"), {}, "The label could not be reprocessed. Try again in a moment.");
+
+export async function deleteDocument(id: string): Promise<Done> {
+  const fallback = "The label could not be deleted. Try again in a moment.";
+  try {
+    const response = await fetch(docPath(id), { method: "DELETE", credentials: "same-origin", headers: JSON_HEADERS });
+    return response.ok ? { ok: true } : { ok: false, error: await errorOf(response, fallback) };
+  } catch {
+    return { ok: false, error: fallback };
+  }
+}
+
+export const rebuildIndex = () => send("POST", "/api/admin/index/rebuild", {}, "The index could not be rebuilt. Try again in a moment.");

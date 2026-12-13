@@ -6,13 +6,16 @@ import { type ReactNode, useContext, useEffect, useRef } from "react";
 import "../shared/styles/netops.css";
 import "./pages/users.css";
 import "./pages/person.css";
+import "./pages/library.css";
+import "./pages/questions.css";
+import "./pages/activity.css";
 import type { Me } from "../shared/session";
 import { ACCOUNT_CARD_ID, AccountMenu, initials, sessionEnds } from "../shared/ui/AccountMenu";
 import { Avatar } from "../shared/ui/Avatar";
 import { Icon, Panda, ThemeSwitch, useCollapsed } from "../shared/ui/primitives";
 import { inApp, NavContext } from "./nav";
 
-export type Section = "overview" | "users" | null;
+export type Section = "overview" | "users" | "library" | "questions" | "activity" | null;
 
 type Props = {
   me: Me;
@@ -23,32 +26,34 @@ type Props = {
   sub?: ReactNode;
   /** Page actions after the theme switch and its divider (netops.html, netops-person.html). */
   actions?: ReactNode;
+  /** The shared label count beside Library in the rail (netops-library.html); shown when known. */
+  libraryCount?: number | null;
   /** Above the page head (the person page's way back to Users). */
   before?: ReactNode;
   children?: ReactNode;
 };
 
-type Entry = { path: string; icon: string; label: string; section?: Section };
+type Entry = { path: string; icon: string; label: string; section?: Section; count?: "library" };
 
 const MONITOR: Entry[] = [
   { path: "/", icon: "layout-dashboard", label: "Overview", section: "overview" },
-  { path: "/questions", icon: "message-square", label: "Questions" },
+  { path: "/questions", icon: "message-square", label: "Questions", section: "questions" },
   { path: "/quality", icon: "gauge", label: "Answer quality" },
 ];
 const MANAGE: Entry[] = [
   { path: "/users", icon: "users", label: "Users", section: "users" },
-  { path: "/library", icon: "library", label: "Library" },
+  { path: "/library", icon: "library", label: "Library", section: "library", count: "library" },
 ];
-const AUDIT: Entry[] = [{ path: "/activity", icon: "history", label: "Activity log" }];
+const AUDIT: Entry[] = [{ path: "/activity", icon: "history", label: "Activity log", section: "activity" }];
 const TABS: Entry[] = [
   { path: "/", icon: "layout-dashboard", label: "Overview", section: "overview" },
   { path: "/users", icon: "users", label: "Users", section: "users" },
-  { path: "/library", icon: "library", label: "Library" },
-  { path: "/questions", icon: "message-square", label: "Questions" },
-  { path: "/activity", icon: "more-horizontal", label: "More" },
+  { path: "/library", icon: "library", label: "Library", section: "library" },
+  { path: "/questions", icon: "message-square", label: "Questions", section: "questions" },
+  { path: "/activity", icon: "more-horizontal", label: "More", section: "activity" },
 ];
 
-export default function Shell({ me, title, active = null, sub, actions, before, children }: Props) {
+export default function Shell({ me, title, active = null, sub, actions, libraryCount = null, before, children }: Props) {
   const push = useContext(NavContext);
   const [collapsed, toggle] = useCollapsed("nav-collapsed", "admin");
   const anchor = useRef<HTMLButtonElement>(null);
@@ -97,6 +102,7 @@ export default function Shell({ me, title, active = null, sub, actions, before, 
                   >
                     <Icon name={e.icon} />
                     <span className="hide-rail">{e.label}</span>
+                    {e.count === "library" && libraryCount !== null && <span className="count hide-rail">{libraryCount.toLocaleString("en-US")}</span>}
                   </a>
                 ))}
               </div>

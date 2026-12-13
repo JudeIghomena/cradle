@@ -16,6 +16,7 @@ from sqlalchemy import (
     Identity,
     Index,
     Integer,
+    SmallInteger,
     String,
     Text,
     func,
@@ -96,6 +97,13 @@ class Document(Base):
         CheckConstraint("visibility IN ('private', 'shared')", name="documents_visibility"),
         CheckConstraint("status IN ('uploaded', 'processing', 'ready', 'failed')", name="documents_status"),
         Index("documents_owner", "owner_id", "created_at"),
+        Index(
+            "documents_shared_source",
+            "source_kind",
+            "source_ref",
+            unique=True,
+            postgresql_where=text("visibility = 'shared' AND source_ref IS NOT NULL"),
+        ),
     )
 
     id: Mapped[uuid.UUID] = _id()
@@ -116,6 +124,10 @@ class Document(Base):
     processing_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Distinct headed sections the chunker found, stored when ingest finishes; null until ready.
     section_count: Mapped[int | None] = mapped_column(Integer)
+    # Where a shared label came from: "dailymed" with the set id and SPL version, or null for an upload.
+    source_kind: Mapped[str | None] = mapped_column(String(20))
+    source_ref: Mapped[str | None] = mapped_column(String(64))
+    source_version: Mapped[str | None] = mapped_column(String(20))
     created_at: Mapped[datetime] = _created()
 
 
@@ -158,6 +170,8 @@ class Chunk(Base):
     text: Mapped[str] = mapped_column(Text, nullable=False)
     token_count: Mapped[int] = mapped_column(Integer, nullable=False)
     embedding: Mapped[Any] = mapped_column(Vector(EMBED_DIMENSIONS))
+    # Filled by a search index rebuild with the new model, then moved into embedding in one transaction.
+    embedding_next: Mapped[Any] = mapped_column(Vector(EMBED_DIMENSIONS), nullable=True, deferred=True)
     tsv: Mapped[Any] = mapped_column(
         TSVECTOR,
         Computed("to_tsvector('english', coalesce(heading, '') || ' ' || text)", persisted=True),
@@ -232,7 +246,46 @@ class AuditLog(Base):
     target_id: Mapped[str | None] = mapped_column(String(64))
     reason: Mapped[str | None] = mapped_column(String(500))
     details: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
+    # Where the request came from: the city Cloudflare saw, and short browser and OS names parsed from the
+    # User-Agent (never the raw string). Null for entries written outside a request.
+    city: Mapped[str | None] = mapped_column(String(80))
+    browser: Mapped[str | None] = mapped_column(String(30))
+    os: Mapped[str | None] = mapped_column(String(30))
     created_at: Mapped[datetime] = _created()
+
+
+class IndexBuild(Base):
+    """One search index rebuild: running, then finished or failed."""
+
+    __tablename__ = "index_builds"
+    __table_args__ = (
+        CheckConstraint("status IN ('running', 'finished', 'failed')", name="index_builds_status"),
+        Index("index_builds_started", "started_at"),
+    )
+
+    id: Mapped[uuid.UUID] = _id()
+    status: Mapped[str] = mapped_column(String(10), nullable=False)
+    model: Mapped[str] = mapped_column(String(100), nullable=False)
+    actor_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
+    reason: Mapped[str | None] = mapped_column(String(300))
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    total: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    done: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    error: Mapped[str | None] = mapped_column(String(300))
+
+
+class IndexState(Base):
+    """The one row saying which model the stored embeddings use (queries and ingests embed with it), and
+    the build running now, if any."""
+
+    __tablename__ = "index_state"
+    __table_args__ = (CheckConstraint("id = 1", name="index_state_single_row"),)
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True, default=1)
+    live_model: Mapped[str | None] = mapped_column(String(100))
+    building_model: Mapped[str | None] = mapped_column(String(100))
+    build_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("index_builds.id", ondelete="SET NULL"))
 
 
 class EvalRun(Base):

@@ -42,6 +42,15 @@ NOT_FOUND = "Document not found."
 TOO_MANY_UPLOADS = "Too many uploads in an hour. Try again later."
 TOO_MANY_ADDS = "Too many documents added in an hour. Try again later."
 TOO_MANY_LISTS = "Too many requests. Wait a minute and try again."
+TOO_MANY_READS = "Too many requests. Wait a minute and try again."
+
+
+def reads_allowed(request: Request, user: User) -> None:
+    """The shared per person read allowance, checked before any lookup so ids cannot be probed past it."""
+    if not request.app.state.reads_throttle.allow(str(user.id)):
+        raise HTTPException(429, TOO_MANY_READS)
+
+
 DOCUMENT_LIMIT = "You can keep up to {limit} documents. Delete one to add another."
 LIBRARY_LIMIT = "You can add up to {limit} public labels. Remove one to add another."
 
@@ -254,12 +263,16 @@ def upload_document(
 ) -> DocumentOut:
     _users_only(user)
     _upload_allowed(request, user)
+    # Read the body before locking, so a slow upload never holds up the same person's chat or deletes.
+    data = _read_capped(file, settings.upload_max_bytes)
+    # The user row lock chat and library adds take, held until the document row commits: parallel uploads
+    # count and insert one at a time, so documents_per_user holds.
+    db.execute(select(User.id).where(User.id == user.id).with_for_update())
     kept = db.execute(
         select(func.count(Document.id)).where(Document.owner_id == user.id, Document.visibility == "private")
     ).scalar_one()
     if kept >= settings.documents_per_user:
         raise HTTPException(409, DOCUMENT_LIMIT.format(limit=settings.documents_per_user))
-    data = _read_capped(file, settings.upload_max_bytes)
     doc = _store_document(data, file.filename, user, "private", db, store, settings)
     background.add_task(ingestor.run, doc.id)  # runs after the response is sent
     return _out(doc, user)
@@ -297,9 +310,13 @@ def _detail(db: Session, user: User, doc: Document) -> DocumentDetailOut:
 
 @router.get("/{document_id}")
 def get_document(
-    document_id: uuid.UUID, user: User = Depends(current_user), db: Session = Depends(get_db)
+    document_id: uuid.UUID,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
 ) -> DocumentDetailOut:
     _users_only(user)
+    reads_allowed(request, user)
     return _detail(db, user, _visible(db, user, document_id))
 
 
@@ -345,8 +362,11 @@ def delete_document(
 
 
 @library_router.get("/catalogue")
-def catalogue(user: User = Depends(current_user), db: Session = Depends(get_db)) -> list[CatalogueItem]:
+def catalogue(
+    request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)
+) -> list[CatalogueItem]:
     _users_only(user)
+    reads_allowed(request, user)
     rows = db.execute(
         select(Document.id, Document.title, Document.page_count)
         .where(catalogue_for(user))

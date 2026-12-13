@@ -31,6 +31,7 @@ from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
 from cradle.core.logging import log
 from cradle.documents.access import searchable
+from cradle.documents.routes import reads_allowed
 from cradle.embeddings.client import Embedder, get_embedder
 from cradle.models import Document, User
 from cradle.retrieval.present import passage_out
@@ -67,6 +68,7 @@ def _clean(q: str | None) -> str | None:
 
 @router.get("/conversations")
 def list_history(
+    request: Request,
     q: str | None = Query(default=None, max_length=200),
     filter: Filter = "all",
     before: str | None = Query(default=None, max_length=200),
@@ -76,6 +78,7 @@ def list_history(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     _user_only(user)
+    reads_allowed(request, user)
     try:
         cursor = Cursor.decode(before) if before else None
     except BadCursor as exc:
@@ -90,9 +93,13 @@ def list_history(
 
 @router.get("/conversations/{conversation_id}")
 def read_conversation(
-    conversation_id: uuid.UUID, user: User = Depends(current_user), db: Session = Depends(get_db)
+    conversation_id: uuid.UUID,
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     _user_only(user)
+    reads_allowed(request, user)
     conversation = own_conversation(db, user, conversation_id)
     if conversation is None:
         raise HTTPException(404, NOT_FOUND)

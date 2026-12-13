@@ -1,9 +1,11 @@
 """Reading and deleting a person's own conversations (Architecture.md section 3.4).
 
 Every query here starts from Conversation.user_id = the caller, so another person's conversation is
-indistinguishable from one that does not exist. Document titles and passages are never taken from what
-was stored with an answer: they are read again through the visibility rule, so a document that was
-deleted or stopped being shared drops out of history the same way it drops out of search.
+indistinguishable from one that does not exist. Citations, cited passages, step lines and clarify option
+titles are read again through the visibility rule, so those parts of a document that was deleted or
+stopped being shared drop out of history the same way it drops out of search. Stored answer text and
+conversation titles are returned as written and may still name such a document (Security.md, accepted
+risks).
 """
 
 import base64
@@ -235,44 +237,61 @@ def visible_citations(citations: Any, visible: dict[uuid.UUID, Any]) -> list[Any
     return [c for c in citations if isinstance(c, dict) and _uuid(c.get("chunk_id")) in visible]
 
 
-def visible_metrics(db: Session, user: User, metrics: Any) -> Any:
+def _has_named_items(metrics: Any) -> bool:
+    return isinstance(metrics, dict) and ("steps" in metrics or "options" in metrics)
+
+
+def _named(item: dict[str, Any]) -> list[uuid.UUID | None]:
+    """The documents a step or option names: document_id, and the planner's document_ids for a step."""
+    many = item.get("document_ids")
+    found = [_uuid(value) for value in many] if isinstance(many, list) else []
+    if item.get("document_id") is not None:
+        found.append(_uuid(item.get("document_id")))
+    return found
+
+
+def _items(metrics: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    return [item for item in metrics.get(key) or [] if isinstance(item, dict)]
+
+
+def metrics_document_ids(metrics: Any) -> set[uuid.UUID]:
+    """Every readable document id the stored steps and options of one message name."""
+    if not _has_named_items(metrics):
+        return set()
+    items = _items(metrics, "steps") + _items(metrics, "options")
+    return {doc for item in items for doc in _named(item) if doc is not None}
+
+
+def visible_documents(db: Session, user: User, ids: set[uuid.UUID]) -> dict[uuid.UUID, Any]:
+    """One query: the given documents the caller may still see, by id (title and page count)."""
+    if not ids:
+        return {}
+    return {
+        row.id: row
+        for row in db.execute(
+            select(Document.id, Document.title, Document.page_count)
+            .where(Document.id.in_(ids), searchable(user))
+            .limit(len(ids))
+        )
+    }
+
+
+def visible_metrics(metrics: Any, visible: dict[uuid.UUID, Any]) -> Any:
     """Stored metrics for a reopened conversation, minus what names a document the caller can no longer see.
 
     A step carries the document it names (document_id) or, when its wording came from the planner, the
-    documents the planner saw (document_ids); it is dropped when any of them is no longer visible. Clarify
-    options are read again through the visibility rule, so a deleted or unshared document never comes back
-    through history by title. A reading step keeps its passage number; the ids themselves are not returned.
+    documents the planner saw (document_ids); it is dropped when any of them is not in `visible`. Clarify
+    options are rebuilt from `visible`, so their titles are current. A reading step keeps its passage
+    number; the ids themselves are not returned. Only steps and options are filtered here: free text such
+    as the answer itself is stored as written (Security.md, accepted risks).
     """
-    if not isinstance(metrics, dict) or not ("steps" in metrics or "options" in metrics):
+    if not _has_named_items(metrics):
         return metrics
-    steps = [item for item in metrics.get("steps") or [] if isinstance(item, dict)]
-    options = [item for item in metrics.get("options") or [] if isinstance(item, dict)]
-
-    def named(item: dict[str, Any]) -> list[uuid.UUID | None]:
-        many = item.get("document_ids")
-        found = [_uuid(value) for value in many] if isinstance(many, list) else []
-        if item.get("document_id") is not None:
-            found.append(_uuid(item.get("document_id")))
-        return found
-
-    ids = {doc for item in steps + options for doc in named(item) if doc is not None}
-    visible = (
-        {
-            row.id: row
-            for row in db.execute(
-                select(Document.id, Document.title, Document.page_count)
-                .where(Document.id.in_(ids), searchable(user))
-                .limit(len(ids))
-            )
-        }
-        if ids
-        else {}
-    )
     out = dict(metrics)
     if isinstance(metrics.get("steps"), list):
         shown = []
-        for item in steps:
-            if not all(doc in visible for doc in named(item)):  # an unreadable id counts as not visible
+        for item in _items(metrics, "steps"):
+            if not all(doc in visible for doc in _named(item)):  # an unreadable id counts as not visible
                 continue
             step: dict[str, Any] = {"kind": item.get("kind"), "text": item.get("text")}
             passage = item.get("passage")
@@ -282,8 +301,9 @@ def visible_metrics(db: Session, user: User, metrics: Any) -> Any:
         out["steps"] = shown
     if isinstance(metrics.get("options"), list):
         kept = []
-        for item in options:
-            row = visible.get(_uuid(item.get("document_id")))
+        for item in _items(metrics, "options"):
+            document_id = _uuid(item.get("document_id"))
+            row = visible.get(document_id) if document_id is not None else None
             if row is not None:
                 kept.append({"document_id": str(row.id), "title": row.title, "page_count": row.page_count})
         out["options"] = kept
@@ -330,6 +350,8 @@ def conversation_detail(db: Session, user: User, conversation: Conversation) -> 
         if chunk_ids
         else {}
     )
+    # Every document the messages' steps and options name, checked in one query for the whole conversation.
+    named = visible_documents(db, user, {d for m in messages for d in metrics_document_ids(m.metrics)})
     passages = []
     for message_id, number, chunk_id in cited:
         row = rows.get(chunk_id)
@@ -360,7 +382,7 @@ def conversation_detail(db: Session, user: User, conversation: Conversation) -> 
                 "content": m.content,
                 "outcome": m.outcome,
                 "created_at": m.created_at.isoformat(),
-                "metrics": visible_metrics(db, user, m.metrics),
+                "metrics": visible_metrics(m.metrics, named),
                 "citations": visible_citations(m.citations, rows),
             }
             for m in messages

@@ -49,6 +49,9 @@ class Settings(BaseSettings):
     library_adds_per_hour: int = Field(default=60, ge=1, le=10_000)
     # GET /api/documents per person per minute; the library polls it every 2 s while a document is read.
     documents_list_per_minute: int = Field(default=60, ge=1, le=10_000)
+    # Reads per person per minute, one shared allowance: the conversation list (with or without q), one
+    # conversation, one document and the catalogue. The 2 s document list poll keeps its own allowance.
+    reads_per_minute: int = Field(default=120, ge=1, le=10_000)
     chunks_per_document: int = Field(default=2000, ge=10, le=100_000)
 
     user_session_hours: int = 2  # same as admins (Jude, 2026-12-12)

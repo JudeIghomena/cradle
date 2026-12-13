@@ -51,6 +51,21 @@ def scope_for_host(host: str, settings: Settings) -> Scope | None:
     return None
 
 
+# The admin console reaches sign in, /api/me and the admin API only; the Worker routes the same list
+# (web/worker/edge.ts). Matched against the decoded path the router sees.
+_ADMIN_HOST_PATHS = (
+    re.compile(r"^/api/auth/"),
+    re.compile(r"^/api/me$"),
+    re.compile(r"^/api/admin(?![a-z0-9_-])", re.IGNORECASE),
+)
+
+
+def admin_host_allows(path: str) -> bool:
+    """False for every user route: on the admin host it answers as a missing route would, before any
+    validation or session lookup, so an admin can never tell which user paths exist."""
+    return any(pattern.match(path) for pattern in _ADMIN_HOST_PATHS)
+
+
 def public_scheme(settings: Settings) -> str:
     return "http" if settings.environment in ("local", "test") else "https"
 

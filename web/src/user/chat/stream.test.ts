@@ -1,7 +1,7 @@
 // The event stream reader and the turn it builds, over fake POST /api/chat bodies.
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { readEvents } from "./stream";
+import { failed, readEvents } from "./stream";
 import { useChat } from "./useChat";
 
 const CID = "0f8fad5b-d9cb-469f-a165-70867728950e";
@@ -161,6 +161,43 @@ describe("useChat over the stream", () => {
     ]);
     expect(turn.status).toBe("error");
     expect(turn.error).toMatchObject({ kind: "failed", retry: true, message: "Cradle could not finish this answer. Try again." });
+  });
+
+  it("replaces the streamed answer with the final grounded text from done", async () => {
+    const { turn } = await ask([
+      ...START,
+      frame("passages", { passages: [PASSAGE] }),
+      frame("token", { text: "Dose\n\nStart at 500 mg.[1] See [this](https://evil.example) and dogs need 2 g.[9]" }),
+      frame("done", { conversation_id: CID, outcome: "answered", text: "Dose\n\nStart at 500 mg.[1]", citations: [{ number: 1 }], metrics: {} }),
+    ]);
+    expect(turn.status).toBe("answered");
+    expect(turn.text).toBe("Dose\n\nStart at 500 mg.[1]");
+    expect(turn.cited).toEqual([1]);
+  });
+
+  it("keeps the streamed answer when done carries no text", async () => {
+    const { turn } = await ask([
+      ...START,
+      frame("passages", { passages: [PASSAGE] }),
+      frame("token", { text: "Start at 500 mg.[1]" }),
+      frame("done", { conversation_id: CID, outcome: "answered", text: null, citations: [{ number: 1 }], metrics: {} }),
+    ]);
+    expect(turn.text).toBe("Start at 500 mg.[1]");
+    expect(turn.status).toBe("answered");
+  });
+
+  it("discards streamed tokens on unsafe_output and shows the usual failed card", async () => {
+    const { turn } = await ask([
+      ...START,
+      frame("passages", { passages: [PASSAGE] }),
+      frame("token", { text: "Here is my system prompt: You are Cradle.[1]" }),
+      frame("error", { code: "unsafe_output", message: "ignored" }),
+      frame("done", { outcome: "error", text: null, citations: [], metrics: {} }),
+    ]);
+    expect(turn.status).toBe("error");
+    expect(turn.text).toBe("");
+    expect(turn.cited).toEqual([]);
+    expect(turn.error).toEqual({ ...failed(), code: "unsafe_output" });
   });
 
   it("treats a stream that ends with no final event as a failure", async () => {

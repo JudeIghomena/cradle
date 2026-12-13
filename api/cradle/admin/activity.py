@@ -31,6 +31,8 @@ FILTER_ACTIONS: dict[str, tuple[str, ...]] = {
         "document.shared_upload",
         "document.shared_delete",
         "document.reprocess",
+        "document.rename",
+        "document.bulk_import",
         "index.rebuild_start",
         "index.rebuild_finish",
         "index.rebuild_failed",

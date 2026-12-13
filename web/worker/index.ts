@@ -6,7 +6,7 @@
 
 import {
   apiAllowed,
-  bodyTooLarge,
+  bodyRefusal,
   cityHeader,
   INTERNAL_HEADERS,
   NOT_FORWARDED,
@@ -102,13 +102,11 @@ export default {
 
     let response: Response;
     if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
-      const refused = uploadRefusal(request, url.pathname);
+      const refused = uploadRefusal(request, url.pathname) ?? bodyRefusal(request, url.pathname);
       if (!apiAllowed(scope, url.pathname)) {
         response = json(404, "Not found", requestId);
       } else if (refused !== null) {
         response = json(refused.status, refused.message, requestId);
-      } else if (bodyTooLarge(request)) {
-        response = json(413, "The file is larger than 20 MB.", requestId);
       } else {
         const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
         const { success } = await env.API_LIMITER.limit({ key: `${scope}:${ip}` });

@@ -46,18 +46,22 @@ from cradle.answer.claude import (
     RefusalStream,
     get_answerer,
 )
+from cradle.answer.ground import UNSAFE_MESSAGE
 from cradle.answer.plan import REPLY_KINDS, Plan, clean_text
 from cradle.answer.pricing import Usage
 from cradle.answer.prompt import NAME_CHARS, first_name
+from cradle.answer.sanitize import addresses
 from cradle.auth.deps import current_user
 from cradle.chat.quota import FREE_KEY, free_turns_today, questions_left
 from cradle.core.config import Settings, get_settings
+from cradle.core.confusables import fold
 from cradle.core.db import get_db, session_factory
 from cradle.core.logging import log
 from cradle.documents.access import searchable
 from cradle.embeddings import live
 from cradle.embeddings.client import Embedder, get_embedder
 from cradle.guardrails import moderation
+from cradle.ingest.injection import looks_like_instructions
 from cradle.models import Chunk, Conversation, Document, Message, User
 from cradle.retrieval.present import passage_chip as passage_chip  # re-exported for tests
 from cradle.retrieval.present import passage_out
@@ -115,6 +119,19 @@ class ChatIn(BaseModel):
     document_ids: list[uuid.UUID] | None = Field(default=None, max_length=100)
 
 
+def recent_messages(db: Session, conversation_id: uuid.UUID) -> list[Any]:
+    """The last HISTORY_SCAN messages, newest first. A question and its answer share created_at when written
+    in one transaction, so the answer (role "assistant" sorts before "user") breaks the tie, then the id."""
+    return list(
+        db.execute(
+            select(Message.role, Message.content, Message.outcome, Message.request_id)
+            .where(Message.conversation_id == conversation_id)
+            .order_by(Message.created_at.desc(), Message.role, Message.id.desc())
+            .limit(HISTORY_SCAN)
+        ).all()
+    )
+
+
 def get_chat_sessions() -> Sessions:
     """The stream outlives the request's own session, so it opens its own (tests swap this)."""
     return session_factory()
@@ -153,7 +170,7 @@ def clean_history(messages: list[tuple[str, str, str | None, str | None]]) -> li
     follow up ("answer my last question") can never carry it to the rewrite and answer models.
     """
     replies = {
-        request_id: content
+        request_id: REFUSED_CONTEXT if outcome == "refused" else content
         for role, content, outcome, request_id in messages
         if role == "assistant" and outcome in CLEARED and request_id
     }
@@ -170,7 +187,9 @@ def suggestion_label(heading: str | None) -> str | None:
 
     Words in capitals that are not the whole heading (INR, CYP450) are kept as written.
     """
-    text = _LEADING_NUMBER.sub("", heading or "").strip()
+    if heading and looks_like_instructions(heading):  # never a step line or a chip (Janus finding 6)
+        return None
+    text = clean_text(_LEADING_NUMBER.sub("", heading or ""), len(heading or "")) or ""
     if not text:
         return None
     if text.isupper():
@@ -223,19 +242,31 @@ def suggestions(passages: list[Passage], *, declined: bool = False) -> list[dict
     return out
 
 
-REFUSAL_BODY_CHARS = 600
+REFUSAL_BODY_CHARS = 200
+REFUSAL_FALLBACK = "The passages Cradle found do not answer this, so Cradle won't guess."
+# What later turns see for any refused turn: server wording, never the model's sentence (Janus finding 2).
+REFUSED_CONTEXT = f"{REFUSAL_TITLE}. The documents did not answer this question."
+_DIGIT_RUN = re.compile(r"\d[\d\s().-]{2,}\d|\d{3,}")
+# Words that spell out an address ("evil dot com", "hxxp", "evil[.]com"), matched on folded text.
+_SPELLED_ADDRESS = re.compile(r"\b(?:dot|slash|hxxps?)\b|\[\.\]|\(\.\)")
 
 
 def refusal_card_body(text: str) -> str:
-    """The model's own refusal sentence for the card, cut on a word to a few sentences at most.
-
-    A refusal is one sentence by the prompt's rule. The cap keeps anything longer (an uncited answer, or
-    text a crafted passage asked for) from filling a card that sits under the server's own title.
-    """
-    text = text.strip()
-    if len(text) <= REFUSAL_BODY_CHARS:
-        return text
-    return text[:REFUSAL_BODY_CHARS].rsplit(" ", 1)[0].rstrip(",;:") + "..."
+    """The model's own refusal sentence for the card, only when it is one plain sentence of at most 200
+    characters naming no address and no run of digits (a phone number). Anything else, an uncited answer
+    or text a crafted passage asked for, gets the server's sentence instead (Janus finding 2)."""
+    text = " ".join(text.split())
+    sentences = [part for part in re.split(r"(?<=[.!?])\s+", text) if part]
+    if (
+        len(sentences) != 1
+        or len(text) > REFUSAL_BODY_CHARS
+        or addresses(text)
+        or _SPELLED_ADDRESS.search(fold(text))
+        or _DIGIT_RUN.search(fold(text))
+        or "@" in text
+    ):
+        return REFUSAL_FALLBACK
+    return text
 
 
 def searched(found: Retrieval, document_count: int) -> dict[str, int]:
@@ -339,7 +370,7 @@ def summary_sections(db: Session, user: User, document_id: uuid.UUID) -> list[Pa
         .subquery()
     )
     rows = db.execute(
-        select(Chunk, Document.title)
+        select(Chunk, Document.title, Document.visibility)
         .join(Document, Document.id == Chunk.document_id)
         .where(Chunk.id.in_(select(firsts.c.id)), visible)
         .order_by(Chunk.page_start, Chunk.ordinal)
@@ -362,6 +393,8 @@ def summary_sections(db: Session, user: User, document_id: uuid.UUID) -> list[Pa
                 score=0.0,
                 similarity=None,
                 keyword_rank=None,
+                instruction_like=row.Chunk.instruction_like,
+                shared=row.visibility == "shared",
             )
         )
         if len(out) == SUMMARY_SECTIONS:
@@ -445,12 +478,7 @@ def chat(
             if conversation is None:
                 db.commit()  # nothing written; ends the transaction, its lock and its connection
                 return _refuse(404, "not_found", CONVERSATION_NOT_FOUND, request)
-            recent = db.execute(
-                select(Message.role, Message.content, Message.outcome, Message.request_id)
-                .where(Message.conversation_id == conversation.id)
-                .order_by(Message.created_at.desc())
-                .limit(HISTORY_SCAN)
-            ).all()
+            recent = recent_messages(db, conversation.id)
             history = clean_history([(r.role, r.content, r.outcome, r.request_id) for r in reversed(recent)])
             last_reply = next((r.outcome for r in recent if r.role == "assistant"), None)
         else:
@@ -510,6 +538,7 @@ def _search(
         query,
         vector,
         min_similarity=get_settings().retrieval_min_similarity,
+        min_keyword_similarity=get_settings().retrieval_keyword_min_similarity,
         document_ids=document_ids,
     )
     count = 0
@@ -732,7 +761,13 @@ def _stream(
             stop_reason=result.stop_reason,
         )
         cut_off = result.stop_reason == "max_tokens" and not result.grounded
-        if result.stop_reason == "refusal" or not result.text or cut_off:
+        if result.unsafe:
+            # It repeated a prompt: never stored or shown as an answer (addresses are stripped, not refused).
+            # The stored content is the plain message, not what the model wrote.
+            record.update(outcome="error", content=UNSAFE_MESSAGE)
+            record["extra"]["error"] = "unsafe_output"
+            yield _sse("error", {"code": "unsafe_output", "message": UNSAFE_MESSAGE})
+        elif result.stop_reason == "refusal" or not result.text or cut_off:
             # Declined by a safety classifier even after the fallback, nothing usable came back, or cut
             # off at the token cap before any citation (not a refusal: the documents may well cover it):
             # an error, not an answer, whatever partial text was shown.
@@ -950,6 +985,9 @@ def _stream(
                 "conversation_id": str(turn.conversation_id),
                 "message_id": str(message_id),
                 "outcome": record["outcome"],
+                # The answer as stored: uncited lines the stream showed are gone (answer/ground.py), so
+                # the browser replaces the streamed text with this one.
+                "text": record["content"] if record["outcome"] == "answered" else None,
                 "citations": record["citations"],
                 "metrics": record["metrics"],
             },

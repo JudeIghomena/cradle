@@ -131,14 +131,43 @@ export async function removeDocument(id: string): Promise<Done> {
 
 export type CatalogueItem = { id: string; title: string; page_count: number | null };
 
-/** GET /api/library/catalogue: public labels not yet in the library; null when it could not be read. */
-export async function loadCatalogue(): Promise<CatalogueItem[] | null> {
+export type Catalogue = { rows: CatalogueItem[]; total: number };
+export type CatalogueQuery = { q: string; offset: number };
+
+/** The catalogue as shown: the search it answers, and the labels loaded so far. */
+export type CatalogueView = Catalogue & { q: string };
+
+/**
+ * The catalogue after a page arrives for search q at offset. A first page replaces what is shown; a later
+ * page is added only when it answers the search already shown, so a "Show more" page for an older search
+ * never replaces the list (earlier pages would be lost) or mixes two searches.
+ */
+export function mergeCataloguePage(cur: CatalogueView | null, q: string, offset: number, page: Catalogue): CatalogueView | null {
+  if (offset === 0) return { q, rows: page.rows, total: page.total };
+  if (!cur || cur.q !== q) return cur;
+  const seen = new Set(cur.rows.map((r) => r.id));
+  return { q, rows: [...cur.rows, ...page.rows.filter((r) => !seen.has(r.id))], total: page.total };
+}
+
+/** Labels per page of the catalogue, the API's default. */
+export const CATALOGUE_PAGE = 24;
+
+/**
+ * GET /api/library/catalogue?q=&limit=&offset=: public labels not yet in the library whose title matches q,
+ * ordered by title, with the total that match. null when it could not be read.
+ */
+export async function loadCatalogue(query: CatalogueQuery = { q: "", offset: 0 }, signal?: AbortSignal): Promise<Catalogue | null> {
+  const params = new URLSearchParams({ limit: String(CATALOGUE_PAGE), offset: String(query.offset) });
+  if (query.q) params.set("q", query.q);
   try {
-    const response = await fetch("/api/library/catalogue", { credentials: "same-origin", headers: JSON_HEADERS });
+    const response = await fetch(`/api/library/catalogue?${params.toString()}`, { credentials: "same-origin", headers: JSON_HEADERS, signal });
     if (!response.ok) return null;
-    const rows: unknown = await response.json();
-    if (!Array.isArray(rows)) return null;
-    return rows.filter(isRow).map((r) => ({ id: r.id as string, title: r.title as string, page_count: num(r.page_count) }));
+    const raw: unknown = await response.json();
+    const body = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+    if (!Array.isArray(body.rows)) return null;
+    const rows = body.rows.filter(isRow).map((r) => ({ id: r.id as string, title: r.title as string, page_count: num(r.page_count) }));
+    const total = num(body.total);
+    return { rows, total: total ?? rows.length };
   } catch {
     return null;
   }
@@ -190,8 +219,8 @@ export function uploadFile(file: File, maxBytes: number, onProgress: (fraction: 
   });
 }
 
-/** Being read: uploaded and waiting, or processing. */
-export const isReading = (doc: Doc) => doc.status === "uploaded" || doc.status === "processing";
+/** Being read: uploaded and waiting, queued in a bulk import, or processing. */
+export const isReading = (doc: Doc) => doc.status === "uploaded" || doc.status === "queued" || doc.status === "processing";
 
 /** "FDA label" for a shared label; for an upload, what the file is. */
 export function kindLabel(doc: Doc): string {

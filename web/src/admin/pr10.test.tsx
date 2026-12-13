@@ -2,9 +2,9 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { questionDetailOf, questionsOf, setIdOf } from "./api";
+import { type ActivityRow, bulkResultOf, questionDetailOf, questionsOf, setIdLines, setIdOf } from "./api";
 import { duration, embedderName, modelName, storage } from "./format";
-import { dayHeading, groupByDay, placeOf } from "./pages/Activity";
+import { dayHeading, groupByDay, placeOf, sentenceOf } from "./pages/Activity";
 import { stageTime } from "./pages/Questions";
 
 vi.mock("../shared/navigate", () => ({ navigate: vi.fn() }));
@@ -243,7 +243,7 @@ describe("library", () => {
     await waitFor(() => expect(params(lastCall("/api/admin/library")!.url).offset).toBe("20"));
   });
 
-  it("gives shared labels Reprocess and Delete, and people's documents only View person", async () => {
+  it("gives shared labels Rename, Reprocess and Delete, and people's documents only View person", async () => {
     api();
     at("/library");
     render(<App />);
@@ -251,7 +251,7 @@ describe("library", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "More actions for Glucophage (metformin)" }));
     let menu = screen.getByRole("menu");
-    expect(within(menu).getAllByRole("menuitem").map((b) => b.textContent)).toEqual(["Reprocess", "Delete"]);
+    expect(within(menu).getAllByRole("menuitem").map((b) => b.textContent)).toEqual(["Rename", "Reprocess", "Delete"]);
     fireEvent.click(within(menu).getByRole("menuitem", { name: "Reprocess" }));
     await waitFor(() => expect(lastCall("/api/admin/documents/d1/reprocess", "POST")).toBeTruthy());
     expect(screen.queryByRole("menu")).toBeNull();
@@ -356,6 +356,194 @@ describe("library", () => {
     fireEvent.click(screen.getByRole("button", { name: "Rebuild index" }));
     fireEvent.click(within(dialog("reindex")).getByRole("button", { name: "Rebuild index" }));
     expect(await within(dialog("reindex")).findByText("A rebuild is already running.")).toBeTruthy();
+  });
+});
+
+describe("library additions (PR 11)", () => {
+  type Lib = typeof LIBRARY;
+
+  it("renames a shared label: the dialog starts with the title, sends the trimmed title and the row shows it", async () => {
+    api();
+    replies["PATCH /api/admin/documents/d1"] = { status: 200, body: { id: "d1", title: "Glucophage XR (metformin)" } };
+    at("/library");
+    render(<App />);
+    await screen.findByText("Glucophage (metformin)");
+    fireEvent.click(screen.getByRole("button", { name: "More actions for Glucophage (metformin)" }));
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Rename" }));
+    const rename = dialog("rename-shared");
+    await waitFor(() => expect(rename.open).toBe(true));
+    expect(within(rename).getByText("Rename shared label")).toBeTruthy();
+    const field = within(rename).getByLabelText("Title") as HTMLInputElement;
+    expect(field.value).toBe("Glucophage (metformin)");
+    expect(field.maxLength).toBe(200);
+    const save = within(rename).getByRole("button", { name: "Save" }) as HTMLButtonElement;
+    // Unchanged or blank titles cannot be saved.
+    expect(save.disabled).toBe(true);
+    fireEvent.change(field, { target: { value: "   " } });
+    expect(save.disabled).toBe(true);
+
+    // The next read of the library carries the new title; the source line is unchanged.
+    const lib = library as Lib;
+    library = { ...lib, rows: lib.rows.map((r) => (r.id === "d1" ? { ...r, title: "Glucophage XR (metformin)" } : r)) };
+    fireEvent.change(field, { target: { value: "  Glucophage XR (metformin)  " } });
+    fireEvent.click(save);
+    await waitFor(() => expect(lastCall("/api/admin/documents/d1", "PATCH")!.body).toEqual({ title: "Glucophage XR (metformin)" }));
+    await waitFor(() => expect(rename.open).toBe(false));
+    const row = await waitFor(() => rowOf("Glucophage XR (metformin)"));
+    expect(within(row).getByText("DailyMed, set 4a0166c7")).toBeTruthy();
+    expect(screen.queryByText("Glucophage (metformin)")).toBeNull();
+  });
+
+  it("keeps the rename dialog open with the API's message when a rename is refused", async () => {
+    api();
+    replies["PATCH /api/admin/documents/d1"] = { status: 400, body: { error: "Use 1 to 200 characters." } };
+    at("/library");
+    render(<App />);
+    await screen.findByText("Glucophage (metformin)");
+    fireEvent.click(screen.getByRole("button", { name: "More actions for Glucophage (metformin)" }));
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Rename" }));
+    const rename = dialog("rename-shared");
+    await waitFor(() => expect(rename.open).toBe(true));
+    fireEvent.change(within(rename).getByLabelText("Title"), { target: { value: "New name" } });
+    fireEvent.click(within(rename).getByRole("button", { name: "Save" }));
+    expect(await within(rename).findByText("Use 1 to 200 characters.")).toBeTruthy();
+    expect(rename.open).toBe(true);
+  });
+
+  it("adds several labels: sends the normalised list, shows the accepted count and every skipped reason", async () => {
+    api();
+    replies["POST /api/admin/documents/dailymed/bulk"] = {
+      status: 202,
+      body: {
+        accepted: ["4a0166c7-1234-4abc-8def-0123456789ab", "5b0166c7-1234-4abc-8def-0123456789ab"],
+        skipped: [
+          { set_id: "not-a-set-id", reason: "invalid" },
+          { set_id: "4a0166c7-1234-4abc-8def-0123456789ab", reason: "duplicate" },
+          { set_id: "59743092-1234-4abc-8def-0123456789ab", reason: "already shared" },
+        ],
+      },
+    };
+    at("/library");
+    render(<App />);
+    await screen.findByText("Glucophage (metformin)");
+    fireEvent.click(screen.getByRole("button", { name: "Add shared label" }));
+    const add = dialog("add-shared");
+    fireEvent.click(within(add).getByRole("button", { name: "Add several" }));
+    const box = within(add).getByLabelText("DailyMed set IDs") as HTMLTextAreaElement;
+    expect(box.tagName).toBe("TEXTAREA");
+    expect(box.placeholder).toBe("One set ID per line, up to 50");
+    // One ID mode's PDF drop is not offered for several.
+    expect(within(add).queryByRole("button", { name: "Choose a label PDF" })).toBeNull();
+    fireEvent.change(box, {
+      target: {
+        value: "  4A0166C7-1234-4ABC-8DEF-0123456789AB \n\n5b0166c7-1234-4abc-8def-0123456789ab\r\nnot-a-set-id\n4a0166c7-1234-4abc-8def-0123456789ab\n59743092-1234-4abc-8def-0123456789AB\n",
+      },
+    });
+    fireEvent.click(within(add).getByRole("button", { name: "Add labels" }));
+    await waitFor(() =>
+      expect(lastCall("/api/admin/documents/dailymed/bulk", "POST")!.body).toEqual({
+        set_ids: [
+          "4a0166c7-1234-4abc-8def-0123456789ab",
+          "5b0166c7-1234-4abc-8def-0123456789ab",
+          "not-a-set-id",
+          "4a0166c7-1234-4abc-8def-0123456789ab",
+          "59743092-1234-4abc-8def-0123456789ab",
+        ],
+      }),
+    );
+    expect(await within(add).findByText("Adding 2 labels. They appear below as each one is read.")).toBeTruthy();
+    const skipped = [...add.querySelectorAll(".bulk-skipped li")].map((li) => li.textContent);
+    expect(skipped).toEqual([
+      "not-a-set-id is not a valid set ID",
+      "4a0166c7-1234-4abc-8def-0123456789ab is listed more than once",
+      "59743092-1234-4abc-8def-0123456789ab is already shared",
+    ]);
+    // The dialog stays open to show the result, and the single import route was never used.
+    expect(add.open).toBe(true);
+    expect(calls.some((c) => c.url === "/api/admin/documents/dailymed")).toBe(false);
+    // Closing clears the mode: the next open shows the single set ID field.
+    fireEvent.click(within(add.querySelector(".modal-foot") as HTMLElement).getByRole("button", { name: "Close" }));
+    expect(add.open).toBe(false);
+    // jsdom's dialog stand in does not fire close on its own, as browsers do.
+    fireEvent(add, new Event("close"));
+    fireEvent.click(screen.getByRole("button", { name: "Add shared label" }));
+    expect(within(add).getByLabelText("DailyMed set ID").tagName).toBe("INPUT");
+    expect(add.querySelector(".bulk-skipped")).toBeNull();
+  });
+
+  it("refuses more than 50 set IDs before sending, and shows a refused bulk request's message", async () => {
+    api();
+    replies["POST /api/admin/documents/dailymed/bulk"] = { status: 429, body: { error: "One bulk import every 10 minutes. Try again later." } };
+    at("/library");
+    render(<App />);
+    await screen.findByText("Glucophage (metformin)");
+    fireEvent.click(screen.getByRole("button", { name: "Add shared label" }));
+    const add = dialog("add-shared");
+    fireEvent.click(within(add).getByRole("button", { name: "Add several" }));
+    const box = within(add).getByLabelText("DailyMed set IDs");
+    const many = Array.from({ length: 51 }, (_, i) => `4a0166c7-1234-4abc-8def-${String(i).padStart(12, "0")}`).join("\n");
+    fireEvent.change(box, { target: { value: many } });
+    fireEvent.click(within(add).getByRole("button", { name: "Add labels" }));
+    expect(await within(add).findByText("One set ID per line, up to 50.")).toBeTruthy();
+    expect(lastCall("/bulk", "POST")).toBeUndefined();
+    fireEvent.change(box, { target: { value: "4a0166c7-1234-4abc-8def-0123456789ab" } });
+    fireEvent.click(within(add).getByRole("button", { name: "Add labels" }));
+    expect(await within(add).findByText("One bulk import every 10 minutes. Try again later.")).toBeTruthy();
+    expect(within(add).queryByText(/^Adding/)).toBeNull();
+  });
+
+  it("reads the bulk answer tolerantly and splits the lines", () => {
+    expect(bulkResultOf({ accepted: ["a", 3], skipped: [{ set_id: "b", reason: "already_shared" }, { set_id: "c", reason: "odd" }, "x"] })).toEqual({
+      accepted: ["a"],
+      skipped: [
+        { setId: "b", reason: "already_shared" },
+        { setId: "c", reason: "other" },
+      ],
+    });
+    expect(bulkResultOf(null)).toEqual({ accepted: [], skipped: [] });
+    expect(setIdLines(" A \r\n\n b\n")).toEqual(["a", "b"]);
+  });
+
+  it("writes the bulk import sentence, with the skipped count as a second line only when above 0", () => {
+    const row = (details: Record<string, unknown>): ActivityRow => ({
+      id: "10",
+      at: iso(0),
+      actor: { name: "Ops Ada", email: "ops-ada@cradlenest.app" },
+      action: "document.bulk_import",
+      target: { type: null, id: null, label: null },
+      reason: null,
+      details,
+      city: "Chicago",
+      browser: "Safari",
+      os: "macOS",
+    });
+    const some = sentenceOf(row({ count: 12, skipped: 3 }));
+    render(<p>{some.text}</p>);
+    expect(document.querySelector("p")!.textContent).toBe("ops-ada started adding 12 shared labels from DailyMed");
+    expect(some.meta).toBe("3 skipped");
+    const none = sentenceOf(row({ count: 1, skipped: 0 }));
+    expect(none.meta).toBe("From Chicago, Safari on macOS");
+    cleanup();
+    render(<p>{none.text}</p>);
+    expect(document.querySelector("p")!.textContent).toBe("ops-ada started adding 1 shared label from DailyMed");
+  });
+
+  it("writes the rename sentence with both titles as text", () => {
+    const row: ActivityRow = {
+      id: "9",
+      at: iso(0),
+      actor: { name: "Ops Ada", email: "ops-ada@cradlenest.app" },
+      action: "document.rename",
+      target: { type: "document", id: "d1", label: "Glucophage XR" },
+      reason: null,
+      details: { from: "Glucophage", to: "<b>Glucophage XR</b>" },
+      city: null,
+      browser: null,
+      os: null,
+    };
+    render(<p>{sentenceOf(row).text}</p>);
+    expect(document.querySelector("p")!.textContent).toBe("ops-ada renamed the shared label Glucophage to <b>Glucophage XR</b>");
+    expect(document.querySelectorAll("p b")).toHaveLength(3);
   });
 });
 

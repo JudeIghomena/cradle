@@ -26,6 +26,7 @@ from cradle.core.logging import log
 from cradle.embeddings import live
 from cradle.embeddings.client import Embedder, EmbeddingError, get_embedder, passage_text
 from cradle.ingest.chunk import ChunkDraft, chunk_document
+from cradle.ingest.injection import looks_like_instructions
 from cradle.ingest.parse import lines_for
 from cradle.models import Chunk, Document
 from cradle.storage import ObjectStore, get_store
@@ -36,9 +37,12 @@ NOT_SET_UP = "Processing is not set up yet. Delete the file and add it again lat
 EMBED_FAILED = "The search index could not be built. Delete the file and add it again."
 FAILED = "This file could not be processed. Delete it and add it again."
 RESTARTED = "Reading stopped when the server restarted. Reprocess to try again."
+RESTARTED_QUEUED = "Adding stopped when the server restarted. Reprocess to try again."
 # A document still uploaded or processing this long after reading started (or, if it never started, after
 # it was added) was left behind by a restart: in process tasks do not survive one.
 STALE_AFTER = timedelta(minutes=15)
+# A queued label (a bulk DailyMed import had not reached it) is left behind by a restart in the same way.
+LEFT_STATUSES = ("queued", "uploaded", "processing")
 # Passages per embedding call from the pipeline. Small enough that a label reports progress several times;
 # the embedder still splits further by its provider's own limits.
 EMBED_BATCH = 16
@@ -55,30 +59,38 @@ def section_count(drafts: Sequence[ChunkDraft]) -> int:
 
 
 def stale(now: datetime) -> ColumnElement[bool]:
-    """Uploaded or processing, and reading started (or, never started, the file was added) STALE_AFTER ago."""
+    """Queued, uploaded or processing, and reading started (or, never started, the row was added)
+    STALE_AFTER ago."""
     started = func.coalesce(Document.processing_started_at, Document.created_at)
-    left: ColumnElement[bool] = Document.status.in_(("uploaded", "processing")) & (
-        started < now - STALE_AFTER
-    )
+    left: ColumnElement[bool] = Document.status.in_(LEFT_STATUSES) & (started < now - STALE_AFTER)
     return left
 
 
 def is_stale(doc: Document, now: datetime) -> bool:
     started = doc.processing_started_at or doc.created_at
-    return doc.status in ("uploaded", "processing") and started is not None and started < now - STALE_AFTER
+    return doc.status in LEFT_STATUSES and started is not None and started < now - STALE_AFTER
 
 
 def fail_stale(db: Session, now: datetime | None = None) -> int:
     """At startup: every document (shared or a person's) a restart left mid reading is marked failed, so its
-    library shows the failure and it can be reprocessed or added again. Returns how many."""
+    library shows the failure and it can be reprocessed or added again. Every queued label fails too,
+    whatever its age: the bulk import worker that would reach it ran in the process that stopped.
+    Returns how many."""
+    when = now or _utcnow()
+    queued = db.execute(
+        update(Document)
+        .where(Document.status == "queued")
+        .values(status="failed", error=RESTARTED_QUEUED, pages_done=None)
+        .execution_options(synchronize_session=False)
+    )
     result = db.execute(
         update(Document)
-        .where(stale(now or _utcnow()))
+        .where(stale(when))
         .values(status="failed", error=RESTARTED, pages_done=None)
         .execution_options(synchronize_session=False)
     )
     db.commit()
-    return int(getattr(result, "rowcount", 0) or 0)
+    return int(getattr(queued, "rowcount", 0) or 0) + int(getattr(result, "rowcount", 0) or 0)
 
 
 class _Refused(Exception):
@@ -178,6 +190,7 @@ class Ingestor:
                 token_count=d.token_count,
                 embedding=vector,
                 embedding_next=following,
+                instruction_like=looks_like_instructions(f"{d.heading or ''}\n{d.text}"),
             )
             for d, vector, following in zip(drafts, vectors[model], nexts, strict=True)
         )

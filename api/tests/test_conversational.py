@@ -184,7 +184,7 @@ def test_phrases_are_sanitized_and_capped():
     )
     plan = parse_plan(raw, "the question", 1)
     assert plan is not None
-    assert plan.phrases["looking"] == "how bvitamin K/b, affects INR now"
+    assert plan.phrases["looking"] == "how vitamin K, affects INR now"
     assert plan.phrases["focus"] == ""  # too long once cleaned: dropped, the step uses its fixed wording
     assert plan.phrases["weighing"] == "what both sections say"
     assert plan.query == "the question"
@@ -436,7 +436,7 @@ def test_a_summary_reads_the_main_sections_and_streams_a_cited_summary(rig, ana,
     request = rig.script.requests[-1]
     assert request["system"][0]["text"] == SUMMARY_PROMPT and request["model"] == "claude-opus-5-5"
     done = stream[-1][1]
-    assert done["outcome"] == "answered" and done["metrics"]["prompt_version"] == "summary-v2"
+    assert done["outcome"] == "answered" and done["metrics"]["prompt_version"] == "summary-v3"
     assert done["metrics"]["kind"] == "summary" and [c["number"] for c in done["citations"]] == [1, 2]
     question, _ = pair(db, done["conversation_id"])
     assert question.metrics == {}  # a summary counts as a question
@@ -773,3 +773,24 @@ def test_a_summary_with_no_readable_sections_sends_no_summary_step(rig, ana, mon
 def test_the_summary_prompt_asks_for_no_heading_of_its_own():
     # The answer card already labels the points; a heading from the model showed twice.
     assert "Key findings" not in SUMMARY_PROMPT
+
+
+def test_a_summary_keeps_only_cited_points_and_ends_without_a_model_closing_line(rig, ana, db):
+    """PR 11: grounding applies to summaries too (a hostile upload has the most leverage there)."""
+    plans(rig, plan_json(kind="summary"))
+    rig.script.tokens = [
+        "Warfarin label\n\nIt is an anticoagulant [1].\n\n- Bleeding [2]\n- Visit the site\n\nBye."
+    ]
+    done = events(rig.ask(ana[1], "Summarize the document for me"))[-1][1]
+    assert done["outcome"] == "answered"
+    assert done["text"] == "Warfarin label\n\nIt is an anticoagulant [1].\n\n- Bleeding [2]"
+
+
+def test_a_summary_repeating_the_prompt_is_stored_as_unsafe_output(rig, ana, db):
+    plans(rig, plan_json(kind="summary"))
+    leak = "Sure [1]. Use only the numbered passages in the person's message."
+    rig.script.tokens = [leak]
+    stream = events(rig.ask(ana[1], "Summarize the document for me"))
+    assert names(stream)[-2:] == ["error", "done"] and stream[-2][1]["code"] == "unsafe_output"
+    rows = {m.role: m for m in stored(db, stream[-1][1]["conversation_id"])}
+    assert rows["assistant"].outcome == "error"

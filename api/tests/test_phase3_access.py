@@ -272,7 +272,7 @@ def test_c2_shared_label_is_invisible_until_added_and_again_after_removal(db, an
     before = _label_visible(a, db, user, h, label)
     assert not any(before.values()), f"before add: {before}"
     cat = a.req("GET", "/api/library/catalogue", h).json()
-    assert [c["id"] for c in cat] == [str(label.id)]  # catalogue lists it, by design
+    assert [c["id"] for c in cat["rows"]] == [str(label.id)]  # catalogue lists it, by design
 
     assert a.req("POST", f"/api/library/{label.id}", h).status_code == 201
     during = _label_visible(a, db, user, h, label)

@@ -115,8 +115,9 @@ def test_the_catalogue_lists_ready_shared_labels_not_yet_added_by_title(api, db,
     label(db, admin, "sertraline", status="processing")  # not ready
     add_document(db, ana[0], "lisinopril")  # private, even her own
     body = api.get("/api/library/catalogue", headers=ana[1]).json()
-    assert [c["id"] for c in body] == [str(atorvastatin.id), str(warfarin.id)]
-    assert set(body[0]) == {"id", "title", "page_count"}
+    assert set(body) == {"rows", "total"} and body["total"] == 2
+    assert [c["id"] for c in body["rows"]] == [str(atorvastatin.id), str(warfarin.id)]
+    assert set(body["rows"][0]) == {"id", "title", "page_count"}
 
 
 # Adding
@@ -135,7 +136,7 @@ def test_adding_a_label_puts_it_in_the_library_once(api, db, ana, admin):
     assert again.status_code == 200 and again.json()["id"] == str(doc.id)
     assert entries(db, ana[0]) == {doc.id}
     assert [d["id"] for d in api.get("/api/documents", headers=ana[1]).json()] == [str(doc.id)]
-    assert api.get("/api/library/catalogue", headers=ana[1]).json() == []
+    assert api.get("/api/library/catalogue", headers=ana[1]).json() == {"rows": [], "total": 0}
 
 
 def test_only_ready_shared_labels_can_be_added(api, db, ana, ben, admin):
@@ -221,7 +222,9 @@ def test_removing_a_label_from_one_library_leaves_the_others(api, db, ana, ben, 
     doc = label(db, admin, readers=[ana, ben])
     assert api.delete(f"/api/documents/{doc.id}", headers=ana[1]).status_code == 204
     assert api.get("/api/documents", headers=ana[1]).json() == []
-    assert [c["id"] for c in api.get("/api/library/catalogue", headers=ana[1]).json()] == [str(doc.id)]
+    assert [c["id"] for c in api.get("/api/library/catalogue", headers=ana[1]).json()["rows"]] == [
+        str(doc.id)
+    ]
     assert [d["id"] for d in api.get("/api/documents", headers=ben[1]).json()] == [str(doc.id)]
     assert entries(db, ben[0]) == {doc.id} and db.get(Document, doc.id) is not None
     assert api.delete(f"/api/documents/{doc.id}", headers=ana[1]).status_code == 404  # nothing left to remove
@@ -243,7 +246,7 @@ def test_ben_cannot_add_remove_read_or_count_anas_private_documents(api, db, ana
     assert api.delete(f"/api/documents/{secret.id}", headers=ben[1]).status_code == 404
     assert api.get(f"/api/documents/{secret.id}", headers=ben[1]).status_code == 404
     assert api.get("/api/documents", headers=ben[1]).json() == []
-    assert api.get("/api/library/catalogue", headers=ben[1]).json() == []
+    assert api.get("/api/library/catalogue", headers=ben[1]).json() == {"rows": [], "total": 0}
     assert entries(db, ben[0]) == set() and db.get(Document, secret.id) is not None
     [row] = api.get("/api/documents", headers=ana[1]).json()
     assert row["times_cited"] == 1

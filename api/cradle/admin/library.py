@@ -1,19 +1,22 @@
 """Netops library: every document, shared labels and people's uploads, plus adding a shared label from
-DailyMed by set id and reprocessing a shared label.
+DailyMed by set id (one, or up to 50 at once), renaming and reprocessing a shared label.
 
 People's documents are read only here: admins see the title, owner and counts, and the write routes
 (reprocess, delete) answer 404 for them as for an unknown id.
 """
 
+import unicodedata
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import BackgroundTasks, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import ColumnElement, distinct, func, or_, select
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -24,19 +27,31 @@ from cradle.auth.avatars import url_for_viewer
 from cradle.auth.deps import admin_write_allowed, require_admin
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
-from cradle.core.logging import log
-from cradle.documents.dailymed import DailyMedClient, DailyMedError, get_dailymed, normalise_set_id
-from cradle.documents.files import FileRefused, check_file
+from cradle.core.logging import in_request_context, log
+from cradle.documents.dailymed import (
+    DailyMedClient,
+    DailyMedError,
+    LabelInfo,
+    get_dailymed,
+    normalise_set_id,
+)
+from cradle.documents.files import CheckedFile, FileRefused, check_file
 from cradle.documents.routes import NOT_FOUND, _store_document, _upload_allowed
 from cradle.ingest.pipeline import Ingestor, get_ingestor, is_stale
 from cradle.models import Chunk, Document, Message, User
-from cradle.storage import ObjectStore, get_store
+from cradle.storage import ObjectStore, get_store, new_key
 
 PERIOD_DAYS = 14
 DAILYMED = "dailymed"
 ALREADY_SHARED = "This label is already in the shared library."
 STILL_READING = "This label is still being read. Wait for it to finish, then try again."
 NOT_A_PDF = "DailyMed did not send a PDF for this label, so nothing was added."
+TITLE_RULE = "Enter a title of 1 to 200 characters."
+TOO_MANY_BULK = "You can add several labels once every 10 minutes. Try again later."
+NOT_SAVED = "The file could not be saved. Reprocess to try again."
+IMPORT_FAILED = "This label could not be added. Reprocess to try again."
+BULK_MAX = 50
+TITLE_CHARS = 200
 Filter = Literal["all", "shared", "people", "failed"]
 
 
@@ -65,7 +80,7 @@ class LibraryRow(BaseModel):
     pages: int | None
     passages: int
     cited_14d: int
-    status: str  # uploaded, processing, ready or failed
+    status: str  # queued (a bulk import has not reached it yet), uploaded, processing, ready or failed
     error: str | None
     added: datetime
 
@@ -276,6 +291,42 @@ def _dailymed_error(request: Request, exc: DailyMedError) -> JSONResponse:
     )
 
 
+class LabelFetchFailed(Exception):
+    """A plain message safe to show. upstream: DailyMed itself failed (the single import answers with its
+    own status, 404, 413 or 502), otherwise the file was refused (422)."""
+
+    def __init__(self, status: int, message: str, *, upstream: bool):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+        self.upstream = upstream
+
+
+def fetch_label(
+    dailymed: DailyMedClient, set_id: str, settings: Settings
+) -> tuple[LabelInfo, bytes, CheckedFile]:
+    """The one DailyMed import path, for a single label and for each label of a bulk import: the fixed
+    host, no redirects, the size cap as the body streams, the metadata check and the PDF check."""
+    try:
+        info = dailymed.metadata(set_id)
+        data = dailymed.label_pdf(set_id, settings.upload_max_bytes)
+    except DailyMedError as exc:
+        log.warning("dailymed.failed", status=exc.status)
+        raise LabelFetchFailed(exc.status, exc.message, upstream=True) from exc
+    filename = f"{set_id}.pdf"  # a .pdf name: check_file refuses any bytes that are not a real PDF
+    try:
+        checked = check_file(data, filename, max_pages=settings.upload_max_pages)
+    except FileRefused as exc:
+        raise LabelFetchFailed(422, str(exc), upstream=False) from exc
+    if checked.mime_type != "application/pdf":
+        raise LabelFetchFailed(422, NOT_A_PDF, upstream=False)
+    return info, data, checked
+
+
+def shared_upload_details(filename: str, title: str, set_id: str, version: str) -> dict[str, str]:
+    return {"filename": filename, "title": title, "source": DAILYMED, "set_id": set_id, "version": version}
+
+
 @router.post("/documents/dailymed", status_code=201, response_model=LibraryRow)
 def import_dailymed(
     body: DailyMedImport,
@@ -298,22 +349,15 @@ def import_dailymed(
         raise HTTPException(409, ALREADY_SHARED)
     db.commit()  # no transaction or connection held while DailyMed answers
     try:
-        info = dailymed.metadata(set_id)
-        data = dailymed.label_pdf(set_id, settings.upload_max_bytes)
-    except DailyMedError as exc:
-        log.warning("dailymed.failed", status=exc.status)
-        return _dailymed_error(request, exc)
-    filename = f"{set_id}.pdf"  # a .pdf name: check_file refuses any bytes that are not a real PDF
-    try:
-        checked = check_file(data, filename, max_pages=settings.upload_max_pages)
-    except FileRefused as exc:
-        raise HTTPException(422, str(exc)) from exc
-    if checked.mime_type != "application/pdf":
-        raise HTTPException(422, NOT_A_PDF)
+        info, data, checked = fetch_label(dailymed, set_id, settings)
+    except LabelFetchFailed as exc:
+        if exc.upstream:
+            return _dailymed_error(request, DailyMedError(exc.status, exc.message))
+        raise HTTPException(422, exc.message) from exc
     try:
         doc = _store_document(
             data,
-            (filename, checked),
+            (f"{set_id}.pdf", checked),
             admin,
             "shared",
             db,
@@ -323,8 +367,240 @@ def import_dailymed(
         )
     except IntegrityError as exc:  # imported by someone else while this one was fetching
         raise HTTPException(409, ALREADY_SHARED) from exc
-    background.add_task(ingestor.run, doc.id)  # runs after the response is sent
+    background.add_task(in_request_context(ingestor.run), doc.id)  # runs after the response is sent
     return library_row(db, doc, admin)
+
+
+# Bulk DailyMed import
+
+SetId = Annotated[str, StringConstraints(max_length=100)]
+SkipReason = Literal["invalid", "duplicate", "already shared"]
+
+
+class BulkImport(BaseModel):
+    set_ids: list[SetId] = Field(min_length=1, max_length=BULK_MAX)
+
+
+class Skipped(BaseModel):
+    set_id: str
+    reason: SkipReason
+
+
+class BulkAccepted(BaseModel):
+    accepted: list[str]
+    skipped: list[Skipped]
+
+
+def placeholder_title(set_id: str) -> str:
+    return f"DailyMed set {set_id[:8]}"
+
+
+@dataclass
+class BulkImporter:
+    """Imports queued labels one at a time with the single import's code, then ingests each. A failure
+    marks that row failed with a plain message and moves on. Runs as one background task per request."""
+
+    ingestor: Ingestor
+    dailymed: DailyMedClient
+    settings: Settings
+
+    def run(self, document_ids: Sequence[uuid.UUID]) -> None:
+        for document_id in document_ids:
+            try:
+                if self._import(document_id):
+                    self.ingestor.run(document_id)
+            except Exception:
+                log.exception("bulk_import.crashed", document_id=str(document_id))
+                self._fail(document_id, IMPORT_FAILED)
+
+    def _import(self, document_id: uuid.UUID) -> bool:
+        with self.ingestor.sessions() as db:
+            doc = db.get(Document, document_id)
+            if doc is None or doc.status != "queued" or not doc.source_ref:  # deleted meanwhile
+                return False
+            set_id = doc.source_ref
+            db.commit()  # no transaction held while DailyMed answers
+        try:
+            info, data, checked = fetch_label(self.dailymed, set_id, self.settings)
+        except LabelFetchFailed as exc:
+            self._fail(document_id, exc.message)
+            return False
+        key = new_key()
+        try:
+            self.ingestor.store.put(key, data, checked.mime_type)
+        except Exception:
+            log.exception("bulk_import.store_failed", document_id=str(document_id))
+            self._fail(document_id, NOT_SAVED)
+            return False
+        try:
+            with self.ingestor.sessions() as db:
+                doc = db.execute(
+                    select(Document).where(Document.id == document_id).with_for_update()
+                ).scalar_one_or_none()
+                if doc is None or doc.status != "queued":
+                    db.rollback()
+                    self.ingestor.store.delete(key)
+                    return False
+                filename = f"{set_id}.pdf"
+                if doc.title == placeholder_title(set_id):  # an admin may have renamed it while queued
+                    doc.title = info.title
+                doc.filename, doc.r2_key = filename, key
+                doc.mime_type, doc.size_bytes, doc.page_count = (
+                    checked.mime_type,
+                    len(data),
+                    checked.page_count,
+                )
+                doc.source_version, doc.status, doc.error = info.version, "uploaded", None
+                doc.processing_started_at = datetime.now(UTC)
+                audit.record(
+                    db,
+                    "document.shared_upload",
+                    actor_id=doc.owner_id,
+                    target_type="document",
+                    target_id=str(doc.id),
+                    details=shared_upload_details(filename, doc.title, set_id, info.version),
+                )
+                db.commit()
+        except Exception:
+            self.ingestor.store.delete(key)  # no orphaned file when the row could not be written
+            raise
+        log.info("bulk_import.fetched", document_id=str(document_id), size=len(data))
+        return True
+
+    def _fail(self, document_id: uuid.UUID, message: str) -> None:
+        with self.ingestor.sessions() as db:
+            db.rollback()
+            doc = db.get(Document, document_id)
+            if doc is not None and doc.status in ("queued", "uploaded"):
+                doc.status, doc.error = "failed", message
+                db.commit()
+        log.warning("bulk_import.failed", document_id=str(document_id))
+
+
+def get_bulk_importer(
+    ingestor: Ingestor = Depends(get_ingestor),
+    dailymed: DailyMedClient = Depends(get_dailymed),
+    settings: Settings = Depends(get_settings),
+) -> BulkImporter:
+    return BulkImporter(ingestor=ingestor, dailymed=dailymed, settings=settings)
+
+
+@router.post("/documents/dailymed/bulk", status_code=202)
+def import_dailymed_bulk(
+    body: BulkImport,
+    request: Request,
+    background: BackgroundTasks,
+    admin: User = Depends(admin_write_allowed),
+    db: Session = Depends(get_db),
+    importer: BulkImporter = Depends(get_bulk_importer),
+) -> BulkAccepted:
+    """Queue up to 50 labels by set id. Each accepted id is a library row at once (status queued); one
+    background worker then imports them one at a time. Its own allowance: one request per 10 minutes."""
+    skipped: list[Skipped] = []
+    wanted: list[str] = []
+    for raw in body.set_ids:
+        try:
+            set_id = normalise_set_id(raw)
+        except DailyMedError:
+            skipped.append(Skipped(set_id=raw.strip()[:100], reason="invalid"))
+            continue
+        if set_id in wanted:
+            skipped.append(Skipped(set_id=set_id, reason="duplicate"))
+        else:
+            wanted.append(set_id)
+    shared = set(
+        db.execute(
+            select(Document.source_ref)
+            .where(
+                Document.visibility == "shared",
+                Document.source_kind == DAILYMED,
+                Document.source_ref.in_(wanted),
+            )
+            .limit(BULK_MAX)
+        ).scalars()
+    )
+    fresh = [set_id for set_id in wanted if set_id not in shared]
+    # The allowance is spent only by a request that queues something.
+    if fresh and not request.app.state.bulk_import_throttle.allow(str(admin.id)):
+        raise HTTPException(429, TOO_MANY_BULK)
+    added: dict[str, uuid.UUID] = {}
+    if fresh:
+        rows = db.execute(
+            insert(Document)
+            .values(
+                [
+                    {
+                        "id": uuid.uuid4(),
+                        "owner_id": admin.id,
+                        "visibility": "shared",
+                        "title": placeholder_title(set_id),
+                        "filename": f"{set_id}.pdf",
+                        "r2_key": new_key(),  # nothing is stored under it until the import reaches the row
+                        "mime_type": "application/pdf",
+                        "size_bytes": 0,
+                        "status": "queued",
+                        "source_kind": DAILYMED,
+                        "source_ref": set_id,
+                    }
+                    for set_id in fresh
+                ]
+            )
+            .on_conflict_do_nothing()  # shared by someone else since the check above
+            .returning(Document.id, Document.source_ref)
+        ).all()
+        added = {row.source_ref: row.id for row in rows}
+    accepted = [set_id for set_id in fresh if set_id in added]
+    skipped += [Skipped(set_id=set_id, reason="already shared") for set_id in wanted if set_id not in added]
+    audit.record(
+        db,
+        "document.bulk_import",
+        actor_id=admin.id,
+        details={"count": len(accepted), "skipped": len(skipped)},
+    )
+    db.commit()
+    if accepted:
+        background.add_task(in_request_context(importer.run), [added[set_id] for set_id in accepted])
+    return BulkAccepted(accepted=accepted, skipped=skipped)
+
+
+# Rename
+
+
+class Rename(BaseModel):
+    title: str = Field(max_length=1000)  # checked by clean_title, so the message can say what is wrong
+
+
+def clean_title(raw: str) -> str:
+    """Trimmed, 1 to 200 characters, no control or format characters (a title shows everywhere)."""
+    title = raw.strip()
+    if not 1 <= len(title) <= TITLE_CHARS or any(unicodedata.category(ch)[0] == "C" for ch in title):
+        raise HTTPException(422, TITLE_RULE)
+    return title
+
+
+@router.patch("/documents/{document_id}")
+def rename(
+    document_id: uuid.UUID,
+    body: Rename,
+    admin: User = Depends(admin_write_allowed),
+    db: Session = Depends(get_db),
+) -> LibraryRow:
+    """Rename a shared label. People's documents answer 404, as an unknown id does. The DailyMed source
+    line is unchanged."""
+    title = clean_title(body.title)
+    doc = _shared(db, document_id)
+    before = doc.title
+    doc.title = title
+    audit.record(
+        db,
+        "document.rename",
+        actor_id=admin.id,
+        target_type="document",
+        target_id=str(doc.id),
+        details={"from": before, "to": title},
+    )
+    db.commit()
+    return library_row(db, doc)
 
 
 # Reprocess
@@ -347,16 +623,19 @@ def reprocess(
     admin: User = Depends(admin_write_allowed),
     db: Session = Depends(get_db),
     ingestor: Ingestor = Depends(get_ingestor),
+    importer: BulkImporter = Depends(get_bulk_importer),
 ) -> LibraryRow:
-    """Read a shared label again from its stored file (new passages replace the old ones)."""
+    """Read a shared label again from its stored file (new passages replace the old ones). A bulk imported
+    label DailyMed never sent (a failure or a restart before its turn) is fetched again by its set id."""
     doc = _shared(db, document_id)
     now = datetime.now(UTC)
     # A label a restart left mid reading is stale (ingest/pipeline.py) and can be read again.
-    if doc.status in ("uploaded", "processing") and not is_stale(doc, now):
+    if doc.status in ("queued", "uploaded", "processing") and not is_stale(doc, now):
         raise HTTPException(409, STILL_READING)
+    never_fetched = doc.source_kind == DAILYMED and doc.size_bytes == 0 and bool(doc.source_ref)
     before = doc.status
     # Reading counts as started now, so the label is not stale again until STALE_AFTER passes.
-    doc.status, doc.error, doc.processing_started_at = "uploaded", None, now
+    doc.status, doc.error, doc.processing_started_at = "queued" if never_fetched else "uploaded", None, now
     audit.record(
         db,
         "document.reprocess",
@@ -366,5 +645,8 @@ def reprocess(
         details={"title": doc.title, "from": before},
     )
     db.commit()
-    background.add_task(ingestor.run, doc.id)
+    if never_fetched:
+        background.add_task(in_request_context(importer.run), [doc.id])
+    else:
+        background.add_task(in_request_context(ingestor.run), doc.id)
     return library_row(db, doc)

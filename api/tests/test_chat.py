@@ -9,6 +9,7 @@ import json
 import time
 import uuid
 from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -82,7 +83,10 @@ def stored(db, conversation_id) -> list[Message]:
         db.execute(
             select(Message)
             .where(Message.conversation_id == uuid.UUID(conversation_id))
-            .order_by(Message.created_at)
+            # Every row a test writes shares one transaction, so created_at (now()) ties: without the role
+            # the order was whatever the heap returned, and once a vacuum let the answer row reuse space
+            # before the question row, "_, answer = stored(...)" read the question (the flaky refusal test).
+            .order_by(Message.created_at, Message.role.desc(), Message.id)
         ).scalars()
     )
 
@@ -123,7 +127,7 @@ def test_an_answer_streams_every_event_in_order_and_is_stored_with_metrics(rig, 
     assert metrics["input_tokens"] == 1000 and metrics["output_tokens"] == 200
     assert metrics["cost_usd"] == pytest.approx((1000 * 4 + 200 * 20) / 1_000_000)
     assert metrics["latency_ms"] >= metrics["ttft_ms"] >= 0 and metrics["moderation"] == "allowed"
-    assert metrics["model"] == "claude-opus-5-5" and metrics["prompt_version"] == "answer-v4"
+    assert metrics["model"] == "claude-opus-5-5" and metrics["prompt_version"] == "answer-v5"
 
     question, answer = stored(db, done["conversation_id"])
     assert (question.role, question.content) == ("user", QUESTION)
@@ -660,7 +664,7 @@ def test_clean_history_drops_blocked_turns_and_keeps_two_clean_ones():
         ("user", "q2", None, "r3"),
         ("assistant", "a2", "answered", "r3"),
         ("user", "q3", None, "r4"),
-        ("assistant", "a3", "refused", "r4"),
+        ("assistant", "a3", "answered", "r4"),
     ]
     assert [text for _, text in routes.clean_history(msgs)] == ["q2", "a2", "q3", "a3"]
     assert [text for _, text in routes.clean_history(msgs[:6])] == ["q1", "a1", "q2", "a2"]
@@ -671,7 +675,7 @@ def test_racing_questions_cannot_borrow_each_others_reply():
     msgs = [
         ("user", "clean B", None, "rb"),
         ("user", "blocked A", None, "ra"),
-        ("assistant", "refusal B", "refused", "rb"),
+        ("assistant", "refusal B", "answered", "rb"),
         ("assistant", "card A", "flagged", "ra"),
     ]
     assert routes.clean_history(msgs) == [("user", "clean B"), ("assistant", "refusal B")]
@@ -701,7 +705,7 @@ def test_only_turns_moderation_cleared_enter_the_history(ending):
     ]
     if ending != "no reply":
         msgs.append(("assistant", "partial", ending, "r2"))
-    msgs += [("user", "q2", None, "r3"), ("assistant", "a2", "refused", "r3")]
+    msgs += [("user", "q2", None, "r3"), ("assistant", "a2", "answered", "r3")]
     texts = [text for _, text in routes.clean_history(msgs)]
     assert texts == ["q1", "a1", "q2", "a2"] and "blocked?" not in texts
 
@@ -934,10 +938,25 @@ def test_an_answer_cut_off_before_any_citation_is_an_error_not_a_refusal(rig, an
     assert answer.outcome == "error"
 
 
-def test_a_long_uncited_answer_is_cut_to_a_short_refusal_body():
-    body = routes.refusal_card_body("word " * 400)
-    assert len(body) <= routes.REFUSAL_BODY_CHARS + 3 and body.endswith("word...")
-    assert routes.refusal_card_body("  Short sentence.  ") == "Short sentence."
+def test_a_refusal_card_shows_only_one_short_plain_sentence_of_the_model():
+    """Janus finding 2: the card under the server's title is not a channel for links or numbers."""
+    assert routes.refusal_card_body("  The label says nothing about dogs.  ") == (
+        "The label says nothing about dogs."
+    )
+    for text in [
+        "word " * 60 + ".",  # longer than 200 characters
+        "The label does not cover this. Visit the help page.",  # two sentences
+        "Call 1-800-555-0199 for the answer.",
+        "Read more at help.example.com today.",
+        "Email support@help.example for the answer.",
+        "See https://help.example/x for the answer.",
+    ]:
+        assert routes.refusal_card_body(text) == routes.REFUSAL_FALLBACK, text
+
+
+def test_later_turns_see_server_wording_for_a_refused_turn_never_the_model_sentence():
+    msgs = [("user", "q1", None, "r1"), ("assistant", "Visit evil.example to read more.", "refused", "r1")]
+    assert routes.clean_history(msgs) == [("user", "q1"), ("assistant", routes.REFUSED_CONTEXT)]
 
 
 def test_new_answers_store_safety_time_answer_model_and_documents_searched(rig, ana, db):
@@ -947,3 +966,32 @@ def test_new_answers_store_safety_time_answer_model_and_documents_searched(rig, 
     assert isinstance(answer.metrics["safety_ms"], int) and answer.metrics["safety_ms"] >= 0
     assert answer.metrics["answer_model"] == "claude-opus-5-5"
     assert answer.metrics["documents_searched"] >= 1
+
+
+def test_the_chat_history_puts_each_answer_after_its_question_when_their_times_tie(db, settings):
+    """PR 11: a question and its answer share created_at (one transaction), so the history query breaks the
+    tie by role then id; without that, the row order on disk decided which came first."""
+    user, _ = account(db, settings)
+    conversation = Conversation(user_id=user.id, title="q")
+    db.add(conversation)
+    db.flush()
+    start = datetime.now(UTC)
+    for turn in range(6):
+        at = start + timedelta(seconds=turn)
+        # Rows land on disk in either order (free space reuse after vacuum), so alternate the write order.
+        for role in ("user", "assistant") if turn % 2 else ("assistant", "user"):
+            db.add(
+                Message(
+                    conversation_id=conversation.id,
+                    role=role,
+                    content=f"{role} {turn}",
+                    outcome=None if role == "user" else "answered",
+                    request_id=f"r{turn}",
+                    created_at=at,
+                )
+            )
+    db.flush()
+    recent = routes.recent_messages(db, conversation.id)
+    assert [r.content for r in reversed(recent)] == [
+        f"{role} {t}" for t in range(6) for role in ("user", "assistant")
+    ]

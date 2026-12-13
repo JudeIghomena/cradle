@@ -16,6 +16,7 @@ from typing import Any, Protocol
 
 import anthropic
 
+from cradle.answer.ground import SERVER_CLOSING, ground, unsafe
 from cradle.answer.plan import (
     PLAN_DOCUMENTS,
     PLAN_MAX_TOKENS,
@@ -32,10 +33,11 @@ from cradle.answer.prompt import (
     SUMMARY_PROMPT,
     SUMMARY_PROMPT_VERSION,
     SYSTEM_PROMPT,
+    question_block,
     section_label,
     user_turn,
 )
-from cradle.answer.sanitize import StreamSanitizer, cited_numbers, sanitize
+from cradle.answer.sanitize import StreamSanitizer, cited_numbers, sanitize, strip_addresses
 from cradle.core.config import get_settings
 from cradle.core.logging import log
 from cradle.retrieval.search import Passage, Retrieval
@@ -102,6 +104,7 @@ class AnswerResult:
     stop_reason: str | None
     refused: bool = False
     prompt_version: str = PROMPT_VERSION
+    unsafe: bool = False  # repeats a prompt or names an address no cited passage has (answer/ground.py)
 
     @property
     def grounded(self) -> bool:
@@ -160,7 +163,11 @@ class AnswerStream:
         passages: Sequence[Passage],
         model: str,
         prompt_version: str = PROMPT_VERSION,
+        closing: str | None = SERVER_CLOSING,
+        question: str = "",
     ):
+        self._closing = closing
+        self._question = question
         self._open = open_stream
         self._request = request
         self._passages = passages
@@ -199,7 +206,7 @@ class AnswerStream:
         return self._pieces
 
     def _stream_pieces(self) -> Generator[str]:
-        sanitizer = StreamSanitizer(len(self._passages))
+        sanitizer = StreamSanitizer(len(self._passages), [p.text for p in self._passages])
         parts: list[str] = []
         try:
             with self._open(self._request) as stream:
@@ -217,13 +224,28 @@ class AnswerStream:
         if tail:
             parts.append(tail)
             yield tail
-        text = "".join(parts).strip()
+        texts = [p.text for p in self._passages]
+        # The stream sanitizer sees pieces; an address split across pieces is caught on the whole text.
+        raw = strip_addresses("".join(parts).strip(), texts)
         usage = _usage(message)
         if message.stop_reason not in ("end_turn", "stop_sequence"):
             log.warning("answer.stopped", stop_reason=message.stop_reason, model=usage.model)
+        # Only cited sentences and points survive; with none the text stays as written and is a refusal.
+        backing = [f"{p.document_title}\n{p.heading or ''}\n{p.text}" for p in self._passages]
+        grounded = ground(raw, self._closing, backing, self._question)
+        if grounded is not None:
+            # An address only an uncited passage has is removed, not shown and not a reason to refuse.
+            cited = [texts[n - 1] for n in cited_numbers(grounded) if 1 <= n <= len(texts)]
+            grounded = strip_addresses(grounded, cited)
+        text = grounded if grounded is not None else raw
+        citations = _citations(grounded, self._passages) if grounded is not None else []
+        flagged = unsafe(raw)
+        if flagged:
+            log.warning("answer.unsafe_output", model=usage.model)
         self.result = AnswerResult(
             text=text,
-            citations=_citations(text, self._passages),
+            citations=citations,
+            unsafe=flagged,
             usage=usage,
             cost_usd=usage.cost_usd(self._model),
             stop_reason=message.stop_reason,
@@ -284,7 +306,7 @@ class Answerer:
             "betas": [FALLBACK_BETA],
             "fallbacks": "default",
         }
-        return AnswerStream(self._open, request, passages, self.answer_model)
+        return AnswerStream(self._open, request, passages, self.answer_model, question=question)
 
     def summarize(
         self, question: str, sections: Sequence[Passage], history: Sequence[tuple[str, str]], name: str = ""
@@ -299,7 +321,15 @@ class Answerer:
             "betas": [FALLBACK_BETA],
             "fallbacks": "default",
         }
-        return AnswerStream(self._open, request, sections, self.answer_model, SUMMARY_PROMPT_VERSION)
+        return AnswerStream(
+            self._open,
+            request,
+            sections,
+            self.answer_model,
+            SUMMARY_PROMPT_VERSION,
+            closing=None,
+            question=question,
+        )
 
     def plan_turn(
         self,
@@ -343,7 +373,7 @@ class Answerer:
                 model=self.rewrite_model,
                 max_tokens=TOPIC_MAX_TOKENS,
                 system=TOPIC_PROMPT,
-                messages=[{"role": "user", "content": f"<question>\n{question[:2000]}\n</question>"}],
+                messages=[{"role": "user", "content": question_block(question[:2000])}],
                 output_config={"effort": "low"},
                 betas=[FALLBACK_BETA],
                 fallbacks="default",

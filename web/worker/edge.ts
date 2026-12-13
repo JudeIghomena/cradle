@@ -35,10 +35,26 @@ export function uploadRefusal(request: Request, path: string): Refusal | null {
   return null;
 }
 
-// Any body must fit in what an upload can be.
-export function bodyTooLarge(request: Request): boolean {
+// Every other API body is a small JSON object (the largest: 50 DailyMed set ids, or a 2,000 character
+// question). The API applies the same cap (api/cradle/main.py JSON_MAX_BYTES).
+export const MAX_JSON_BODY_BYTES = 64 * 1024;
+
+const BODY_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+
+// An upload must fit in what an upload can be; any other body in the JSON cap. A chunked body that is
+// not an upload is refused (411): it never says how large it is. Browsers send a length for JSON.
+export function bodyRefusal(request: Request, path: string): Refusal | null {
+  const upload = request.method === "POST" && UPLOAD_PATHS.has(path);
   const declared = Number(request.headers.get("Content-Length") ?? "0");
-  return !Number.isFinite(declared) || declared > MAX_API_BODY_BYTES;
+  const cap = upload ? MAX_API_BODY_BYTES : MAX_JSON_BODY_BYTES;
+  if (!Number.isFinite(declared) || declared > cap) {
+    return { status: 413, message: upload ? "The file is larger than 20 MB." : "This request is too large." };
+  }
+  const chunked = (request.headers.get("Transfer-Encoding") ?? "").toLowerCase().includes("chunked");
+  if (!upload && BODY_METHODS.has(request.method) && chunked) {
+    return { status: 411, message: "The request did not say how large it is. Try again from the app." };
+  }
+  return null;
 }
 
 // Headers the hosting platform adds that say what serves the API. Removed with Server and X-Powered-By.

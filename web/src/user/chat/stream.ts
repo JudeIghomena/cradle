@@ -125,6 +125,8 @@ export function applyEvent(turn: Turn, { event, data }: ChatEvent): Turn {
         safety: { title: str(data.title), body: str(data.body), lines: arr<string>(data.lines).map(str) },
       };
     case "error":
+      // unsafe_output: the answer that streamed failed the server's final check, so none of it is kept.
+      if (data.code === "unsafe_output") return { ...turn, text: "", cited: [], status: "error", error: { ...failed(), code: "unsafe_output" } };
       return {
         ...turn,
         status: "error",
@@ -134,12 +136,15 @@ export function applyEvent(turn: Turn, { event, data }: ChatEvent): Turn {
       const metrics = (data.metrics as Metrics) ?? turn.metrics;
       if (turn.status !== "running") return { ...turn, metrics };
       if (data.outcome !== "answered") return { ...turn, metrics, status: "error", error: failed() };
+      // The final grounded answer can be shorter than what streamed (uncited points, links and markup
+      // removed): when the done event carries it, it replaces the streamed text.
+      const text = typeof data.text === "string" && data.text ? data.text : turn.text;
       const fromDone = arr<{ number?: unknown }>(data.citations)
         .map((c) => Number(c.number))
         .filter((n) => turn.passages.some((p) => p.number === n));
-      const cited = citedNumbers(turn.text, turn.passages);
+      const cited = citedNumbers(text, turn.passages);
       for (const n of fromDone) if (!cited.includes(n)) cited.push(n);
-      return { ...turn, metrics, status: "answered", cited };
+      return { ...turn, text, metrics, status: "answered", cited };
     }
     default:
       return turn;

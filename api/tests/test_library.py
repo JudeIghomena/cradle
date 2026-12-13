@@ -9,11 +9,12 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import delete, select, text
+from sqlalchemy import delete, event, select, text
 
 from cradle.core.db import get_engine
 from cradle.core.throttle import SlidingWindow
 from cradle.documents.routes import progress_of
+from cradle.embeddings.client import EmbeddingError
 from cradle.ingest import pipeline
 from cradle.ingest.pipeline import Ingestor
 from cradle.models import EMBED_DIMENSIONS, Document, LibraryEntry, Message
@@ -161,12 +162,56 @@ def test_the_number_of_labels_one_person_adds_is_limited(api, db, ana, admin, se
     assert api.post(f"/api/library/{second.id}", headers=ana[1]).status_code == 201
 
 
-def test_adding_shares_the_upload_allowance(api, db, ana, admin):
-    api.app.state.upload_throttle = SlidingWindow(1, 3600)
+def test_adds_have_their_own_hourly_allowance_checked_before_the_lookup(api, db, ana, admin):
+    api.app.state.library_add_throttle = SlidingWindow(1, 3600)
     first, second = label(db, admin, "metformin"), label(db, admin, "warfarin")
     assert api.post(f"/api/library/{first.id}", headers=ana[1]).status_code == 201
     refused = api.post(f"/api/library/{second.id}", headers=ana[1])
     assert refused.status_code == 429 and "an hour" in refused.json()["error"]
+    probe = api.post(f"/api/library/{uuid.uuid4()}", headers=ana[1])  # no probing ids past the limit
+    assert probe.status_code == 429
+
+
+def test_adding_labels_never_spends_the_upload_allowance(api, db, ana, admin):
+    api.app.state.upload_throttle = SlidingWindow(1, 3600)
+    first, second = label(db, admin, "metformin"), label(db, admin, "warfarin")
+    assert api.post(f"/api/library/{first.id}", headers=ana[1]).status_code == 201
+    assert api.post(f"/api/library/{second.id}", headers=ana[1]).status_code == 201
+    assert upload(api, ana[1], "a.txt", b"notes").status_code == 201
+
+
+def test_a_label_deleted_between_lookup_and_insert_is_a_404(api, db, ana, admin):
+    doc = label(db, admin)
+
+    @event.listens_for(db, "do_orm_execute")
+    def delete_first(state):
+        if state.is_insert and "library_entries" in str(state.statement):
+            state.session.connection().execute(delete(Document).where(Document.id == doc.id))
+
+    try:
+        response = api.post(f"/api/library/{doc.id}", headers=ana[1])
+    finally:
+        event.remove(db, "do_orm_execute", delete_first)
+    assert (response.status_code, response.json()["error"]) == (404, "Document not found.")
+
+
+def test_the_document_list_is_rate_limited_per_person(api, db, ana, ben):
+    api.app.state.documents_list_throttle = SlidingWindow(1, 60)
+    assert api.get("/api/documents", headers=ana[1]).status_code == 200
+    refused = api.get("/api/documents", headers=ana[1])
+    assert (
+        refused.status_code == 429
+        and refused.json()["error"] == "Too many requests. Wait a minute and try again."
+    )
+    assert api.get("/api/documents", headers=ben[1]).status_code == 200
+
+
+def test_me_gives_user_accounts_the_real_upload_limits(api, db, ana, admin, settings):
+    body = api.get("/api/me", headers=ana[1]).json()
+    assert body["upload_max_bytes"] == settings.upload_max_bytes
+    assert body["accepted_types"] == [".pdf", ".txt", ".md", ".markdown"]
+    body = api.get("/api/me", headers=admin[1]).json()
+    assert body["upload_max_bytes"] is None and body["accepted_types"] is None
 
 
 # Removing
@@ -344,13 +389,15 @@ def test_ingest_records_pages_done_as_batches_finish(db, ana, monkeypatch):
 class DeletingEmbedder(FakeEmbedder):
     """Deletes the document while its first batch is being embedded, as a person might mid read."""
 
-    def __init__(self, db, document_id):
+    def __init__(self, db, document_id, fail=False):
         super().__init__()
-        self.db, self.document_id = db, document_id
+        self.db, self.document_id, self.fail = db, document_id, fail
 
     def embed_documents(self, texts):
         self.db.execute(delete(Document).where(Document.id == self.document_id))
         self.db.commit()  # as the separate request that deleted it would
+        if self.fail:
+            raise EmbeddingError("provider down")
         return super().embed_documents(texts)
 
 
@@ -373,6 +420,51 @@ def test_a_document_deleted_while_it_is_read_ends_the_job_quietly(db, ana):
         document_id
     )
     assert db.execute(select(Document).where(Document.id == document_id)).first() is None
+
+
+def test_a_document_deleted_while_read_whose_job_then_fails_ends_quietly(db, ana):
+    store = MemoryStore()
+    store.put("documents/deleted-fail", b"Take with food.", "text/plain")
+    doc = Document(
+        owner_id=ana[0].id,
+        title="notes",
+        filename="notes.txt",
+        r2_key="documents/deleted-fail",
+        mime_type="text/plain",
+        size_bytes=15,
+        status="uploaded",
+    )
+    db.add(doc)
+    db.flush()
+    document_id = doc.id
+    embedder = DeletingEmbedder(db, document_id, fail=True)
+    Ingestor(sessions=lambda: nullcontext(db), store=store, embedder=embedder).run(document_id)  # no raise
+    assert db.execute(select(Document).where(Document.id == document_id)).first() is None
+
+
+def test_the_estimate_is_timed_from_the_first_batch_not_the_download(db, ana):
+    store = MemoryStore()
+    store.put("documents/clock", PDF, "application/pdf")
+    doc = Document(
+        owner_id=ana[0].id,
+        title="metformin",
+        filename="metformin.pdf",
+        r2_key="documents/clock",
+        mime_type="application/pdf",
+        size_bytes=len(PDF),
+        page_count=23,
+        status="uploaded",
+    )
+    db.add(doc)
+    db.flush()
+    start = datetime(2026, 12, 12, 12, 0, tzinfo=UTC)
+    times = iter([start, start + timedelta(seconds=100), start + timedelta(seconds=200)])
+    ingestor = Ingestor(
+        sessions=lambda: nullcontext(db), store=store, embedder=FakeEmbedder(), now=lambda: next(times)
+    )
+    ingestor.run(doc.id)
+    db.refresh(doc)
+    assert doc.processing_started_at == start  # the clock is read once, when parsing is done
 
 
 # Migration 0006
@@ -441,7 +533,7 @@ def test_the_migration_gives_existing_users_the_shared_labels_and_drops_cleanly(
                 text("SELECT user_id, document_id FROM library_entries WHERE user_id IN (:u, :a)"),
                 {"u": ids["user"], "a": ids["admin"]},
             ).all()
-            assert set(rows) == {(ids["user"], ids["shared"]), (ids["user"], ids["unready"])}
+            assert set(rows) == {(ids["user"], ids["shared"])}  # ready shared labels only
             counts = dict(
                 conn.execute(
                     text("SELECT id, section_count FROM documents WHERE id IN (:s, :n, :p)"),

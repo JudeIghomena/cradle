@@ -4,10 +4,43 @@ import type { Doc, Progress } from "./chat/types";
 
 const JSON_HEADERS = { Accept: "application/json" };
 
-/** Accepted on upload (api/cradle/documents/files.py) and the size limit (UPLOAD_MAX_BYTES, 20 MB). */
-export const UPLOAD_ACCEPT = ".pdf,.txt,.md,.markdown";
-export const UPLOAD_MAX_MB = 20;
-export const UPLOAD_MAX_BYTES = UPLOAD_MAX_MB * 1024 * 1024;
+/** Fallbacks for the upload rules when GET /api/me does not carry them (api settings and files.py). */
+const DEFAULT_TYPES = [".pdf", ".txt", ".md", ".markdown"];
+const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
+
+export type UploadRules = { maxBytes: number; types: string[] };
+
+/** The upload rules from /api/me (upload_max_bytes, accepted_types), or the fallbacks. */
+export function uploadRules(me: { upload_max_bytes?: number | null; accepted_types?: string[] | null }): UploadRules {
+  const max = me.upload_max_bytes;
+  const types = Array.isArray(me.accepted_types)
+    ? me.accepted_types.filter((t): t is string => typeof t === "string" && t.startsWith(".")).map((t) => t.toLowerCase())
+    : [];
+  return { maxBytes: typeof max === "number" && max > 0 ? max : DEFAULT_MAX_BYTES, types: types.length ? types : DEFAULT_TYPES };
+}
+
+/** "20 MB", "2.5 MB". */
+export function sizeLabel(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  return `${Number.isInteger(mb) ? mb : Math.round(mb * 10) / 10} MB`;
+}
+
+const TYPE_NAMES: Record<string, string> = { ".pdf": "PDF", ".txt": "TXT", ".md": "Markdown", ".markdown": "Markdown" };
+
+/** "PDF, TXT or Markdown". */
+export function typesLabel(types: readonly string[]): string {
+  const names = [...new Set(types.map((t) => TYPE_NAMES[t] ?? t.slice(1).toUpperCase()))];
+  return names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} or ${names[names.length - 1]}`;
+}
+
+/** Why a file is refused before it is sent, or null. A name with no ending is left to the server. */
+export function precheck(file: File, rules: UploadRules): string | null {
+  if (file.size > rules.maxBytes) return `The file is larger than ${sizeLabel(rules.maxBytes)}.`;
+  const dot = file.name.lastIndexOf(".");
+  const ending = dot > 0 ? file.name.slice(dot).toLowerCase() : "";
+  if (ending && !rules.types.includes(ending)) return `Only ${typesLabel(rules.types)} files can be added.`;
+  return null;
+}
 
 const num = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
 
@@ -15,9 +48,8 @@ function progressOf(v: unknown): Progress | null {
   if (!v || typeof v !== "object") return null;
   const p = v as Record<string, unknown>;
   const done = num(p.pages_done);
-  const total = num(p.page_count);
-  if (done === null || total === null) return null;
-  return { pages_done: done, page_count: total, seconds_left: num(p.seconds_left) };
+  if (done === null) return null;
+  return { pages_done: done, page_count: num(p.page_count), seconds_left: num(p.seconds_left) };
 }
 
 function docOf(r: Record<string, unknown>): Doc {
@@ -50,10 +82,6 @@ export async function fetchDocuments(): Promise<Doc[] | null> {
   } catch {
     return null;
   }
-}
-
-export async function loadDocuments(): Promise<Doc[]> {
-  return (await fetchDocuments()) ?? [];
 }
 
 export type Section = { label: string; page: number };
@@ -130,7 +158,7 @@ export async function addFromCatalogue(id: string): Promise<Done> {
 export type Uploaded = { ok: true; doc: Doc } | { ok: false; error: string };
 
 /** POST /api/documents (multipart, field "file") with upload progress from 0 to 1. */
-export function uploadFile(file: File, onProgress: (fraction: number) => void): Promise<Uploaded> {
+export function uploadFile(file: File, maxBytes: number, onProgress: (fraction: number) => void): Promise<Uploaded> {
   const fallback = "The file could not be uploaded. Check your connection and try again.";
   return new Promise((resolve) => {
     const xhr = new XMLHttpRequest();
@@ -152,7 +180,7 @@ export function uploadFile(file: File, onProgress: (fraction: number) => void): 
       }
       const message = body && typeof body === "object" ? (body as { error?: unknown }).error : null;
       if (typeof message === "string" && message) resolve({ ok: false, error: message });
-      else if (xhr.status === 413) resolve({ ok: false, error: `The file is larger than ${UPLOAD_MAX_MB} MB.` });
+      else if (xhr.status === 413) resolve({ ok: false, error: `The file is larger than ${sizeLabel(maxBytes)}.` });
       else resolve({ ok: false, error: fallback });
     };
     xhr.onerror = () => resolve({ ok: false, error: fallback });

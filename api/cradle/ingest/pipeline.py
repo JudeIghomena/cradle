@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 
 from fastapi import Depends
 from sqlalchemy import delete
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
 
@@ -67,7 +68,7 @@ class Ingestor:
             if doc is None:  # deleted before the job started
                 return
             doc.status, doc.error = "processing", None
-            doc.pages_done, doc.processing_started_at, doc.section_count = None, self.now(), None
+            doc.pages_done, doc.processing_started_at, doc.section_count = None, None, None
             db.commit()
             try:
                 count = self._index(db, doc)
@@ -79,10 +80,10 @@ class Ingestor:
             except EmbeddingError as exc:
                 self._fail(db, doc, EMBED_FAILED, reason=str(exc))
             except Exception as exc:
-                log.exception("ingest.crashed", document_id=str(doc.id))
+                log.exception("ingest.crashed", document_id=str(document_id))
                 self._fail(db, doc, FAILED, reason=type(exc).__name__)
             else:
-                log.info("ingest.ready", document_id=str(doc.id), chunks=count)
+                log.info("ingest.ready", document_id=str(document_id), chunks=count)
 
     def _index(self, db: Session, doc: Document) -> int:
         if self.embedder is None:
@@ -93,7 +94,9 @@ class Ingestor:
         limit = get_settings().chunks_per_document
         if len(drafts) > limit:  # bounds the paid embedding calls and storage one upload can cause
             raise _Refused(TOO_LONG.format(limit=limit))
-        doc.pages_done = 0  # parsed; seconds_left stays unknown until the first batch is embedded
+        # Parsed. The estimate is timed from here, so download and parsing never inflate it; seconds_left
+        # stays unknown until the first batch is embedded.
+        doc.pages_done, doc.processing_started_at = 0, self.now()
         db.commit()
         vectors: list[list[float]] = []
         reached = 0
@@ -133,10 +136,17 @@ class Ingestor:
         return doc.page_count if last else min(reached, doc.page_count)
 
     def _fail(self, db: Session, doc: Document, message: str, *, reason: str) -> None:
+        identity = sa_inspect(doc).identity  # read without a refresh, which a deleted row would fail
+        document_id = identity[0] if identity else None
         db.rollback()
-        doc.status, doc.error = "failed", message
-        db.commit()
-        log.warning("ingest.failed", document_id=str(doc.id), reason=reason)
+        try:
+            doc.status, doc.error = "failed", message
+            db.commit()
+        except (StaleDataError, ObjectDeletedError):  # deleted while it was being read: nothing to mark
+            db.rollback()
+            log.info("ingest.document_gone", document_id=str(document_id))
+            return
+        log.warning("ingest.failed", document_id=str(document_id), reason=reason)
 
 
 def get_ingestor(store: ObjectStore = Depends(get_store)) -> Ingestor:

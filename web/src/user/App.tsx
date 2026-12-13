@@ -7,7 +7,7 @@ import type { Doc } from "./chat/types";
 import { useChat } from "./chat/useChat";
 import { type ConversationItem, loadConversation, loadRecent } from "./history";
 import { AddSheet } from "./AddSheet";
-import { fetchDocuments, isReading } from "./library";
+import { fetchDocuments, isReading, uploadRules } from "./library";
 import { type Nav, NavContext } from "./nav";
 import { History } from "./pages/History";
 import { Library } from "./pages/Library";
@@ -110,10 +110,10 @@ function SignedIn({ me: first }: { me: Me }) {
   const scopeId = path === "/" ? (window.history.state as { scope?: unknown } | null)?.scope : undefined;
   const scope = (typeof scopeId === "string" && docs.find((d) => d.id === scopeId && d.status === "ready")) || null;
 
-  // While a document is being read, the Library page and the Add documents sheet show its progress: the list
-  // is read again every 2 seconds, and no longer once nothing is being read or neither is open.
+  // While a document is being read, the list is read again every 2 seconds on any page, so the Library, the
+  // Add documents sheet, the sidebar and the starters follow it; polling stops once nothing is being read.
   const onLibrary = path === "/library" || path === "/library/";
-  const polling = (onLibrary || adding) && docs.some(isReading);
+  const polling = docs.some(isReading);
   useEffect(() => {
     if (!polling) return;
     const timer = setInterval(() => void refreshDocs(), POLL_MS);
@@ -235,7 +235,7 @@ function SignedIn({ me: first }: { me: Me }) {
   return (
     <NavContext.Provider value={nav}>
       {page}
-      <AddSheet open={adding} onClose={() => setAdding(false)} docs={docs} refreshDocs={refreshDocs} />
+      <AddSheet open={adding} onClose={() => setAdding(false)} docs={docs} refreshDocs={refreshDocs} rules={uploadRules(me)} />
     </NavContext.Provider>
   );
 }

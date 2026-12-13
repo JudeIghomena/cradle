@@ -63,21 +63,25 @@ function DocCard({ doc, tone, hl, onOpen }: { doc: Doc; tone: string | undefined
   let line;
   let foot;
   if (reading) {
+    // A text file has no pages (page_count null): "Reading", a bar that only shows work is going on, no time.
+    const paged = p !== null && p !== undefined && p.page_count !== null;
+    const style = !p ? { width: "0%" } : paged && p.page_count! > 0 ? { width: `${Math.round((p.pages_done / p.page_count!) * 100)}%` } : undefined;
     status = <span className="status warn">Reading</span>;
     line = (
       <>
-        <small>{p ? `Reading page ${p.pages_done} of ${p.page_count}` : "Waiting to be read"}</small>
+        <small>{!p ? "Waiting to be read" : paged ? `Reading page ${p.pages_done} of ${p.page_count}` : "Reading"}</small>
         <div className="progress">
-          <i style={p && p.page_count > 0 ? { width: `${Math.round((p.pages_done / p.page_count) * 100)}%` } : { width: "0%" }}></i>
+          <i style={style}></i>
         </div>
       </>
     );
-    foot = (
-      <>
-        <Icon name="clock" size={14} />
-        {p?.seconds_left != null ? timeLeft(p.seconds_left) : "Working out the time left"}
-      </>
-    );
+    foot =
+      p && !paged ? null : (
+        <>
+          <Icon name="clock" size={14} />
+          {p?.seconds_left != null ? timeLeft(p.seconds_left) : "Working out the time left"}
+        </>
+      );
   } else if (failed) {
     status = <span className="status risk">Could not read</span>;
     line = <small>{doc.error || "Cradle could not read this file. Add it again, or try another copy."}</small>;

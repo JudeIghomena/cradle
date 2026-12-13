@@ -37,6 +37,7 @@ from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
 from cradle.core.edge import Scope, host_for_scope, public_host, public_scheme, scope_for_host
 from cradle.core.logging import log
+from cradle.documents.files import ACCEPTED_SUFFIXES
 from cradle.models import Invite, User
 
 router = APIRouter()
@@ -212,6 +213,9 @@ class Me(BaseModel):
     # limit the chat route enforces, so the number shown matches when the cap refuses a question.
     questions_left_today: int | None = None
     daily_question_limit: int | None = None
+    # User accounts only: the real upload limits, so the upload sheet never hard codes them.
+    upload_max_bytes: int | None = None
+    accepted_types: list[str] | None = None
 
 
 @router.get("/api/me")
@@ -233,4 +237,6 @@ def me(
         session_expires_at=request.state.session_expires_at,
         questions_left_today=left,
         daily_question_limit=limit,
+        upload_max_bytes=settings.upload_max_bytes if user.kind == "user" else None,
+        accepted_types=list(ACCEPTED_SUFFIXES) if user.kind == "user" else None,
     )

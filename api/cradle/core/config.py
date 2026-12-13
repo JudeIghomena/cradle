@@ -45,6 +45,10 @@ class Settings(BaseSettings):
     documents_per_user: int = Field(default=50, ge=1, le=10_000)
     # Most shared labels one person can add to their library from the catalogue.
     library_shared_limit: int = Field(default=50, ge=1, le=10_000)
+    # Labels added from the catalogue per person per hour (own allowance, so adds never block uploads).
+    library_adds_per_hour: int = Field(default=60, ge=1, le=10_000)
+    # GET /api/documents per person per minute; the library polls it every 2 s while a document is read.
+    documents_list_per_minute: int = Field(default=60, ge=1, le=10_000)
     chunks_per_document: int = Field(default=2000, ge=10, le=100_000)
 
     user_session_hours: int = 2  # same as admins (Jude, 2026-12-12)

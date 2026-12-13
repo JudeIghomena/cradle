@@ -207,53 +207,54 @@ describe("library page", () => {
 });
 
 describe("polling while documents are read", () => {
-  it("reads the list every 2 seconds while one is being read, and stops when none is", async () => {
+  it("reads the list every 2 seconds on any page while one is being read, and stops when none is", async () => {
     go("/");
-    const server = serve([GLUCOPHAGE, PROTOCOL]);
+    const server = serve([GLUCOPHAGE]);
     render(<App />);
-    await screen.findByText("My trial protocol.pdf"); // in the sidebar
-    expect(server.count("/api/documents")).toBe(1);
-
-    // Not on the Library page and the sheet is closed: nothing is polled. Then open the Library.
+    await screen.findAllByText("Glucophage (metformin)");
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
     await act(() => vi.advanceTimersByTimeAsync(4000));
-    expect(server.count("/api/documents")).toBe(1);
-    fireEvent.click(screen.getAllByRole("link", { name: "Library" })[0]!);
-    await flush();
-    expect(screen.getByText("Reading page 22 of 38")).toBeTruthy();
+    expect(server.count("/api/documents")).toBe(1); // nothing is being read: no polling
 
-    await act(() => vi.advanceTimersByTimeAsync(2000));
+    // Upload from New question, then close the sheet with Done: the sidebar must still follow the reading.
+    fireEvent.click(screen.getAllByRole("button", { name: "Add documents" })[0]!);
+    choose(pdf("My trial protocol.pdf"));
+    server.state.docs = [PROTOCOL, GLUCOPHAGE];
+    await FakeXhr.all[0]!.respond(201, PROTOCOL);
+    await flush();
     expect(server.count("/api/documents")).toBe(2);
-    server.state.docs = [GLUCOPHAGE, { ...PROTOCOL, progress: { pages_done: 30, page_count: 38, seconds_left: 6 } }];
+    fireEvent.click(within(document.querySelector("#upload")!).getByRole("button", { name: "Done" }));
+    const sideItem = () => within(document.querySelector(".side .docs")!).getByText("My trial protocol.pdf").closest("li")!;
+    expect(sideItem().querySelector(".progress")).not.toBeNull();
+
     await act(() => vi.advanceTimersByTimeAsync(2000));
     expect(server.count("/api/documents")).toBe(3);
-    await flush();
-    expect(screen.getByText("Reading page 30 of 38")).toBeTruthy();
-
-    server.state.docs = [GLUCOPHAGE, { ...PROTOCOL, status: "ready", progress: null, section_count: 40 }];
+    server.state.docs = [{ ...PROTOCOL, status: "ready", progress: null, section_count: 40 }, GLUCOPHAGE];
     await act(() => vi.advanceTimersByTimeAsync(2000));
     await flush();
     expect(server.count("/api/documents")).toBe(4);
-    expect(screen.getByText("Uploaded PDF, 38 pages, 40 sections")).toBeTruthy();
+    expect(sideItem().textContent).toContain("38 pages");
     await act(() => vi.advanceTimersByTimeAsync(10_000));
     expect(server.count("/api/documents")).toBe(4);
   });
 
-  it("stops polling when the person leaves the Library page", async () => {
-    const server = serve([PROTOCOL]);
+  it("shows a text file's reading progress without pages or time left", async () => {
+    const text = doc("t1", "Study notes.md", {
+      kind: "upload",
+      mime_type: "text/markdown",
+      status: "processing",
+      page_count: null,
+      section_count: null,
+      progress: { pages_done: 0, page_count: null, seconds_left: null },
+    });
+    serve([text]);
     render(<App />);
-    await screen.findByText("Reading page 22 of 38");
-    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
-    // The interval running now was started under real timers; leave and come back so it runs on the fake clock.
-    fireEvent.click(screen.getAllByRole("link", { name: "History" })[0]!);
-    fireEvent.click(screen.getAllByRole("link", { name: "Library" })[0]!);
-    const before = server.count("/api/documents");
-    await act(() => vi.advanceTimersByTimeAsync(2000));
-    expect(server.count("/api/documents")).toBe(before + 1);
-    await flush();
-    fireEvent.click(screen.getAllByRole("link", { name: "History" })[0]!);
-    await act(() => vi.advanceTimersByTimeAsync(10_000));
-    expect(server.count("/api/documents")).toBe(before + 1);
+    await screen.findAllByText("Study notes.md");
+    const button = within(document.querySelector(".lib")!).getByText("Study notes.md").closest("button")!;
+    expect(within(button).getAllByText("Reading")).toHaveLength(2); // the badge and the line
+    expect(button.querySelector<HTMLElement>(".progress i")!.style.width).toBe("");
+    expect(button.querySelector(".foot")!.textContent).toBe("");
+    expect(button.textContent).not.toContain("Waiting to be read");
   });
 });
 
@@ -309,9 +310,10 @@ describe("add documents sheet", () => {
     render(<App />);
     await screen.findByText("Cited 41 times");
     fireEvent.click(within(document.querySelector(".head")!).getByRole("button", { name: "Add documents" }));
-    choose(new File(["\u0000\u0001"], "photo.png", { type: "image/png" }));
+    // No ending: the server decides from the bytes.
+    choose(new File(["\u0000\u0001"], "photo", { type: "image/png" }));
     await FakeXhr.all[0]!.respond(422, { error: "Only PDF, plain text and Markdown files can be added.", request_id: "r" });
-    const row = screen.getByText("photo.png").closest("li")!;
+    const row = screen.getByText("photo").closest("li")!;
     expect(within(row).getByText("Only PDF, plain text and Markdown files can be added.")).toBeTruthy();
     expect(within(row).getByText("Not added")).toBeTruthy();
   });
@@ -329,6 +331,39 @@ describe("add documents sheet", () => {
     expect(FakeXhr.all).toHaveLength(0);
     const row = screen.getByText("Huge scan.pdf").closest("li")!;
     expect(within(row).getByText("The file is larger than 20 MB.")).toBeTruthy();
+  });
+
+  it("takes the size limit and accepted types from the account", async () => {
+    go("/");
+    serve([GLUCOPHAGE], (url) => (url.pathname === "/api/me" ? json({ ...ME, upload_max_bytes: 5 * 1024 * 1024, accepted_types: [".pdf"] }) : undefined));
+    render(<App />);
+    await screen.findAllByText("Glucophage (metformin)");
+    fireEvent.click(screen.getAllByRole("button", { name: "Add documents" })[0]!);
+    const sheet = document.querySelector<HTMLDialogElement>("#upload")!;
+    expect(within(sheet).getByText("PDF, up to 5 MB each", { exact: false })).toBeTruthy();
+    expect(fileInput().accept).toBe(".pdf");
+    const big = pdf("Six megabytes.pdf");
+    Object.defineProperty(big, "size", { value: 6 * 1024 * 1024 });
+    choose(big, new File(["notes"], "notes.txt", { type: "text/plain" }), pdf("ok.pdf"));
+    expect(FakeXhr.all).toHaveLength(1);
+    expect(within(screen.getByText("Six megabytes.pdf").closest("li")!).getByText("The file is larger than 5 MB.")).toBeTruthy();
+    expect(within(screen.getByText("notes.txt").closest("li")!).getByText("Only PDF files can be added.")).toBeTruthy();
+  });
+
+  it("shows a bar without a set width while a text file is read", async () => {
+    go("/");
+    const server = serve([GLUCOPHAGE]);
+    render(<App />);
+    await screen.findAllByText("Glucophage (metformin)");
+    fireEvent.click(screen.getAllByRole("button", { name: "Add documents" })[0]!);
+    choose(new File(["# Notes"], "notes.md", { type: "text/markdown" }));
+    const text = doc("t1", "notes", { kind: "upload", mime_type: "text/markdown", status: "processing", page_count: null, section_count: null, progress: { pages_done: 3, page_count: null, seconds_left: null } });
+    server.state.docs = [text, GLUCOPHAGE];
+    await FakeXhr.all[0]!.respond(201, text);
+    await flush();
+    const row = screen.getByText("notes.md").closest("li")!;
+    expect(within(row).getByText("Reading")).toBeTruthy();
+    expect(row.querySelector<HTMLElement>(".progress i")!.style.width).toBe("");
   });
 });
 

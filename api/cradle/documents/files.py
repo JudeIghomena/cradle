@@ -28,6 +28,8 @@ class CheckedFile:
 
 MARKDOWN_SUFFIXES = frozenset({".md", ".markdown"})
 TEXT_SUFFIXES = MARKDOWN_SUFFIXES | {".txt"}
+# Shown to the person (GET /api/me) so the upload sheet states what is really accepted.
+ACCEPTED_SUFFIXES = (".pdf", ".txt", ".md", ".markdown")
 NOT_A_PDF = "This file's name says PDF but it isn't one. Upload the original file."
 NOT_TEXT = (
     "This file's name says text but it is a PDF. Upload the original file, or rename it to end in .pdf."

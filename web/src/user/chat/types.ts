@@ -79,8 +79,9 @@ export type Turn = {
   error?: TurnError;
 };
 
-/** Reading progress of a document being read (GET /api/documents, null unless uploaded or processing). */
-export type Progress = { pages_done: number; page_count: number; seconds_left: number | null };
+/** Reading progress of a document being read (GET /api/documents, null unless uploaded or processing).
+ * page_count is null for text and Markdown files, which have no pages. */
+export type Progress = { pages_done: number; page_count: number | null; seconds_left: number | null };
 
 export type Doc = {
   id: string;

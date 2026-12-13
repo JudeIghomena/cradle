@@ -20,8 +20,8 @@ depends_on: str | Sequence[str] | None = None
 def upgrade() -> None:
     """Shared labels become a catalogue: each user account sees the ones in its library.
 
-    Backfill: every existing user account gets every existing shared document, so nobody loses access on
-    deploy. Ready documents get their section count from their stored passages, the same count the
+    Backfill: every existing user account gets every existing ready shared document, so nobody loses access
+    on deploy. Ready documents get their section count from their stored passages, the same count the
     ingest job stores for new ones (distinct section and heading pairs that have a heading).
     """
     op.create_table(
@@ -41,7 +41,7 @@ def upgrade() -> None:
         """
         INSERT INTO library_entries (user_id, document_id)
         SELECT u.id, d.id FROM users u CROSS JOIN documents d
-        WHERE u.kind = 'user' AND d.visibility = 'shared'
+        WHERE u.kind = 'user' AND d.visibility = 'shared' AND d.status = 'ready'
         """
     )
     op.execute(

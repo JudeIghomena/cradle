@@ -104,6 +104,8 @@ def create_app() -> FastAPI:
     app.state.chat_in_flight = InFlight(get_settings().chat_concurrent)
     app.state.search_throttle = SlidingWindow(get_settings().search_per_minute, 60)
     app.state.upload_throttle = SlidingWindow(get_settings().uploads_per_hour, 60 * 60)
+    app.state.library_add_throttle = SlidingWindow(get_settings().library_adds_per_hour, 60 * 60)
+    app.state.documents_list_throttle = SlidingWindow(get_settings().documents_list_per_minute, 60)
     app.include_router(auth_router)
     app.include_router(documents_router)
     app.include_router(library_router)

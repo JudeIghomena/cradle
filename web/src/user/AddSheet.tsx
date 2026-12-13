@@ -6,7 +6,7 @@ import { type DragEvent, useEffect, useRef, useState } from "react";
 import { Icon, PageSvg } from "../shared/ui/primitives";
 import { plural } from "./chat/answer";
 import type { Doc } from "./chat/types";
-import { isReading, UPLOAD_ACCEPT, UPLOAD_MAX_BYTES, UPLOAD_MAX_MB, uploadFile } from "./library";
+import { isReading, precheck, sizeLabel, typesLabel, type UploadRules, uploadFile } from "./library";
 
 type Row = {
   key: number;
@@ -27,6 +27,8 @@ type Props = {
   onClose: () => void;
   docs: readonly Doc[];
   refreshDocs: () => Promise<void>;
+  /** Size limit and accepted types, from /api/me. */
+  rules: UploadRules;
 };
 
 function Reading({ text }: { text: string }) {
@@ -57,7 +59,8 @@ function RowView({ row, doc, tone }: { row: Row; doc: Doc | undefined; tone: str
     end = <Reading text="Uploading" />;
   } else if (!doc || isReading(doc)) {
     const p = doc?.progress;
-    detail = <Bar fraction={p && p.page_count > 0 ? p.pages_done / p.page_count : null} />;
+    // Text files have no pages: the bar then shows that work is going on, not how far it is.
+    detail = <Bar fraction={p && p.page_count ? p.pages_done / p.page_count : null} />;
     end = <Reading text="Reading" />;
   } else if (doc.status === "failed") {
     detail = <small>{doc.error || "Cradle could not read this file."}</small>;
@@ -81,7 +84,7 @@ function RowView({ row, doc, tone }: { row: Row; doc: Doc | undefined; tone: str
   );
 }
 
-export function AddSheet({ open, onClose, docs, refreshDocs }: Props) {
+export function AddSheet({ open, onClose, docs, refreshDocs, rules }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const [rows, setRows] = useState<Row[]>([]);
@@ -99,12 +102,13 @@ export function AddSheet({ open, onClose, docs, refreshDocs }: Props) {
   const add = (files: readonly File[]) => {
     for (const file of files) {
       const key = nextKey.current++;
-      if (file.size > UPLOAD_MAX_BYTES) {
-        setRows((all) => [...all, { key, name: file.name, sent: 0, docId: null, error: `The file is larger than ${UPLOAD_MAX_MB} MB.` }]);
+      const refused = precheck(file, rules);
+      if (refused) {
+        setRows((all) => [...all, { key, name: file.name, sent: 0, docId: null, error: refused }]);
         continue;
       }
       setRows((all) => [...all, { key, name: file.name, sent: 0, docId: null, error: null }]);
-      void uploadFile(file, (sent) => update(key, { sent })).then((result) => {
+      void uploadFile(file, rules.maxBytes, (sent) => update(key, { sent })).then((result) => {
         if (result.ok) {
           update(key, { sent: 1, docId: result.doc.id });
           void refreshDocs();
@@ -163,12 +167,12 @@ export function AddSheet({ open, onClose, docs, refreshDocs }: Props) {
         <label className="dropzone" onDragOver={(e) => e.preventDefault()} onDrop={onDrop}>
           <Icon name="file-text" size={28} />
           <b>Drop files here or choose from your computer</b>
-          PDF, TXT or Markdown, up to {UPLOAD_MAX_MB} MB each
+          {typesLabel(rules.types)}, up to {sizeLabel(rules.maxBytes)} each
           <input
             ref={input}
             className="sr-only"
             type="file"
-            accept={UPLOAD_ACCEPT}
+            accept={rules.types.join(",")}
             multiple
             onChange={(e) => {
               add(Array.from(e.target.files ?? []));

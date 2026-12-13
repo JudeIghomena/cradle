@@ -8,6 +8,9 @@ export type Me = {
   /** User accounts only (null for admins): questions left today and the daily limit. */
   questions_left_today?: number | null;
   daily_question_limit?: number | null;
+  /** User accounts only: the upload size limit in bytes and the accepted file name endings (".pdf"). */
+  upload_max_bytes?: number | null;
+  accepted_types?: string[] | null;
 };
 export type SessionState = { status: "loading" } | { status: "signed_out" } | { status: "signed_in"; me: Me } | { status: "error" };
 

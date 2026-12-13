@@ -16,6 +16,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Re
 from pydantic import BaseModel
 from sqlalchemy import CursorResult, delete, distinct, exists, func, select
 from sqlalchemy.dialects.postgresql import JSONB, insert
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from cradle import audit
@@ -40,6 +41,7 @@ CATALOGUE_LIMIT = 50
 NOT_FOUND = "Document not found."
 TOO_MANY_UPLOADS = "Too many uploads in an hour. Try again later."
 TOO_MANY_ADDS = "Too many documents added in an hour. Try again later."
+TOO_MANY_LISTS = "Too many requests. Wait a minute and try again."
 DOCUMENT_LIMIT = "You can keep up to {limit} documents. Delete one to add another."
 LIBRARY_LIMIT = "You can add up to {limit} public labels. Remove one to add another."
 
@@ -264,8 +266,12 @@ def upload_document(
 
 
 @router.get("")
-def list_documents(user: User = Depends(current_user), db: Session = Depends(get_db)) -> list[DocumentOut]:
+def list_documents(
+    request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)
+) -> list[DocumentOut]:
     _users_only(user)
+    if not request.app.state.documents_list_throttle.allow(str(user.id)):
+        raise HTTPException(429, TOO_MANY_LISTS)
     docs = list(
         db.execute(
             select(Document).where(visible_to(user)).order_by(Document.created_at.desc()).limit(LIST_LIMIT)
@@ -361,7 +367,8 @@ def add_to_library(
 ) -> DocumentOut:
     """201 when added, 200 when it was already there. A private, unready or missing document is 404."""
     _users_only(user)
-    if not request.app.state.upload_throttle.allow(str(user.id)):
+    # Its own allowance, checked before the lookup so ids cannot be probed past it.
+    if not request.app.state.library_add_throttle.allow(str(user.id)):
         raise HTTPException(429, TOO_MANY_ADDS)
     doc = db.execute(select(Document).where(Document.id == document_id, addable())).scalar_one_or_none()
     if doc is None:
@@ -377,9 +384,14 @@ def add_to_library(
         ).scalar_one()
         if added >= settings.library_shared_limit:
             raise HTTPException(409, LIBRARY_LIMIT.format(limit=settings.library_shared_limit))
-        result = db.execute(
-            insert(LibraryEntry).values(user_id=user.id, document_id=doc.id).on_conflict_do_nothing()
-        )
+        try:
+            with db.begin_nested():
+                result = db.execute(
+                    insert(LibraryEntry).values(user_id=user.id, document_id=doc.id).on_conflict_do_nothing()
+                )
+        except IntegrityError as exc:  # the label was deleted after the lookup
+            db.rollback()
+            raise HTTPException(404, NOT_FOUND) from exc
         db.commit()
         already = isinstance(result, CursorResult) and result.rowcount == 0  # added by a parallel request
     if already:

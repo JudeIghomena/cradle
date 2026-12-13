@@ -36,12 +36,23 @@ function sourceOf(raw: unknown): CheckSource | null {
   return { url: url.href, title: str(raw.title), domain };
 }
 
+/** The first page of each site, so two pages of one site show as one chip (rows stored before PR 12b). */
+function onePerSite(sources: CheckSource[]): CheckSource[] {
+  const seen = new Set<string>();
+  return sources.filter((s) => {
+    const site = s.domain.toLowerCase();
+    if (seen.has(site)) return false;
+    seen.add(site);
+    return true;
+  });
+}
+
 function itemOf(raw: unknown): CheckItem | null {
   if (!isObj(raw)) return null;
   const verdict = VERDICTS.find((v) => v === raw.verdict);
   const claim = str(raw.claim);
   const note = str(raw.note);
-  const sources = (Array.isArray(raw.sources) ? raw.sources : []).map(sourceOf).filter((s): s is CheckSource => s !== null).slice(0, 3);
+  const sources = onePerSite((Array.isArray(raw.sources) ? raw.sources : []).map(sourceOf).filter((s): s is CheckSource => s !== null)).slice(0, 3);
   if (!verdict || !claim || !sources.length) return null;
   return { claim, verdict, note, sources };
 }

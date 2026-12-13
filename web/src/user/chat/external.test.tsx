@@ -265,6 +265,16 @@ describe("External check parsing", () => {
     expect(checkSteps(parsed)[1]!.title).toBe("Searched the web 3 times");
   });
 
+  it("shows two pages of one site as one source, keeping the first", () => {
+    const sources = [
+      { url: "https://www.drugs.com/eliquis.html", title: "Eliquis", domain: "drugs.com" },
+      { url: "https://www.drugs.com/dosage/eliquis.html", title: "Eliquis dosage", domain: "drugs.com" },
+      { url: "https://www.fda.gov/eliquis", title: "FDA", domain: "fda.gov" },
+    ];
+    const parsed = externalCheckOf({ ...RESULT, items: [{ claim: "Dose", verdict: "agrees", note: "Same.", sources }] })!;
+    expect(parsed.items[0]!.sources.map((s) => s.url)).toEqual(["https://www.drugs.com/eliquis.html", "https://www.fda.gov/eliquis"]);
+  });
+
   it("keeps the message id from the done event and from a saved conversation", () => {
     const running: Turn = { id: 1, question: "q", status: "running", stage: "reading", text: "A[1]", passages: [PASSAGE], steps: [], cited: [] };
     const after = applyEvent(running, { event: "done", data: { outcome: "answered", message_id: MID, citations: [{ number: 1 }] } });

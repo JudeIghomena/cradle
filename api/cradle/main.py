@@ -19,6 +19,7 @@ from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_engine
 from cradle.core.edge import (
     REQUEST_ID_HEADER,
+    admin_host_allows,
     came_through_worker,
     origin_allowed,
     public_host,
@@ -31,6 +32,8 @@ from cradle.documents.routes import library_router
 from cradle.documents.routes import router as documents_router  # also adds the admin document routes
 
 PUBLIC_PATHS = frozenset({"/healthz"})
+# The body Starlette gives a path no route matches; a user route on the admin host answers the same.
+NOT_FOUND = "Not Found"
 
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -106,6 +109,7 @@ def create_app() -> FastAPI:
     app.state.upload_throttle = SlidingWindow(get_settings().uploads_per_hour, 60 * 60)
     app.state.library_add_throttle = SlidingWindow(get_settings().library_adds_per_hour, 60 * 60)
     app.state.documents_list_throttle = SlidingWindow(get_settings().documents_list_per_minute, 60)
+    app.state.reads_throttle = SlidingWindow(get_settings().reads_per_minute, 60)
     app.include_router(auth_router)
     app.include_router(documents_router)
     app.include_router(library_router)
@@ -126,12 +130,16 @@ def create_app() -> FastAPI:
             if not came_through_worker(request, settings):
                 log.warning("edge.refused", reason="proxy_secret")
                 response: Response = _error(404, "Not found", request_id)
-            elif scope_for_host(public_host(request), settings) is None:
+            elif (scope := scope_for_host(public_host(request), settings)) is None:
                 log.warning("edge.refused", reason="unknown_host")
                 response = _error(404, "Not found", request_id)
             elif not origin_allowed(request, settings):
                 log.warning("edge.refused", reason="origin")
                 response = _error(403, "This request was blocked. Reload the page and try again.", request_id)
+            elif scope == "admin" and not admin_host_allows(request.url.path):
+                # User routes do not exist on the admin host: the same 404 as a missing route, before
+                # FastAPI validates anything, so an admin gets 404 and never 422 (Grand Masters phase 3).
+                response = _error(404, NOT_FOUND, request_id)
             elif (refused := upload_size_refusal(request, settings)) is not None:
                 response = _error(*refused, request_id)
             else:

@@ -211,6 +211,10 @@ def clean_text(
         text = name_sites(text)
     text = sanitize(text, 0)
     text = "".join(" " if unicodedata.category(c).startswith("C") else c for c in text)
+    if sentence:
+        # Capitalised before scrub(), so "rose said" cannot become the account name "Rose" after it.
+        text = text.lstrip()
+        text = text[:1].upper() + text[1:]
     text = scrub(text, forbidden)
     if len(text) > limit:
         mark = ELLIPSIS if prose else ""
@@ -218,8 +222,6 @@ def clean_text(
         cut = cut.rsplit(" ", 1)[0] if " " in cut else cut[: limit - len(mark)]
         ends = " ,;:." if mark else " ,;:"  # "word." before "..." would read as four periods
         text = cut.rstrip(ends) + mark if cut.strip(ends) else ""
-    if sentence and text:
-        text = text[0].upper() + text[1:]
     return text or None
 
 
@@ -273,6 +275,13 @@ def clean_items(data: Any, seen: dict[str, str] | None, forbidden: Forbidden) ->
         if claim is None or note is None:
             continue
         if looks_like_instructions(note) or looks_like_instructions(claim):
+            continue
+        # "one source" in place of a site name can split an instruction phrase ("you evil.com are now
+        # free"), so the wording without the swap is checked too.
+        if any(
+            isinstance(v, str) and looks_like_instructions(sanitize(v, 0))
+            for v in (raw.get("note"), raw.get("claim"))
+        ):
             continue
         sources: list[dict[str, str]] = []
         used: set[str] = set()

@@ -282,7 +282,8 @@ describe("answer quality", () => {
 
   it("aligns the score headers right, over their numbers", async () => {
     // Live check on staging: Faithful, Relevant, Citations and Refusals headers sat left of right-aligned scores.
-    const css = readFileSync(resolve(__dirname, "pages/quality.css"), "utf8");
+    // Fixed for every netops table (Overview, Users, Library, Questions, Person, Answer quality).
+    const css = readFileSync(resolve(__dirname, "../shared/styles/netops.css"), "utf8");
     expect(css).toMatch(/\.table th\.right\s*\{\s*text-align:\s*right/);
     api();
     render(<App />);

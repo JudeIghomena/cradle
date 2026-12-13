@@ -110,13 +110,18 @@ describe("user shell", () => {
   it("marks the account button expanded and focuses Sign out when the card opens", async () => {
     signedIn();
     render(<UserApp />);
-    const account = await screen.findByRole("button", { name: /Ada Obi/, expanded: false });
-    const card = document.getElementById("account")!;
-    card.dispatchEvent(Object.assign(new Event("toggle"), { newState: "open" }));
-    expect(account.getAttribute("aria-expanded")).toBe("true");
-    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Sign out", hidden: true }));
-    card.dispatchEvent(Object.assign(new Event("toggle"), { newState: "closed" }));
-    expect(account.getAttribute("aria-expanded")).toBe("false");
+    await screen.findByRole("button", { name: /Ada Obi/, expanded: false });
+    // The shell re-renders once the document list arrives; open the card only once that has settled,
+    // as a person clicking would, by retrying the open until the card responds.
+    const toggle = (newState: string) =>
+      document.getElementById("account")!.dispatchEvent(Object.assign(new Event("toggle"), { newState }));
+    await waitFor(() => {
+      toggle("open");
+      expect(screen.getByRole("button", { name: /Ada Obi/ }).getAttribute("aria-expanded")).toBe("true");
+      expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Sign out", hidden: true }));
+    });
+    toggle("closed");
+    expect(screen.getByRole("button", { name: /Ada Obi/ }).getAttribute("aria-expanded")).toBe("false");
   });
 
   it("opens the account sheet from the phone app bar and closes it on the backdrop", async () => {

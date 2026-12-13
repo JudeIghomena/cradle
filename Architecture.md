@@ -142,6 +142,14 @@ sequenceDiagram
   end
 ```
 
+### 3.4 History, search and retention
+
+- History lists the person's own conversations, newest last message first, 20 to a page (at most 50), with a keyset cursor on (last message time, id) so a page never skips or repeats a conversation. The badge is "cited" when any answer was answered with citations, else "refused" when any was refused, else none; the cited and refused filters are the same expression. `q` matches the title or any message text with ILIKE, with `\`, `%` and `_` escaped so they only match themselves.
+- Reading a saved conversation returns its messages in order and the passages its answers cited, read again from the stored chunk ids through the same visibility rule as search. A deleted or no longer shared document drops out, and the browser then removes its citation chip. The document titles on a history row are read the same way, never from the stored citation.
+- Search runs the existing hybrid retrieval once (one embedding call, no answer model, top 10) and keeps only passages that matched a word or cleared the relevance floor, grouped by document; conversations use the history match, top 5. It has its own limit, 30 a minute per person, and never counts against the daily questions.
+- Deleting is owner scoped. Delete all needs the body `{"confirm": "delete all"}`. Questions asked today in a deleted conversation are carried into `deleted_questions`, so deleting history never hands back daily questions.
+- Retention: an asyncio task started with the API (never in tests) runs about a minute after startup and then every 24 hours. It takes a session level Postgres advisory lock (`pg_try_advisory_lock`, fixed key) on one connection, so only one replica deletes; the others skip that run. It deletes, in batches of 1,000, every conversation whose newest message (or start, when it has none) is older than `CONVERSATION_RETENTION_DAYS` (30), commits each batch, unlocks, and logs the count. Messages go with their conversation (ON DELETE CASCADE).
+
 ## 4. Data model
 
 | Table | Key columns | Notes |
@@ -152,6 +160,7 @@ sequenceDiagram
 | chunks | id, document_id, ordinal, section, heading, page_start, page_end, text, token_count, embedding vector(1024), tsv tsvector (generated) | HNSW index (cosine) on embedding, GIN index on tsv. |
 | conversations | id, user_id, title, created_at | Title is the first question, trimmed. |
 | messages | id, conversation_id, role, content, citations (jsonb), outcome (answered, refused, flagged, error), metrics (jsonb: latency_ms, input_tokens, output_tokens, cost_usd, passages), request_id, created_at | Source for the admin activity view and overview numbers. |
+| deleted_questions | user_id, day (UTC date), count | Questions asked that day in conversations the person deleted; added to the daily cap count. |
 | audit_log | id, actor_id, action, target_type, target_id, created_at | Every admin action. |
 | eval_runs | id, kind (retrieval, answer), metrics (jsonb), created_at | Written by the eval command; shown in admin. |
 
@@ -231,8 +240,11 @@ All routes are under `/api` and require a valid session unless marked public.
 | DELETE /documents/{id} | user | Delete own document |
 | GET /documents/{id}/passages/{chunk_id} | user | Source passage for the viewer |
 | POST /chat | user | Ask; returns server sent events: stage (the first carries the conversation id), passages, token, safety, declined, refusal, error, done. Refused before streaming with 429 `rate_limited`, `busy` (two answers already running) or `daily_limit`. Event shapes below |
-| GET /conversations | user | Own history |
-| GET /conversations/{id} | user | Own conversation with messages |
+| GET /conversations | user | Own history: `q` (up to 200 characters), `filter` all, cited or refused, `before` (cursor), `limit` (1 to 50, default 20). Returns items, next_cursor, total_30_days. Admin accounts get 404, as with chat |
+| GET /conversations/{id} | user | Own conversation: messages in order and the cited passages still visible. 404 when missing or another person's |
+| DELETE /conversations/{id} | user | Delete one own conversation; 204, or 404 when missing or another person's |
+| DELETE /conversations | user | Delete all own conversations; body must be `{"confirm": "delete all"}` (422 otherwise); 204 |
+| GET /search | user | `q` (2 to 200 characters), `kind` all, passages or conversations. Passages grouped by document and matching conversations. 429 `rate_limited` past 30 a minute, 503 `not_configured` without an embedder, 502 `search_failed` when the embedding call fails |
 | GET /admin/overview | admin | Today's numbers |
 | GET /admin/users | admin | List users |
 | GET, POST, DELETE /admin/invites | admin | Manage invites (invite only mode) |
@@ -259,6 +271,12 @@ Each event's data is one JSON object. Order: `stage` checking (with `conversatio
 - searched: `{documents, keyword, meaning}`. documents counts the ready documents the person may search for this question, respecting the documents they picked; keyword and meaning are the rows each retrieval leg returned before fusion.
 - passage: number, document_id, document_title, section, page_start, page_end, excerpt (600 characters), text (the passage, capped at 4,000 characters like the prompt), chip (the section number such as "2.1", "Boxed warning" for an unnumbered heading starting with WARNING, otherwise the passage number).
 - suggestion: `{label, document_id, document_title}`. Up to 2 distinct sections, best first, taken only from the passages this question's retrieval already returned (so only from documents the person can see); the label is the heading without its number in sentence case, capped at 80 characters. No extra model or embedding call. An empty list when none.
+
+### History and search shapes
+
+- GET /conversations: `{items: [{id, title, last_at, questions, outcome ("cited", "refused" or null), first_question, documents (up to 3 visible cited titles; [] means the "All N documents" label)}], next_cursor (null on the last page), total_30_days (own conversations with a message in the retention window, ignoring q and filter)}`.
+- GET /conversations/{id}: `{id, title, created_at, messages: [{id, role, content, outcome, created_at, metrics, citations}], passages: [{message_id, chunk_id, ...passage}]}`. Citation numbers restart with each answer, so each passage names the message that cited it; `number` is that citation's number.
+- GET /search: `{q, kind, documents (ready documents the person may search), passage_count, passages: [{document_id, document_title, passages: [passage]}], conversations: [history item]}`. Passage numbers run 1 to passage_count across the groups, best first.
 
 ## 8. Frontend
 
@@ -295,6 +313,8 @@ Names only. Values live in Railway and Cloudflare secrets and in a local `.env` 
 | CHAT_PER_MINUTE | API | Questions per minute per user (default 30) |
 | CHAT_CONCURRENT | API | Answers streaming at once per user (default 2) |
 | UPLOADS_PER_HOUR, DOCUMENTS_PER_USER, CHUNKS_PER_DOCUMENT | API | Upload limits (defaults 10, 50, 2,000) |
+| SEARCH_PER_MINUTE | API | Searches per minute per user (default 30) |
+| CONVERSATION_RETENTION_DAYS | API | Conversations quiet for longer than this are deleted by the daily job (default 30) |
 | API_ORIGIN | Worker | Railway URL for the proxy |
 | APP_HOST, ADMIN_HOST | Worker, API | The two public hostnames; used for routing, cookie issuing and Google redirect addresses |
 | GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET | API | Google OpenID Connect client |

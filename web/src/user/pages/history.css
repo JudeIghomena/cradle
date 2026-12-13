@@ -1,0 +1,18 @@
+/* Ported verbatim from design/mockups/history.html <style>, the rules after new.html's (approved 2026-12-12). Do not edit without Jude's approval. */
+/* Scoped with :where(.page-history), which adds no specificity. The shared frame comes from shell.css. */
+  :where(.page-history) .day { margin: 22px 0 8px; font-size: 12.5px; font-weight: 600; color: var(--muted); padding: 0 4px; }
+  :where(.page-history) .convs { overflow: hidden; padding: 4px 0; }
+  :where(.page-history) .conv { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; padding: 14px 18px; border-bottom: var(--border); text-decoration: none; color: inherit; transition: background-color .15s var(--ease); }
+  :where(.page-history) .conv:last-child { border-bottom: 0; }
+  :where(.page-history) .conv:hover { background: var(--olive-50); }
+  :where(.page-history) .conv b { font-size: 15px; font-weight: 600; }
+  :where(.page-history) .conv p { grid-column: 1; margin: 0; font-size: 13.5px; color: var(--ink-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  :where(.page-history) .conv .side-meta { grid-row: 1 / span 3; grid-column: 2; display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+  :where(.page-history) .conv .tags { grid-column: 1; display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+  :where(.page-history) .conv .tags .pill { height: 24px; font-size: 12px; padding: 0 9px; }
+  :where(.page-history) .conv .del { opacity: 0; transition: opacity .15s; }
+  :where(.page-history) .conv:hover .del, :where(.page-history) .conv:focus-within .del { opacity: 1; }
+  :where(.page-history) .keep { display: flex; gap: 12px; align-items: center; padding: 14px 18px; margin-bottom: 6px; font-size: 13.5px; color: var(--ink-2); }
+  :where(.page-history) .keep .lucide { color: var(--olive-700); }
+  :where(.page-history) .older { display: flex; justify-content: center; margin-top: 18px; }
+  @media (max-width: 640px) { :where(.page-history) .conv { grid-template-columns: 1fr; } :where(.page-history) .conv .side-meta { grid-row: auto; grid-column: 1; } :where(.page-history) .conv .del { opacity: 1; margin-left: auto; } :where(.page-history) .conv p { white-space: normal; } }

@@ -1,7 +1,7 @@
 """Database tables (Architecture.md section 4)."""
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from pgvector.sqlalchemy import Vector
@@ -10,6 +10,7 @@ from sqlalchemy import (
     Boolean,
     CheckConstraint,
     Computed,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -148,6 +149,20 @@ class Message(Base):
     metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
     request_id: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[datetime] = _created()
+
+
+class DeletedQuestions(Base):
+    """Questions asked today in conversations the person has since deleted.
+
+    The daily cap counts stored questions, so without this tally deleting history would hand the
+    questions back. One row per person per UTC day; the cap adds it to today's count.
+    """
+
+    __tablename__ = "deleted_questions"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    count: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class AuditLog(Base):

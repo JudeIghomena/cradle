@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     chat_per_minute: int = Field(default=30, ge=1, le=1000)
     # Answers streaming at once per user; each holds provider calls and, briefly, database connections.
     chat_concurrent: int = Field(default=2, ge=1, le=20)
+    # Searches per minute per person: each costs one embedding call, never an answer.
+    search_per_minute: int = Field(default=30, ge=1, le=1000)
+    # Conversations whose newest message is older than this are deleted by the daily retention job.
+    conversation_retention_days: int = Field(default=30, ge=1, le=3650)
     # Uploads cost parsing, storage and paid embeddings, so they are limited like questions.
     uploads_per_hour: int = Field(default=10, ge=1, le=1000)
     documents_per_user: int = Field(default=50, ge=1, le=10_000)

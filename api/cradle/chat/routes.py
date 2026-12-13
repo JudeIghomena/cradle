@@ -39,7 +39,6 @@ from cradle.answer.claude import (
     get_answerer,
 )
 from cradle.answer.pricing import Usage
-from cradle.answer.prompt import PASSAGE_CHARS, section_label
 from cradle.auth.deps import current_user
 from cradle.chat.quota import questions_left
 from cradle.core.config import Settings, get_settings
@@ -49,18 +48,17 @@ from cradle.documents.access import searchable
 from cradle.embeddings.client import Embedder, get_embedder
 from cradle.guardrails import moderation
 from cradle.models import Conversation, Document, Message, User
+from cradle.retrieval.present import passage_chip as passage_chip  # re-exported for tests
+from cradle.retrieval.present import passage_out
 from cradle.retrieval.search import Passage, Retrieval, retrieve
 
 router = APIRouter(prefix="/api")
 
 HISTORY_MESSAGES = 4  # the last two turns feed the follow up rewrite and the answer
 HISTORY_SCAN = 12  # read further back, so blocked turns can be skipped and two clean turns still found
-EXCERPT_CHARS = 600
 TITLE_CHARS = 200
 SUGGESTIONS = 2  # sections offered on a refusal or decline card
 SUGGESTION_CHARS = 80
-BOXED_WARNING = "Boxed warning"
-_SECTION_NUMBER = re.compile(r"^(\d+(?:\.\d+)*)(?=\s|$)")
 _LEADING_NUMBER = re.compile(r"^\s*\d+(?:\.\d+)*\.?(?:\s+|$)")
 _TITLE_CASE_WORD = re.compile(r"\b([A-Z])([a-z]+)\b")
 
@@ -122,30 +120,6 @@ def clean_history(messages: list[tuple[str, str, str | None, str | None]]) -> li
         if role == "user" and request_id in replies
     ]
     return [message for turn in turns[-(HISTORY_MESSAGES // 2) :] for message in turn]
-
-
-def passage_chip(number: int, p: Passage) -> str:
-    """The short label on a citation button: the section number, the boxed warning, or the passage number."""
-    match = _SECTION_NUMBER.match(section_label(p))
-    if match:
-        return match.group(1)
-    if p.section is None and (p.heading or "").startswith("WARNING"):
-        return BOXED_WARNING
-    return str(number)
-
-
-def _passage_out(number: int, p: Passage) -> dict[str, Any]:
-    return {
-        "number": number,
-        "document_id": str(p.document_id),
-        "document_title": p.document_title,
-        "section": section_label(p),
-        "page_start": p.page_start,
-        "page_end": p.page_end,
-        "excerpt": p.text[:EXCERPT_CHARS],
-        "text": p.text[:PASSAGE_CHARS],
-        "chip": passage_chip(number, p),
-    }
 
 
 def suggestion_label(heading: str | None) -> str | None:
@@ -499,7 +473,7 @@ def _stream(
                 yield _sse(
                     "passages",
                     {
-                        "passages": [_passage_out(n, p) for n, p in enumerate(found.passages, start=1)],
+                        "passages": [passage_out(n, p) for n, p in enumerate(found.passages, start=1)],
                         "searched": searched(found, document_count),
                     },
                 )

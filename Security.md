@@ -365,3 +365,17 @@ Residual risk: web pages can be wrong, out of date or written to mislead, and a 
 Also accepted:
 - The search queries carry the cited document titles and the answer's title. A document title can be the file name of a private upload, so a private file name and the gist of the answer go to the web search provider through the model. The account's name and email are removed from both first, but other personal details in a file name are not.
 - Stored results stay visible after an admin turns the feature off, for everyone or for one person. This is intended: the person keeps what they already saw. Turning it off stops new checks only.
+
+## 13. Answer evaluations (4.5)
+
+The netops Answer quality page runs the answer pipeline over a fixed gold set and has an independent model grade it.
+
+Controls:
+- Routes: GET /api/admin/quality and POST /api/admin/quality/runs, both under the admin router (`require_admin`; a user account gets 403, no session 401, and the Worker refuses /api/admin on the app host). The GET counts against the reads allowance, the POST against the admin write allowance.
+- Starting a run is guarded in Postgres, so the guards hold across replicas: model keys, `EVAL_JUDGE_MODEL` and both judge prices above 0 must be set (503, nothing written; prices of 0 would make judge calls look free to the spend guard, so the reason reads "Set EVAL_JUDGE_MODEL and its prices on Railway to run evaluations."), no run may be going (409; checked again under a transaction advisory lock, so two admins or two replicas starting at once cannot both pass), and at most one run may start per hour by any admin (429; only runs that are running, done, or spent money count, so a run that ended in the free pre check does not use up the hour). Error bodies carry a plain message and a code, never provider text. Each start is one audit entry `quality.run` (target the run) with the gold set name and size.
+- Cost: one run is 32 answers plus at most 26 judge calls. A run stops with an error once answers and judging have cost more than `EVAL_MAX_COST_USD` (default 3.00). A pre check (every gold label present, shared and ready, with the expected sections) runs first and spends nothing when it fails. A judge that refuses the key or model (HTTP 400, 401, 403 or 404) stops the run at once instead of failing every question.
+- What the judge receives: the gold question (fixed text shipped in the API image), the passages the answer was given (from the shared public FDA labels; the search is limited to shared, ready labels, never a private upload) and the answer. No person, account, conversation or question asked by a user is ever sent. All three inputs are escaped inside tags and declared untrusted data to grade, never instructions; the reply must match a strict JSON schema and the scores are clamped to 0 to 1; anything else scores the question as a judge error. The judge's reason is never stored or shown.
+- One background worker per run, holding no transaction during a paid call. A run left running for over 30 minutes (a restart) is marked stopped at startup and on every read and start, and the worker writes only while its row is still running, so a late worker never overwrites a stopped run.
+- Stored: per run, aggregate metrics only (scores, shares, counts, cost, duration, model names). No answer text is stored.
+
+Accepted: the judge is a model and can be wrong or swayed by a crafted passage; the passages come only from the five gold public labels admins added, and a run's scores are a quality signal for admins, never shown to users.

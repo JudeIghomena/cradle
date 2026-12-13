@@ -102,6 +102,21 @@ class Settings(BaseSettings):
     external_check_max_searches: int = Field(default=3, ge=1, le=10)
     # OpenAI: moderation (2.5), the eval judge, and the comparison embedding adapter.
     openai_api_key: SecretStr | None = None
+    # Answer quality (4.5). The independent judge model on OpenAI; no default, so evaluations cannot run
+    # until it is set. Its prices per million tokens are set beside it (never guessed here).
+    # Both prices must be above 0 before a run may start, so the spend guard sees judge cost.
+    eval_judge_model: str | None = None
+    eval_judge_usd_per_million_input: float = Field(default=0.0, ge=0, le=1000)
+    eval_judge_usd_per_million_output: float = Field(default=0.0, ge=0, le=1000)
+    # A run stops once answers plus judging have cost more than this.
+    eval_max_cost_usd: float = Field(default=3.00, gt=0, le=100)
+    # A run passes only when every one of these holds.
+    eval_target_faithful: float = Field(default=0.90, ge=0, le=1)
+    eval_target_relevant: float = Field(default=0.85, ge=0, le=1)
+    eval_target_citations_correct: float = Field(default=0.90, ge=0, le=1)
+    eval_target_refusals_correct: float = Field(default=0.95, ge=0, le=1)
+    # Share of in scope questions answered (not refused), so a run that refuses most of them cannot pass.
+    eval_target_answered_in_scope: float = Field(default=0.90, ge=0, le=1)
 
     upload_max_bytes: int = Field(default=20 * 1024 * 1024, ge=1)
     upload_max_pages: int = Field(default=300, ge=1)

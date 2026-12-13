@@ -17,6 +17,7 @@ from cradle.admin import index as _index  # noqa: F401
 from cradle.admin import library as _library  # noqa: F401
 from cradle.admin import overview as _overview  # noqa: F401
 from cradle.admin import people as _people  # noqa: F401
+from cradle.admin import quality as _quality  # noqa: F401
 from cradle.admin import questions as _questions  # noqa: F401
 from cradle.admin import router as admin_router
 from cradle.admin import settings as _settings  # noqa: F401
@@ -44,6 +45,7 @@ from cradle.core.throttle import InFlight, SlidingWindow
 from cradle.documents.routes import library_router
 from cradle.documents.routes import router as documents_router  # also adds the admin document routes
 from cradle.ingest.pipeline import fail_stale
+from cradle.quality.run import mark_stale as mark_stale_evaluations
 
 PUBLIC_PATHS = frozenset({"/healthz"})
 # The body Starlette gives a path no route matches; a user route on the admin host answers the same.
@@ -111,8 +113,8 @@ def upload_size_refusal(request: Request, settings: Settings) -> tuple[int, str]
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Marks a search index rebuild the last process left running as failed, and documents a restart left
-    mid reading as failed, then starts the daily
+    """Marks a search index rebuild the last process left running as failed, documents a restart left
+    mid reading as failed and answer evaluations running for over 30 minutes as stopped, then starts the daily
     retention job; never in tests, which call both directly."""
     if get_settings().environment == "test":
         yield
@@ -127,6 +129,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             fail_stale(db)
     except Exception:
         log.exception("ingest.recover_failed")
+    try:
+        with Session(get_engine()) as db:
+            mark_stale_evaluations(db)
+            db.commit()
+    except Exception:
+        log.exception("quality.recover_failed")
     async with retention_task(get_engine()):
         yield
 

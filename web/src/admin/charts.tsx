@@ -33,7 +33,8 @@ export function smooth(pts: Pt[]): string {
 const xAt = (i: number, n: number, w: number) => (n > 1 ? (i / (n - 1)) * w : w / 2);
 
 type AreaProps = {
-  series: number[];
+  /** One value per day; a null day (nothing to measure) breaks the line. */
+  series: (number | null)[];
   prev?: (number | null)[];
   labels: string[];
   /** How a value reads in the tip: "241 questions". */
@@ -41,23 +42,40 @@ type AreaProps = {
   label: string;
 };
 
+/** Runs of consecutive points with a value, each drawn on its own so a gap stays a gap. */
+function runsOf(values: (number | null)[], at: (v: number, i: number) => Pt): Pt[][] {
+  const out: Pt[][] = [];
+  let run: Pt[] = [];
+  values.forEach((v, i) => {
+    if (v === null) {
+      if (run.length) out.push(run);
+      run = [];
+      return;
+    }
+    run.push(at(v, i));
+  });
+  if (run.length) out.push(run);
+  return out;
+}
+
 /** Area chart: this period filled, the previous period dashed, a crosshair that rests on the peak. */
 export function AreaChart({ series, prev = [], labels, unit = (v) => `${fmt(v)} questions`, label }: AreaProps) {
   const id = useId();
   const W = 600;
   const H = 200;
   const top = 12;
+  const curVals = series.filter((v): v is number => v !== null);
   const prevVals = prev.filter((v): v is number => v !== null);
-  const max = Math.max(50, Math.ceil(Math.max(0, ...series, ...prevVals) / 50) * 50);
+  const max = Math.max(50, Math.ceil(Math.max(0, ...curVals, ...prevVals) / 50) * 50);
   const n = series.length;
   const x = (i: number) => xAt(i, n, W);
   const y = (v: number) => top + (1 - v / max) * (H - top);
-  const peak = n ? series.indexOf(Math.max(...series)) : -1;
+  const peak = curVals.length ? series.indexOf(Math.max(...curVals)) : -1;
   const [at, setAt] = useState<number | null>(null);
   const shown = at ?? peak;
-  const pc: Pt[] = series.map((v, i) => [x(i), y(v)]);
-  const hasPrev = prev.length === n && prevVals.length === n && n > 0;
-  const pp: Pt[] = hasPrev ? prevVals.map((v, i) => [x(i), y(v)]) : [];
+  const pcRuns = runsOf(series, (v, i) => [x(i), y(v)]);
+  const hasPrev = prev.length === n && prevVals.length > 0 && n > 0;
+  const ppRuns = hasPrev ? runsOf(prev, (v, i) => [x(i), y(v)]) : [];
 
   const move = (clientX: number, el: HTMLDivElement) => {
     if (n === 0) return;
@@ -67,16 +85,17 @@ export function AreaChart({ series, prev = [], labels, unit = (v) => `${fmt(v)} 
   };
 
   let tip = null;
-  if (shown >= 0) {
+  const value = shown >= 0 ? series[shown] : null;
+  if (shown >= 0 && value !== null && value !== undefined) {
     const left = (x(shown) / W) * 100;
-    const before = hasPrev ? prevVals[shown]! : null;
-    const delta = before ? Math.round(((series[shown]! - before) / before) * 100) : null;
+    const before = hasPrev ? (prev[shown] ?? null) : null;
+    const delta = before ? Math.round(((value - before) / before) * 100) : null;
     tip = (
       <div className="cross" style={{ left: `${left}%` }}>
         <i className="rule"></i>
-        <i className="dot" style={{ top: `${(y(series[shown]!) / H) * 100}%` }}></i>
+        <i className="dot" style={{ top: `${(y(value) / H) * 100}%` }}></i>
         <div className={left > 70 ? "tip flip" : "tip"}>
-          <b>{unit(series[shown]!)}</b>
+          <b>{unit(value)}</b>
           <span>
             {labels[shown] ?? ""}
             {delta === null ? "" : `, ${delta >= 0 ? "up" : "down"} ${Math.abs(delta)}%`}
@@ -105,9 +124,17 @@ export function AreaChart({ series, prev = [], labels, unit = (v) => `${fmt(v)} 
         {[0.25, 0.5, 0.75, 1].map((f) => (
           <line key={f} x1="0" x2={W} y1={y(max * f)} y2={y(max * f)} className="grid" />
         ))}
-        {pp.length > 0 && <path d={smooth(pp)} className="line prev" />}
-        {n > 1 && <path d={`${smooth(pc)} L${W},${H} L0,${H} Z`} fill={`url(#${id})`} className="fill" />}
-        {n > 0 && <path d={smooth(pc)} className="line cur" pathLength={1} />}
+        {ppRuns.map((r) => (
+          <path key={`p${r[0]![0]}`} d={smooth(r)} className="line prev" />
+        ))}
+        {pcRuns
+          .filter((r) => r.length > 1)
+          .map((r) => (
+            <path key={`f${r[0]![0]}`} d={`${smooth(r)} L${r[r.length - 1]![0]},${H} L${r[0]![0]},${H} Z`} fill={`url(#${id})`} className="fill" />
+          ))}
+        {pcRuns.map((r) => (
+          <path key={`c${r[0]![0]}`} d={smooth(r)} className="line cur" pathLength={1} />
+        ))}
       </svg>
       <div className="y-axis">
         {[1, 0.5, 0].map((f) => (

@@ -9,13 +9,14 @@ import "./pages/person.css";
 import "./pages/library.css";
 import "./pages/questions.css";
 import "./pages/activity.css";
+import "./pages/quality.css";
 import type { Me } from "../shared/session";
 import { ACCOUNT_CARD_ID, AccountMenu, initials, sessionEnds } from "../shared/ui/AccountMenu";
 import { Avatar } from "../shared/ui/Avatar";
 import { Icon, Panda, ThemeSwitch, useCollapsed } from "../shared/ui/primitives";
 import { inApp, NavContext } from "./nav";
 
-export type Section = "overview" | "users" | "library" | "questions" | "activity" | null;
+export type Section = "overview" | "users" | "library" | "questions" | "quality" | "activity" | null;
 
 type Props = {
   me: Me;
@@ -38,7 +39,7 @@ type Entry = { path: string; icon: string; label: string; section?: Section; cou
 const MONITOR: Entry[] = [
   { path: "/", icon: "layout-dashboard", label: "Overview", section: "overview" },
   { path: "/questions", icon: "message-square", label: "Questions", section: "questions" },
-  { path: "/quality", icon: "gauge", label: "Answer quality" },
+  { path: "/quality", icon: "gauge", label: "Answer quality", section: "quality" },
 ];
 const MANAGE: Entry[] = [
   { path: "/users", icon: "users", label: "Users", section: "users" },
@@ -52,6 +53,9 @@ const TABS: Entry[] = [
   { path: "/questions", icon: "message-square", label: "Questions", section: "questions" },
   { path: "/activity", icon: "more-horizontal", label: "More", section: "activity" },
 ];
+
+/** The tab bar has no Answer quality tab: More stands for it, as netops-quality.html marks it. */
+const tabOn = (e: Entry, active: Section) => !!e.section && (e.section === active || (e.section === "activity" && active === "quality"));
 
 export default function Shell({ me, title, active = null, sub, actions, libraryCount = null, before, children }: Props) {
   const push = useContext(NavContext);
@@ -162,7 +166,7 @@ export default function Shell({ me, title, active = null, sub, actions, libraryC
       </div>
       <nav className="tabbar material" aria-label="Netops">
         {TABS.map((e) => (
-          <a key={e.label} href={e.path} className={e.section && e.section === active ? "on" : undefined} onClick={(ev) => inApp(ev, push, e.path)}>
+          <a key={e.label} href={e.path} className={tabOn(e, active) ? "on" : undefined} onClick={(ev) => inApp(ev, push, e.path)}>
             <Icon name={e.icon} size={22} />
             {e.label}
           </a>

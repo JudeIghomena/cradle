@@ -50,3 +50,11 @@ def searchable(user: User, document_ids: Sequence[uuid.UUID] | None = None) -> C
     if document_ids is not None:
         rule = and_(rule, Document.id.in_(list(document_ids)))
     return rule
+
+
+def shared_searchable(document_ids: Sequence[uuid.UUID]) -> ColumnElement[bool]:
+    """Ready shared labels among document_ids, with no person: the answer evaluation (4.5) searches the gold
+    labels this way. Never a private document, whoever owns it."""
+    return and_(
+        Document.status == "ready", Document.visibility == "shared", Document.id.in_(list(document_ids))
+    )

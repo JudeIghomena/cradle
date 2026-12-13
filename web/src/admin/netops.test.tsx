@@ -410,8 +410,8 @@ describe("person page", () => {
   });
 });
 
-describe("pages not built yet", () => {
-  it.each(["/quality", "/nowhere"])("%s shows page not found", async (path) => {
+describe("unknown pages", () => {
+  it.each(["/nowhere", "/quality/extra"])("%s shows page not found", async (path) => {
     at(path);
     api();
     render(<App />);

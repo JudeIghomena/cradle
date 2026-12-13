@@ -345,10 +345,20 @@ class ExternalCheck(Base):
 
 
 class EvalRun(Base):
+    """One evaluation run. Answer runs (4.5) are started in netops: running, then done or error."""
+
     __tablename__ = "eval_runs"
-    __table_args__ = (CheckConstraint("kind IN ('retrieval', 'answer')", name="eval_runs_kind"),)
+    __table_args__ = (
+        CheckConstraint("kind IN ('retrieval', 'answer')", name="eval_runs_kind"),
+        CheckConstraint("status IN ('running', 'done', 'error')", name="eval_runs_status"),
+        Index("eval_runs_kind_created", "kind", "created_at"),
+    )
 
     id: Mapped[uuid.UUID] = _id()
     kind: Mapped[str] = mapped_column(String(10), nullable=False)
     metrics: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     created_at: Mapped[datetime] = _created()
+    status: Mapped[str] = mapped_column(String(10), nullable=False, server_default="done")
+    started_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    error: Mapped[str | None] = mapped_column(String(300))

@@ -354,7 +354,7 @@ export function Questions({ me }: { me: Me }) {
         <label className="search">
           <span className="sr-only">Search questions</span>
           <Icon name="search" size={16} />
-          <input className="field" type="search" placeholder="Search question text or person" value={text} onChange={(e) => setText(e.target.value)} />
+          <input className="field" type="search" maxLength={200} placeholder="Search question text or person" value={text} onChange={(e) => setText(e.target.value)} />
         </label>
         {FILTERS.map((f) => (
           <button

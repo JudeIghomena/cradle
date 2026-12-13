@@ -96,6 +96,7 @@ const ACTIVITY = {
 type Call = { url: string; method: string; body: unknown };
 let calls: Call[] = [];
 let index: unknown = INDEX;
+let library: unknown = LIBRARY;
 let replies: Record<string, { status: number; body: unknown }> = {};
 
 function api() {
@@ -110,7 +111,7 @@ function api() {
     const fixed = replies[`${method} ${url.split("?")[0]}`];
     if (fixed) return ok(fixed.body, fixed.status);
     if (url === "/api/me") return ok(OWNER);
-    if (url.startsWith("/api/admin/library?")) return ok(LIBRARY);
+    if (url.startsWith("/api/admin/library?")) return ok(library);
     if (url === "/api/admin/index") return ok(index);
     if (url.startsWith("/api/admin/questions?")) return ok(QUESTIONS);
     if (url === "/api/admin/questions/q1") return ok(DETAIL);
@@ -131,6 +132,7 @@ const rowOf = (text: string) => screen.getByText(text).closest("tr") as HTMLElem
 beforeEach(() => {
   localStorage.clear();
   index = INDEX;
+  library = LIBRARY;
   replies = {};
 });
 afterEach(() => {
@@ -357,6 +359,75 @@ describe("library", () => {
   });
 });
 
+describe("review fixes", () => {
+  it("reads the library again every 3 s while a document is being read, and stops when none are", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    api();
+    at("/library");
+    render(<App />);
+    await screen.findByText("Trial protocol v2.pdf");
+    const reads = () => calls.filter((c) => c.url.startsWith("/api/admin/library?")).length;
+    const first = reads();
+    // Everything is ready on the next read.
+    library = { ...LIBRARY, rows: LIBRARY.rows.map((r) => ({ ...r, status: "ready" })) };
+    await vi.advanceTimersByTimeAsync(3100);
+    await waitFor(() => expect(reads()).toBe(first + 1));
+    await waitFor(() => expect(screen.queryByText("Reading")).toBeNull());
+    await vi.advanceTimersByTimeAsync(7000);
+    expect(reads()).toBe(first + 1);
+  });
+
+  it("never polls when nothing is being read", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    library = { ...LIBRARY, rows: [LIBRARY.rows[0]] };
+    api();
+    at("/library");
+    render(<App />);
+    await screen.findByText("Glucophage (metformin)");
+    const reads = calls.filter((c) => c.url.startsWith("/api/admin/library?")).length;
+    await vi.advanceTimersByTimeAsync(7000);
+    expect(calls.filter((c) => c.url.startsWith("/api/admin/library?")).length).toBe(reads);
+  });
+
+  it("shows the last failed rebuild and holds the button during the cooldown", async () => {
+    const until = new Date(Date.now() + 10 * 60000).toISOString();
+    index = { ...INDEX, last_failed: { finished_at: new Date(Date.now() - 5 * 60000).toISOString(), error: "Voyage refused the request.", actor: null }, cooldown_until: until };
+    api();
+    at("/library");
+    render(<App />);
+    expect(await screen.findByText("Last rebuild failed 5 min ago: Voyage refused the request.")).toBeTruthy();
+    const button = screen.getByRole("button", { name: "Rebuild index" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    expect(button.title).toMatch(/^Available again \d{2}:\d{2}$/);
+  });
+
+  it("keeps the button when the cooldown has passed and nothing failed", async () => {
+    index = { ...INDEX, last_failed: null, cooldown_until: new Date(Date.now() - 60000).toISOString() };
+    api();
+    at("/library");
+    render(<App />);
+    await screen.findByText("Voyage, 1,024 dimensions");
+    const button = screen.getByRole("button", { name: "Rebuild index" }) as HTMLButtonElement;
+    expect(button.disabled).toBe(false);
+    expect(button.title).toBe("");
+    expect(screen.queryByText(/Last rebuild failed/)).toBeNull();
+  });
+
+  it("caps the search fields at the API's lengths", async () => {
+    api();
+    for (const [path, placeholder, max] of [
+      ["/library", "Search by name or owner", "100"],
+      ["/questions", "Search question text or person", "200"],
+      ["/activity", "Search by admin, person or action", "100"],
+    ] as const) {
+      at(path);
+      render(<App />);
+      expect((await screen.findByPlaceholderText(placeholder)).getAttribute("maxlength")).toBe(max);
+      cleanup();
+    }
+  });
+});
+
 describe("questions", () => {
   it("renders rows and hides every safety and declined row's person and question", async () => {
     api();
@@ -447,7 +518,7 @@ describe("activity log", () => {
     expect(screen.getByText("Google account ops-ada@cradlenest.app, from Chicago")).toBeTruthy();
     expect(screen.getByText("Personal account, not on the admin list")).toBeTruthy();
     expect(screen.getByText("41,206 passages, finished in 4 minutes")).toBeTruthy();
-    expect(screen.getByText("Entries cannot be edited or deleted, by anyone. They are kept for one year.")).toBeTruthy();
+    expect(screen.getByText("Entries cannot be edited or deleted from Cradle. They are kept for one year.")).toBeTruthy();
     expect(screen.getByText("Showing 1 to 7 of 7")).toBeTruthy();
   });
 

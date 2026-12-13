@@ -4,13 +4,14 @@ per model, so the tests can tell which model wrote each stored vector."""
 import uuid
 from collections.abc import Sequence
 from contextlib import nullcontext
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select, text
 
 from cradle import audit
 from cradle.admin import index as index_module
-from cradle.admin.index import LOCK_KEY, Rebuilder, get_rebuilder, recover_interrupted
+from cradle.admin.index import LOCK_KEY, OWNER_KEY, Rebuilder, get_rebuilder, recover_interrupted
 from cradle.embeddings import client as embeddings_client
 from cradle.embeddings import live
 from cradle.embeddings.client import EmbeddingError, passage_text
@@ -306,3 +307,173 @@ def test_a_rebuild_needs_embeddings_set_up(api, db, admin):
         sessions=lambda: nullcontext(db), embedder=None
     )
     assert rebuild(api, headers).status_code == 503
+
+
+class HoldsLock:
+    """A session level advisory lock held on a connection of its own, like another instance would."""
+
+    def __init__(self, database, key):
+        self.conn, self.key = database.connect(), key
+
+    def __enter__(self):
+        assert self.conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": self.key}).scalar()
+        self.conn.commit()
+        return self
+
+    def __exit__(self, *exc):
+        self.conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": self.key})
+        self.conn.commit()
+        self.conn.close()
+
+
+def owner_lock_free(database) -> bool:
+    with database.connect() as conn:
+        free = bool(conn.execute(text("SELECT pg_try_advisory_lock(:k)"), {"k": OWNER_KEY}).scalar())
+        if free:
+            conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": OWNER_KEY})
+        conn.commit()
+        return free
+
+
+def running_build(db, *, half_built=True) -> IndexBuild:
+    build = IndexBuild(id=uuid.uuid4(), status="running", model="fake-v2")
+    db.add(build)
+    db.flush()
+    current = state(db)
+    current.build_id, current.building_model = build.id, "fake-v2"
+    db.flush()  # before chunks(), which expires every loaded object
+    if half_built:
+        chunks(db)[0].embedding_next = bag_of_words("half built")
+    db.flush()
+    return build
+
+
+def test_the_build_holds_the_owner_lock_from_start_to_swap(api, db, admin, new_model, database, monkeypatch):
+    _, headers = admin
+    shared_label(api, headers)
+    seen: list[bool] = []
+    real = Rebuilder._embed_missing
+
+    def watching(self, session, embedder):
+        seen.append(owner_lock_free(database))
+        return real(self, session, embedder)
+
+    monkeypatch.setattr(Rebuilder, "_embed_missing", watching)
+    assert owner_lock_free(database)
+    assert rebuild(api, headers).status_code == 202
+    assert seen and not any(seen)  # held during every batch and the swap
+    assert owner_lock_free(database)  # and released after
+
+
+def test_recovery_leaves_a_build_another_instance_owns(api, db, admin, database):
+    _, headers = admin
+    shared_label(api, headers)
+    build = running_build(db)
+    with HoldsLock(database, OWNER_KEY):
+        assert recover_interrupted(db) == 0
+    db.refresh(build)
+    assert build.status == "running"
+    assert state(db).build_id == build.id
+    assert any(v is not None for v in next_vectors(db))
+    assert recover_interrupted(db) == 1  # once the owner is gone, recovery clears it
+
+
+def test_a_claim_is_refused_while_another_process_still_owns_a_build(api, db, admin, new_model, database):
+    _, headers = admin
+    shared_label(api, headers)
+    with HoldsLock(database, OWNER_KEY):
+        assert rebuild(api, headers).status_code == 409
+    assert db.execute(select(IndexBuild)).first() is None
+
+
+def test_the_claim_clears_next_vectors_left_by_an_earlier_build(api, db, admin, new_model):
+    _, headers = admin
+    shared_label(api, headers)
+    first = chunks(db)[0]
+    first.embedding_next = bag_of_words("left over from an old build")
+    db.flush()
+    assert rebuild(api, headers).status_code == 202
+    first = next(c for c in chunks(db) if c.id == first.id)
+    assert close(
+        first.embedding, bag_of_words("v2marker " + passage_text(first.section, first.heading, first.text))
+    )
+
+
+def test_a_build_no_longer_current_at_the_swap_clears_what_it_wrote(api, db, admin, new_model, monkeypatch):
+    _, headers = admin
+    shared_label(api, headers)
+    before = {c.id: list(c.embedding) for c in chunks(db)}
+    locks: list[str] = []
+    real = live.state
+
+    def cancelled_before_the_swap(session, *, lock=None):
+        row = real(session, lock=lock)
+        if lock == "update":
+            locks.append(lock)
+            if len(locks) == 2:  # the swap's lock; the first is the claim
+                row.build_id, row.building_model = None, None
+        return row
+
+    monkeypatch.setattr(index_module.live, "state", cancelled_before_the_swap)
+    assert rebuild(api, headers).status_code == 202
+    assert all(v is None for v in next_vectors(db))
+    for c in chunks(db):
+        assert close(c.embedding, before[c.id])
+    assert state(db).live_model == "fake-bag-of-words"
+
+
+def finished_build(db, *, model, hours_ago, status="finished", error=None) -> IndexBuild:
+    at = datetime.now(UTC) - timedelta(hours=hours_ago)
+    build = IndexBuild(
+        id=uuid.uuid4(),
+        status=status,
+        model=model,
+        started_at=at - timedelta(minutes=1),
+        finished_at=at,
+        total=1,
+        done=1,
+        error=error,
+    )
+    db.add(build)
+    db.flush()
+    return build
+
+
+def test_a_rebuild_with_the_live_model_waits_24_hours(api, db, admin, new_model):
+    _, headers = admin
+    shared_label(api, headers)
+    assert rebuild(api, headers).status_code == 202  # fake-v2 is now live
+    info = api.get("/api/admin/index", headers=headers).json()
+    assert info["model"] == "fake-v2" and info["cooldown_until"] is not None
+    again = rebuild(api, headers)
+    assert again.status_code == 409
+    assert again.json()["error"] == "The index was rebuilt in the last 24 hours with the same model."
+    build = db.execute(select(IndexBuild)).scalar_one()
+    build.finished_at = datetime.now(UTC) - timedelta(hours=25)
+    db.flush()
+    assert api.get("/api/admin/index", headers=headers).json()["cooldown_until"] is None
+    assert rebuild(api, headers).status_code == 202
+
+
+def test_a_new_model_is_never_held_back_by_the_cooldown(api, db, admin, new_model):
+    _, headers = admin
+    shared_label(api, headers)  # fake-bag-of-words is live, a rebuild targets fake-v2
+    finished_build(db, model="fake-bag-of-words", hours_ago=1)
+    assert api.get("/api/admin/index", headers=headers).json()["cooldown_until"] is None
+    assert rebuild(api, headers).status_code == 202
+
+
+def test_the_panel_shows_the_last_failure_after_the_last_success(api, db, admin, new_model):
+    _, headers = admin
+    actor, _ = admin
+    finished_build(db, model="fake-bag-of-words", hours_ago=5, status="failed", error="Older failure.")
+    finished_build(db, model="fake-bag-of-words", hours_ago=3)
+    assert api.get("/api/admin/index", headers=headers).json()["last_failed"] is None
+    failed = finished_build(
+        db, model="fake-v2", hours_ago=1, status="failed", error=index_module.EMBED_FAILED
+    )
+    failed.actor_id = actor.id
+    db.flush()
+    last_failed = api.get("/api/admin/index", headers=headers).json()["last_failed"]
+    assert last_failed["error"] == index_module.EMBED_FAILED
+    assert last_failed["actor"]["id"] == str(actor.id) and last_failed["finished_at"]

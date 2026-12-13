@@ -28,7 +28,7 @@ from cradle.core.logging import log
 from cradle.documents.dailymed import DailyMedClient, DailyMedError, get_dailymed, normalise_set_id
 from cradle.documents.files import FileRefused, check_file
 from cradle.documents.routes import NOT_FOUND, _store_document, _upload_allowed
-from cradle.ingest.pipeline import Ingestor, get_ingestor
+from cradle.ingest.pipeline import Ingestor, get_ingestor, is_stale
 from cradle.models import Chunk, Document, Message, User
 from cradle.storage import ObjectStore, get_store
 
@@ -350,10 +350,13 @@ def reprocess(
 ) -> LibraryRow:
     """Read a shared label again from its stored file (new passages replace the old ones)."""
     doc = _shared(db, document_id)
-    if doc.status in ("uploaded", "processing"):
+    now = datetime.now(UTC)
+    # A label a restart left mid reading is stale (ingest/pipeline.py) and can be read again.
+    if doc.status in ("uploaded", "processing") and not is_stale(doc, now):
         raise HTTPException(409, STILL_READING)
     before = doc.status
-    doc.status, doc.error = "uploaded", None
+    # Reading counts as started now, so the label is not stale again until STALE_AFTER passes.
+    doc.status, doc.error, doc.processing_started_at = "uploaded", None, now
     audit.record(
         db,
         "document.reprocess",

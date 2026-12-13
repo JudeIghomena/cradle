@@ -18,7 +18,7 @@ import {
   setIdOf,
   uploadSharedPdf,
 } from "../api";
-import { duration, embedderName, fmt, longDate, money, shortDate, storage } from "../format";
+import { ago, clock, duration, embedderName, fmt, longDate, money, shortDate, storage } from "../format";
 import { NavContext } from "../nav";
 import Shell from "../Shell";
 import { useLoad } from "../useLoad";
@@ -28,6 +28,8 @@ export const PAGE_SIZE = 20;
 const DEBOUNCE_MS = 250;
 /** How often the index panel asks for progress while a rebuild runs. */
 export const POLL_MS = 2000;
+/** How often the document list is read again while any document is still being read. */
+export const LIST_POLL_MS = 3000;
 
 const FILTERS: { id: LibraryFilter; label: string }[] = [
   { id: "all", label: "All" },
@@ -35,6 +37,9 @@ const FILTERS: { id: LibraryFilter; label: string }[] = [
   { id: "people", label: "Added by people" },
   { id: "failed", label: "Could not read" },
 ];
+
+/** "15:40" today, "Dec 14 at 15:40" on another day. */
+const laterTime = (iso: string) => (today(iso) ? clock(iso) : `${shortDate(iso)} at ${clock(iso)}`);
 
 const today = (iso: string | null) => !!iso && new Date(iso).toDateString() === new Date().toDateString();
 
@@ -51,7 +56,13 @@ function StatusOf({ row }: { row: LibraryRow }) {
 type Query = { filter: LibraryFilter; q: string; offset: number; attempt: number };
 
 const readLibrary = (q: Query, signal: AbortSignal) => loadLibrary({ filter: q.filter, q: q.q, limit: PAGE_SIZE, offset: q.offset }, signal);
-const readIndex = (_: unknown, signal: AbortSignal) => loadIndex(signal);
+type IndexView = SearchIndex & { coolLeftMs: number };
+/** The cooldown left is measured when the answer arrives, never during render. */
+const readIndex = async (_: unknown, signal: AbortSignal): Promise<IndexView> => {
+  const index = await loadIndex(signal);
+  const left = index.cooldownUntil ? new Date(index.cooldownUntil).getTime() - Date.now() : 0;
+  return { ...index, coolLeftMs: Number.isFinite(left) ? left : 0 };
+};
 
 type AddProps = { dialog: RefObject<HTMLDialogElement | null>; onDone: () => void };
 
@@ -174,7 +185,7 @@ function AddDialog({ dialog, onDone }: AddProps) {
 function IndexPanel({ onFinished }: { onFinished: () => void }) {
   const [attempt, setAttempt] = useState(0);
   const key = useMemo(() => ({ attempt }), [attempt]);
-  const { data: index, failed } = useLoad<{ attempt: number }, SearchIndex>(key, readIndex);
+  const { data: index, failed } = useLoad<{ attempt: number }, IndexView>(key, readIndex);
   const dialog = useRef<HTMLDialogElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -217,7 +228,17 @@ function IndexPanel({ onFinished }: { onFinished: () => void }) {
   };
 
   const last = index?.lastRebuilt ?? null;
+  const lastFailed = index?.lastFailed ?? null;
   const est = index?.estimate;
+  const cooldownUntil = index?.cooldownUntil ?? null;
+  const cooling = (index?.coolLeftMs ?? 0) > 0;
+  // When the cooldown ends, the panel is read again and the button comes back.
+  useEffect(() => {
+    const left = index?.coolLeftMs ?? 0;
+    if (!(left > 0)) return undefined;
+    const timer = setTimeout(() => setAttempt((n) => n + 1), Math.min(left + 500, 2 ** 31 - 1));
+    return () => clearTimeout(timer);
+  }, [index]);
   const share = running && running.total > 0 ? Math.min(100, Math.round((running.done / running.total) * 100)) : 0;
 
   return (
@@ -227,7 +248,13 @@ function IndexPanel({ onFinished }: { onFinished: () => void }) {
           <h2 className="h3">Search index</h2>
           <p className="small">How documents become searchable passages</p>
         </div>
-        <button className="btn btn-secondary btn-sm" type="button" disabled={!index || !!running} onClick={open}>
+        <button
+          className="btn btn-secondary btn-sm"
+          type="button"
+          disabled={!index || !!running || cooling}
+          title={cooling && cooldownUntil ? `Available again ${laterTime(cooldownUntil)}` : undefined}
+          onClick={open}
+        >
           <Icon name="refresh-cw" size={14} />
           {running ? "Rebuilding" : "Rebuild index"}
         </button>
@@ -247,6 +274,11 @@ function IndexPanel({ onFinished }: { onFinished: () => void }) {
               ? `${longDate(last.finishedAt)}, ${new Date(last.finishedAt).getFullYear()}${last.seconds !== null ? `, took ${duration(last.seconds)}` : ""}`
               : "Never"}
           </dd>
+          {lastFailed && (
+            <dd style={{ gridColumn: "1 / -1", textAlign: "right", fontSize: 13, color: "var(--risk)" }}>
+              {`Last rebuild failed ${ago(lastFailed.finishedAt)}${lastFailed.error ? `: ${lastFailed.error}` : ""}`}
+            </dd>
+          )}
           {running && (
             <>
               <dt>Rebuilding</dt>
@@ -328,6 +360,13 @@ export function Library({ me }: { me: Me }) {
   }, [text]);
 
   const refresh = useCallback(() => setQuery((cur) => ({ ...cur, attempt: cur.attempt + 1 })), []);
+
+  // Documents being read change status on their own: read the list again until none are left.
+  useEffect(() => {
+    if (!lib?.items.some((d) => d.status === "reading")) return undefined;
+    const timer = setTimeout(refresh, LIST_POLL_MS);
+    return () => clearTimeout(timer);
+  }, [lib, refresh]);
 
   // After a delete the filtered list can shrink below the page shown: step back to its last page.
   if (lib && query.offset > 0 && query.offset >= lib.total) {
@@ -443,7 +482,7 @@ export function Library({ me }: { me: Me }) {
         <label className="search">
           <span className="sr-only">Search documents</span>
           <Icon name="search" size={16} />
-          <input className="field" type="search" placeholder="Search by name or owner" value={text} onChange={(e) => setText(e.target.value)} />
+          <input className="field" type="search" placeholder="Search by name or owner" maxLength={100} value={text} onChange={(e) => setText(e.target.value)} />
         </label>
         {FILTERS.map((f) => (
           <button

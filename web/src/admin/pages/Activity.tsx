@@ -196,13 +196,13 @@ export function Activity({ me }: { me: Me }) {
         }}
       >
         <Icon name="lock" size={16} />
-        Entries cannot be edited or deleted, by anyone. They are kept for one year.
+        Entries cannot be edited or deleted from Cradle. They are kept for one year.
       </div>
       <div className="toolbar">
         <label className="search">
           <span className="sr-only">Search activity</span>
           <Icon name="search" size={16} />
-          <input className="field" type="search" placeholder="Search by admin, person or action" value={text} onChange={(e) => setText(e.target.value)} />
+          <input className="field" type="search" maxLength={100} placeholder="Search by admin, person or action" value={text} onChange={(e) => setText(e.target.value)} />
         </label>
         {FILTERS.map((f) => (
           <button

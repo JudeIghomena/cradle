@@ -3,6 +3,7 @@ admin only rule on every new route. DailyMed is an httpx mock transport; no requ
 
 import json
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -10,6 +11,7 @@ from sqlalchemy import select
 
 from cradle.documents import dailymed
 from cradle.documents.dailymed import DailyMedClient, get_dailymed
+from cradle.ingest.pipeline import RESTARTED, fail_stale, get_ingestor
 from cradle.models import AuditLog, Chunk, Document
 from tests.conftest_env import edge_headers
 from tests.test_documents import ADMIN_EMAIL, PDF, account, upload
@@ -308,3 +310,93 @@ def test_admins_cannot_reprocess_or_delete_someones_upload(api, db, admin, setti
     assert api.delete(f"/api/admin/documents/{doc_id}", headers=headers).status_code == 404
     doc = db.get(Document, uuid.UUID(doc_id))
     assert doc is not None and doc.status == "ready" and doc.r2_key in store.objects
+
+
+def _left_mid_reading(db, doc_id, status, *, started=None, added=None):
+    doc = db.get(Document, uuid.UUID(doc_id))
+    assert doc is not None
+    doc.status, doc.processing_started_at = status, started
+    if added is not None:
+        doc.created_at = added
+    db.flush()
+    return doc
+
+
+def test_a_label_a_restart_left_mid_reading_can_be_reprocessed(api, db, admin):
+    _, headers = admin
+    doc_id = upload(api, headers, "metformin.pdf", PDF, "/api/admin/documents").json()["id"]
+    now = datetime.now(UTC)
+    _left_mid_reading(db, doc_id, "processing", started=now - timedelta(minutes=5))
+    assert api.post(f"/api/admin/documents/{doc_id}/reprocess", headers=headers).status_code == 409
+    doc = _left_mid_reading(db, doc_id, "processing", started=now - timedelta(minutes=16))
+    assert api.post(f"/api/admin/documents/{doc_id}/reprocess", headers=headers).status_code == 200
+    db.refresh(doc)
+    assert doc.status == "ready"
+
+
+def test_a_label_never_started_is_stale_from_when_it_was_added(api, db, admin):
+    _, headers = admin
+    doc_id = upload(api, headers, "metformin.pdf", PDF, "/api/admin/documents").json()["id"]
+    now = datetime.now(UTC)
+    _left_mid_reading(db, doc_id, "uploaded", added=now - timedelta(minutes=5))
+    assert api.post(f"/api/admin/documents/{doc_id}/reprocess", headers=headers).status_code == 409
+    _left_mid_reading(db, doc_id, "uploaded", added=now - timedelta(minutes=16))
+    assert api.post(f"/api/admin/documents/{doc_id}/reprocess", headers=headers).status_code == 200
+
+
+def test_a_reprocess_just_accepted_is_not_stale(api, db, admin):
+    """An old label queued again counts its reading from now, so a second reprocess waits for it."""
+
+    class Idle:
+        def run(self, document_id):
+            return None
+
+    _, headers = admin
+    doc_id = upload(api, headers, "metformin.pdf", PDF, "/api/admin/documents").json()["id"]
+    _left_mid_reading(db, doc_id, "ready", added=datetime.now(UTC) - timedelta(days=30))
+    api.app.dependency_overrides[get_ingestor] = lambda: Idle()
+    assert api.post(f"/api/admin/documents/{doc_id}/reprocess", headers=headers).status_code == 200
+    assert api.post(f"/api/admin/documents/{doc_id}/reprocess", headers=headers).status_code == 409
+
+
+def test_startup_marks_documents_left_mid_reading_failed_shared_and_peoples(api, db, admin, settings):
+    _, headers = admin
+    _, person_headers = account(db, settings)
+    now = datetime.now(UTC)
+    old = now - timedelta(minutes=20)
+    shared = upload(api, headers, "metformin.pdf", PDF, "/api/admin/documents").json()["id"]
+    mine = upload(api, person_headers, "notes.txt", b"Take with food.").json()["id"]
+    fresh = upload(api, person_headers, "fresh.txt", b"Take with water.").json()["id"]
+    _left_mid_reading(db, shared, "processing", started=old)
+    _left_mid_reading(db, mine, "uploaded", added=old)
+    _left_mid_reading(db, fresh, "processing", started=now - timedelta(minutes=2))
+
+    assert fail_stale(db, now) == 2
+    db.expire_all()
+    for doc_id in (shared, mine):
+        doc = db.get(Document, uuid.UUID(doc_id))
+        assert doc is not None and doc.status == "failed" and doc.error == RESTARTED
+    still = db.get(Document, uuid.UUID(fresh))
+    assert still is not None and still.status == "processing"
+    rows = api.get("/api/documents", headers=person_headers).json()
+    assert any(r["id"] == mine and r["status"] == "failed" for r in rows)
+
+
+def test_an_old_label_being_parsed_again_is_not_stale(api, db, admin, monkeypatch):
+    """Reading counts from the start of the run, so a long parse of an old label is never taken as stale."""
+    from cradle.ingest import pipeline
+
+    _, headers = admin
+    doc_id = upload(api, headers, "metformin.pdf", PDF, "/api/admin/documents").json()["id"]
+    _left_mid_reading(db, doc_id, "ready", added=datetime.now(UTC) - timedelta(days=30))
+    seen: list[bool] = []
+    real = pipeline.lines_for
+
+    def parsing(data, mime):
+        doc = db.get(Document, uuid.UUID(doc_id))
+        seen.append(pipeline.is_stale(doc, datetime.now(UTC) + timedelta(minutes=1)))
+        return real(data, mime)
+
+    monkeypatch.setattr(pipeline, "lines_for", parsing)
+    assert api.post(f"/api/admin/documents/{doc_id}/reprocess", headers=headers).status_code == 200
+    assert seen == [False]

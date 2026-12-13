@@ -538,6 +538,10 @@ export type SearchIndex = {
   lastRebuilt: { finishedAt: string | null; seconds: number | null; passages: number | null; actor: string | null } | null;
   running: { startedAt: string | null; done: number; total: number } | null;
   estimate: { seconds: number | null; costUsd: number | null };
+  /** The latest rebuild that failed after the last one that finished, or null. */
+  lastFailed: { finishedAt: string | null; error: string | null; actor: string | null } | null;
+  /** Rebuild is refused until this time (ISO), or null. */
+  cooldownUntil: string | null;
 };
 
 export function indexOf(v: unknown): SearchIndex {
@@ -562,6 +566,14 @@ export function indexOf(v: unknown): SearchIndex {
       : null,
     running: running ? { startedAt: str(running.started_at), done: int(running.done), total: int(running.total) } : null,
     estimate: { seconds: num(estimate.seconds), costUsd: num(estimate.cost_usd) },
+    lastFailed: isObj(r.last_failed)
+      ? {
+          finishedAt: str(r.last_failed.finished_at),
+          error: str(r.last_failed.error),
+          actor: isObj(r.last_failed.actor) ? str(r.last_failed.actor.email) : str(r.last_failed.actor),
+        }
+      : null,
+    cooldownUntil: str(r.cooldown_until),
   };
 }
 

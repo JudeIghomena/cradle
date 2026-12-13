@@ -264,6 +264,17 @@ def test_guard_prefixes_every_formula_start(value):
     assert guard("plain") == "plain" and guard(None) == ""
 
 
+@pytest.mark.parametrize("value", ["  =1+1", "\n=HYPERLINK(1)", " @x", "\r\n-1", " \t+1", "\n\n\n@SUM(1)"])
+def test_guard_looks_past_leading_whitespace(value):
+    """Some spreadsheets trim leading spaces and line breaks before deciding a cell is a formula."""
+    assert guard(value) == "'" + value
+
+
+@pytest.mark.parametrize("value", [" plain", "a=b", "\nnote", "50 mg - twice daily"])
+def test_guard_leaves_ordinary_text_alone(value):
+    assert guard(value) == value
+
+
 def test_the_csv_is_capped_at_ten_thousand_rows(api, admin, monkeypatch, seeded):
     _, headers = admin
     monkeypatch.setattr("cradle.admin.questions.EXPORT_MAX", 2)

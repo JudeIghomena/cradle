@@ -12,10 +12,10 @@ import uuid
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import Depends
-from sqlalchemy import delete
+from sqlalchemy import ColumnElement, delete, func, update
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import ObjectDeletedError, StaleDataError
@@ -35,6 +35,10 @@ TOO_LONG = "This document is too long to search ({limit} passages at most). Spli
 NOT_SET_UP = "Processing is not set up yet. Delete the file and add it again later."
 EMBED_FAILED = "The search index could not be built. Delete the file and add it again."
 FAILED = "This file could not be processed. Delete it and add it again."
+RESTARTED = "Reading stopped when the server restarted. Reprocess to try again."
+# A document still uploaded or processing this long after reading started (or, if it never started, after
+# it was added) was left behind by a restart: in process tasks do not survive one.
+STALE_AFTER = timedelta(minutes=15)
 # Passages per embedding call from the pipeline. Small enough that a label reports progress several times;
 # the embedder still splits further by its provider's own limits.
 EMBED_BATCH = 16
@@ -48,6 +52,33 @@ def section_count(drafts: Sequence[ChunkDraft]) -> int:
     """Distinct headed sections, as stored on the chunks (heading capped at 300). Migration 0006 backfills
     ready documents with the same count in SQL."""
     return len({(d.section, d.heading[:300]) for d in drafts if d.heading})
+
+
+def stale(now: datetime) -> ColumnElement[bool]:
+    """Uploaded or processing, and reading started (or, never started, the file was added) STALE_AFTER ago."""
+    started = func.coalesce(Document.processing_started_at, Document.created_at)
+    left: ColumnElement[bool] = Document.status.in_(("uploaded", "processing")) & (
+        started < now - STALE_AFTER
+    )
+    return left
+
+
+def is_stale(doc: Document, now: datetime) -> bool:
+    started = doc.processing_started_at or doc.created_at
+    return doc.status in ("uploaded", "processing") and started is not None and started < now - STALE_AFTER
+
+
+def fail_stale(db: Session, now: datetime | None = None) -> int:
+    """At startup: every document (shared or a person's) a restart left mid reading is marked failed, so its
+    library shows the failure and it can be reprocessed or added again. Returns how many."""
+    result = db.execute(
+        update(Document)
+        .where(stale(now or _utcnow()))
+        .values(status="failed", error=RESTARTED, pages_done=None)
+        .execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return int(getattr(result, "rowcount", 0) or 0)
 
 
 class _Refused(Exception):
@@ -69,7 +100,9 @@ class Ingestor:
             if doc is None:  # deleted before the job started
                 return
             doc.status, doc.error = "processing", None
-            doc.pages_done, doc.processing_started_at, doc.section_count = None, None, None
+            # processing_started_at marks when reading started (the stale rule, wall clock) until parsing
+            # finishes, when it is set again from self.now() for the estimate.
+            doc.pages_done, doc.processing_started_at, doc.section_count = None, _utcnow(), None
             db.commit()
             try:
                 count = self._index(db, doc)

@@ -40,6 +40,7 @@ from cradle.core.logging import configure_logging, log
 from cradle.core.throttle import InFlight, SlidingWindow
 from cradle.documents.routes import library_router
 from cradle.documents.routes import router as documents_router  # also adds the admin document routes
+from cradle.ingest.pipeline import fail_stale
 
 PUBLIC_PATHS = frozenset({"/healthz"})
 # The body Starlette gives a path no route matches; a user route on the admin host answers the same.
@@ -92,7 +93,8 @@ def upload_size_refusal(request: Request, settings: Settings) -> tuple[int, str]
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Marks a search index rebuild the last process left running as failed, then starts the daily
+    """Marks a search index rebuild the last process left running as failed, and documents a restart left
+    mid reading as failed, then starts the daily
     retention job; never in tests, which call both directly."""
     if get_settings().environment == "test":
         yield
@@ -102,6 +104,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             recover_interrupted(db)
     except Exception:
         log.exception("index.recover_failed")
+    try:
+        with Session(get_engine()) as db:
+            fail_stale(db)
+    except Exception:
+        log.exception("ingest.recover_failed")
     async with retention_task(get_engine()):
         yield
 

@@ -171,7 +171,7 @@ class Chunk(Base):
     token_count: Mapped[int] = mapped_column(Integer, nullable=False)
     embedding: Mapped[Any] = mapped_column(Vector(EMBED_DIMENSIONS))
     # Filled by a search index rebuild with the new model, then moved into embedding in one transaction.
-    embedding_next: Mapped[Any] = mapped_column(Vector(EMBED_DIMENSIONS), deferred=True)
+    embedding_next: Mapped[Any] = mapped_column(Vector(EMBED_DIMENSIONS), nullable=True, deferred=True)
     tsv: Mapped[Any] = mapped_column(
         TSVECTOR,
         Computed("to_tsvector('english', coalesce(heading, '') || ' ' || text)", persisted=True),

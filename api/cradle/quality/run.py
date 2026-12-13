@@ -4,9 +4,12 @@ First a pre check that costs nothing: every gold set id must be a shared, ready 
 in scope question must have at least one of its numbered sections in its label. Then, per question in
 order, exactly what chat does: the chat's embedder (the live index model), retrieval with the chat's
 thresholds scoped to the gold labels, and the answer model, with the stream read to the end. Answered in
-scope questions then go to the independent judge. No transaction is held during a paid call. The row is
-written only while it is still 'running', so a run marked stopped (by startup recovery or the 30 minute
-rule) is never overwritten by a late worker.
+scope questions then go to the independent judge. No transaction is held during a paid call. Passing the
+pre check is written to the row at once (metrics.prechecked, kept by every later write) so the hourly limit
+counts the run even if it crashes on its first question. Every progress write also moves heartbeat_at. The
+spend cap is checked before each question (projected with the last question's cost) and again after it.
+The row is written only while it is still 'running', so a run marked stopped (by startup recovery, the 10
+minute heartbeat rule or the 30 minute rule) is never overwritten by a late worker.
 """
 
 import time
@@ -33,7 +36,8 @@ from cradle.retrieval.search import Passage, retrieve
 
 KIND = "answer"
 DAILYMED = "dailymed"
-STALE_AFTER = timedelta(minutes=30)
+STALE_AFTER = timedelta(minutes=30)  # upper bound for any run
+QUIET_AFTER = timedelta(minutes=10)  # no progress written for this long: the worker is gone
 GOLD_MISMATCH = "The gold set does not match the library"
 SPEND_LIMIT = "The run stopped at its spending limit."
 JUDGE_REFUSED = "The judge model refused the request. Check EVAL_JUDGE_MODEL and the OpenAI key."
@@ -74,6 +78,7 @@ class Metrics(BaseModel):
     judge_model: str | None
     result: Literal["passed", "below_target"] | None
     problems: list[str]
+    prechecked: bool = False  # passed the free pre check: the run uses up the hourly start
 
 
 @dataclass
@@ -117,6 +122,7 @@ def summarize(
     judge_model: str | None,
     goal: Targets | None,
     problems: Sequence[str] = (),
+    prechecked: bool = False,
 ) -> Metrics:
     """The run's metrics. goal None (a stopped run) leaves result null."""
     in_scope = [s for s in scored if s.in_scope]
@@ -153,6 +159,7 @@ def summarize(
         judge_model=judge_model,
         result=result,
         problems=list(problems),
+        prechecked=prechecked,
     )
 
 
@@ -215,12 +222,20 @@ def _utcnow() -> datetime:
 
 
 def mark_stale(db: Session, now: datetime | None = None) -> int:
-    """Answer runs still 'running' after STALE_AFTER died with their process: mark them stopped. Called at
-    startup and on every read and start, so a row is never left running forever."""
+    """Answer runs still 'running' with no progress written for QUIET_AFTER (heartbeat_at, else the start),
+    or started more than STALE_AFTER ago, died with their process: mark them stopped. Called at startup and
+    on every read and start, so a row is never left running forever."""
     now = now or _utcnow()
     result = db.execute(
         update(EvalRun)
-        .where(EvalRun.kind == KIND, EvalRun.status == "running", EvalRun.created_at < now - STALE_AFTER)
+        .where(
+            EvalRun.kind == KIND,
+            EvalRun.status == "running",
+            or_(
+                EvalRun.created_at < now - STALE_AFTER,
+                func.coalesce(EvalRun.heartbeat_at, EvalRun.created_at) < now - QUIET_AFTER,
+            ),
+        )
         .values(status="error", error=STOPPED, finished_at=now)
     )
     count = int(getattr(result, "rowcount", 0) or 0)
@@ -256,6 +271,7 @@ class Runner:
         spent = Spent()
         problems: list[str] = []
         error: str | None = None
+        prechecked = False
         try:
             with self.sessions() as db:
                 documents, problems = precheck(db, self.gold)
@@ -263,6 +279,9 @@ class Runner:
             if problems:
                 error = GOLD_MISMATCH
             else:
+                prechecked = True
+                if not self._progress(run_id, 0):
+                    raise RuntimeError("the run is no longer running")
                 self._questions(run_id, documents, scored, spent)
         except SpendLimit:
             error = SPEND_LIMIT
@@ -280,6 +299,7 @@ class Runner:
             judge_model=self.judge.model if self.judge else None,
             goal=None if error else targets(self.settings),
             problems=problems,
+            prechecked=prechecked,
         )
         self._finish(run_id, metrics, error)
 
@@ -293,11 +313,19 @@ class Runner:
             (q.id, q.question, q) for q in self.gold.questions
         ]
         items += [(q.id, q.question, None) for q in self.gold.out_of_scope]
+        cap = self.settings.eval_max_cost_usd
+        last = 0.0  # what the previous question cost
         for n, (qid, text, gq) in enumerate(items, start=1):
+            # Not started when it would likely cross the cap, so the run stops before paying for it.
+            if spent.usd + last > cap:
+                raise SpendLimit
+            before = spent.usd
             # A provider failure while embedding or searching ends the run (every later question would fail
             # the same way); a failed answer is scored as not answered and the run goes on.
             scored.append(self._one(qid, text, gq, documents, gold_ids, spent))
-            if spent.usd > self.settings.eval_max_cost_usd:
+            last = spent.usd - before
+            # The hard stop. After the last question nothing is left to save, so a complete run is kept.
+            if spent.usd > cap and n < len(items):
                 raise SpendLimit
             if not self._progress(run_id, n):
                 raise RuntimeError("the run is no longer running")
@@ -359,11 +387,14 @@ class Runner:
         return one
 
     def _progress(self, run_id: uuid.UUID, done: int) -> bool:
+        """Writes progress, the pre check marker and the gold set, and moves the heartbeat; False when the
+        row is no longer running."""
+        gold = {"name": self.gold.name, "version": self.gold.version, "count": self.gold.count}
         with self.sessions() as db:
             result = db.execute(
                 update(EvalRun)
                 .where(EvalRun.id == run_id, EvalRun.status == "running")
-                .values(metrics={"progress": done})
+                .values(metrics={"progress": done, "prechecked": True, "gold": gold}, heartbeat_at=_utcnow())
             )
             db.commit()
             return bool(getattr(result, "rowcount", 0))
@@ -385,10 +416,11 @@ class Runner:
 
 
 def started_since(db: Session, since: datetime) -> int:
-    """Runs started since then that use up the hourly start: running, done, or stopped after spending money
-    (cost_usd above 0, or questions already answered when a stopped run kept only its progress). A run that
-    ended in the free pre check does not count."""
+    """Runs started since then that use up the hourly start: running, done, or stopped after passing the
+    pre check (metrics.prechecked, even one that crashed before spending anything), or after spending money
+    (cost_usd above 0, or progress above 0). A run that ended in the free pre check does not count."""
     spent = or_(
+        EvalRun.metrics["prechecked"].as_boolean().is_(True),
         func.coalesce(EvalRun.metrics["cost_usd"].as_float(), 0) > 0,
         func.coalesce(EvalRun.metrics["progress"].as_integer(), 0) > 0,
     )

@@ -4,12 +4,16 @@ One chat completions call per answered in scope gold question, over httpx like t
 It sees only the gold question, the passages the answer was given (from public FDA labels) and the answer;
 never a person, an account or a conversation. All three are wrapped as untrusted data to grade, and the
 reply must match a strict JSON schema. Scores are clamped to 0..1; a reply that does not parse scores the
-question as null (counted as a judge error), so one bad reply never sinks a run.
+question as null (counted as a judge error), so one bad reply never sinks a run. Each call has a 90 second
+wall clock limit (checked between body chunks, on top of httpx's per read timeouts) and a 64 KB body cap;
+over either is a judge error. When the reply carries no readable usage, the spend guard is charged a worst
+case: request characters / 3 input tokens and the max_completion_tokens asked for.
 """
 
 import json
 import math
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from html import escape
@@ -21,7 +25,11 @@ from cradle.core.config import Settings, get_settings
 from cradle.core.logging import log
 
 CHAT_URL = "https://api.openai.com/v1/chat/completions"
-JUDGE_TIMEOUT_S = 60.0
+JUDGE_TIMEOUT = httpx.Timeout(60.0, connect=10.0)  # per read or write; the wall clock limit is below
+JUDGE_DEADLINE_S = 90.0  # one call, from sending to the last byte
+MAX_BODY_BYTES = 64 * 1024
+MAX_COMPLETION_TOKENS = 2000  # room for a reasoning model's hidden tokens; the reply itself is tiny
+CHARS_PER_TOKEN = 3  # the worst case estimate when a reply has no usage
 PASSAGE_CHARS = 4000
 ANSWER_CHARS = 8000
 
@@ -114,11 +122,13 @@ class OpenAIJudge:
         usd_per_million_output: float,
         *,
         transport: httpx.BaseTransport | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ):
         self.model = model
         self._prices = (usd_per_million_input, usd_per_million_output)
+        self._clock = clock
         self._client = httpx.Client(
-            headers={"Authorization": f"Bearer {api_key}"}, timeout=JUDGE_TIMEOUT_S, transport=transport
+            headers={"Authorization": f"Bearer {api_key}"}, timeout=JUDGE_TIMEOUT, transport=transport
         )
 
     def cost_usd(self, grade: Grade) -> float:
@@ -135,31 +145,64 @@ class OpenAIJudge:
                 "type": "json_schema",
                 "json_schema": {"name": "grade", "strict": True, "schema": SCHEMA},
             },
+            "max_completion_tokens": MAX_COMPLETION_TOKENS,
         }
+        payload = json.dumps(body).encode()
+        # Charged when a reply that may have been billed has no usage to read.
+        worst = Grade(None, None, math.ceil(len(payload) / CHARS_PER_TOKEN), MAX_COMPLETION_TOKENS)
+        deadline = self._clock() + JUDGE_DEADLINE_S
         try:
-            response = self._client.post(CHAT_URL, json=body)
-        except httpx.TransportError:
+            with self._client.stream(
+                "POST", CHAT_URL, content=payload, headers={"Content-Type": "application/json"}
+            ) as response:
+                if response.status_code in (400, 401, 403, 404):
+                    # The key or the model is wrong, or the request is refused: every question would fail.
+                    log.error("quality.judge_refused", status=response.status_code)
+                    raise JudgeUnavailable(f"HTTP {response.status_code}")
+                if response.status_code != 200:
+                    log.warning("quality.judge_failed", status=response.status_code)
+                    return Grade(None, None)
+                raw = bytearray()
+                for chunk in response.iter_bytes():
+                    raw += chunk
+                    if len(raw) > MAX_BODY_BYTES:
+                        log.warning("quality.judge_too_large")
+                        return worst
+                    if self._clock() > deadline:
+                        log.warning("quality.judge_too_slow")
+                        return worst
+                if self._clock() > deadline:
+                    log.warning("quality.judge_too_slow")
+                    return worst
+        except httpx.TimeoutException:
+            log.warning("quality.judge_timeout")
+            return worst  # the request was sent and may be billed
+        except (httpx.TransportError, httpx.DecodingError):
             log.warning("quality.judge_unreachable")
             return Grade(None, None)
-        if response.status_code in (400, 401, 403, 404):
-            # The key or the model is wrong, or the request shape is refused: every question would fail.
-            log.error("quality.judge_refused", status=response.status_code)
-            raise JudgeUnavailable(f"HTTP {response.status_code}")
-        if response.status_code != 200:
-            log.warning("quality.judge_failed", status=response.status_code)
-            return Grade(None, None)
         try:
-            data = response.json()
-            usage = data.get("usage") or {}
-            tokens = int(usage.get("prompt_tokens") or 0), int(usage.get("completion_tokens") or 0)
+            data = json.loads(bytes(raw))
             content = data["choices"][0]["message"].get("content")
         except (KeyError, IndexError, TypeError, AttributeError, ValueError):
             log.warning("quality.judge_unreadable")
-            return Grade(None, None)
+            return worst
         faithful, relevant = parse_grade(content)
         if faithful is None:
             log.warning("quality.judge_malformed")
+        tokens = _usage(data.get("usage"))
+        if tokens is None:
+            log.warning("quality.judge_no_usage")
+            return Grade(faithful, relevant, worst.input_tokens, worst.output_tokens)
         return Grade(faithful, relevant, *tokens)
+
+
+def _usage(usage: object) -> tuple[int, int] | None:
+    """Prompt and completion tokens, or None when the reply does not report both as numbers."""
+    if not isinstance(usage, dict):
+        return None
+    counts = [usage.get("prompt_tokens"), usage.get("completion_tokens")]
+    numbers = [v for v in counts if isinstance(v, int) and not isinstance(v, bool) and v >= 0]
+    return (numbers[0], numbers[1]) if len(numbers) == 2 else None
 
 
 def make_judge(settings: Settings) -> Judge | None:

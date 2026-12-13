@@ -166,6 +166,10 @@ describe("answer quality", () => {
     expect(screen.getAllByText("Not run")).toHaveLength(2);
     expect(screen.getAllByText("Run an evaluation to see this")).toHaveLength(2);
     expect(screen.getByText("No earlier period")).toBeTruthy();
+    // Answers with sources has no data: an empty treatment like the other cards, never 0%.
+    const kpis = within(screen.getByLabelText("Quality numbers"));
+    expect(kpis.getByText("No answers yet")).toBeTruthy();
+    expect(kpis.queryByText("0%")).toBeNull();
     expect(screen.getByRole("img", { name: "No answers in this period." })).toBeTruthy();
     // Before any run the estimate is about $1 and about 5 minutes.
     expect(within(dialog()).getByText(/Takes about 5 minutes\. You can leave this page\./)).toBeTruthy();
@@ -210,6 +214,34 @@ describe("answer quality", () => {
     const after = reads();
     await vi.advanceTimersByTimeAsync(POLL * 3);
     expect(reads()).toBe(after);
+    expect(screen.getByText("Judged on the gold set, December 12")).toBeTruthy();
+  });
+
+  it("keeps polling every 10 s when one ask fails while a run is going", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    quality = { ...QUALITY, running: RUNNING, runs: [RUNNING, ...RUNS] };
+    let fail = false;
+    api().mockImplementation(async (input, init) => {
+      const url = String(input);
+      calls.push({ url, method: init?.method ?? "GET" });
+      if (url === "/api/me") return new Response(JSON.stringify(OWNER));
+      if (url.startsWith("/api/admin/quality?")) return fail ? new Response("{}", { status: 502 }) : new Response(JSON.stringify(quality));
+      return new Response("{}", { status: 404 });
+    });
+    render(<App />);
+    expect(await screen.findByText("Running")).toBeTruthy();
+    const before = reads();
+    fail = true;
+    await vi.advanceTimersByTimeAsync(POLL);
+    await waitFor(() => expect(reads()).toBe(before + 1));
+    // The failed ask leaves the page as it was, with no load error.
+    expect(screen.queryByText("Answer quality could not load")).toBeNull();
+    expect(screen.getByText("Running")).toBeTruthy();
+    fail = false;
+    quality = { ...QUALITY, latest: run("r4", "2026-12-12T10:00:00", 0.95, 1), runs: [run("r4", "2026-12-12T10:00:00", 0.95, 1), ...RUNS] };
+    await vi.advanceTimersByTimeAsync(POLL);
+    await waitFor(() => expect(reads()).toBe(before + 2));
+    await waitFor(() => expect(screen.queryByText("Running")).toBeNull());
     expect(screen.getByText("Judged on the gold set, December 12")).toBeTruthy();
   });
 

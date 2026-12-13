@@ -112,7 +112,7 @@ function Body({ data }: { data: Data }) {
   return (
     <>
       <section className="kpis three" aria-label="Quality numbers">
-        <Kpi label="Answers with sources" icon="shield-check" value={percent(a.value ?? 0)} delta={delta} spark={series} />
+        <Kpi label="Answers with sources" icon="shield-check" value={a.value === null ? "No answers yet" : percent(a.value)} delta={delta} spark={series} />
         <Kpi
           label="Faithful to sources"
           icon="check"
@@ -222,13 +222,15 @@ export function Quality({ me }: { me: Me }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const running = data?.running ?? null;
+  const runningId = running?.id ?? null;
 
-  // While a run is going, ask again every 10 s (each answer is a new running object); the loop ends when the run does.
+  // While a run is going, ask again every 10 s, also after a failed ask (the last data stays on screen); the loop
+  // ends when an answer shows no run going.
   useEffect(() => {
-    if (!running) return undefined;
-    const timer = setTimeout(() => setAttempt((n) => n + 1), POLL_MS);
-    return () => clearTimeout(timer);
-  }, [running]);
+    if (!runningId) return undefined;
+    const timer = setInterval(() => setAttempt((n) => n + 1), POLL_MS);
+    return () => clearInterval(timer);
+  }, [runningId]);
 
   const start = async () => {
     if (busy) return;
@@ -275,7 +277,7 @@ export function Quality({ me }: { me: Me }) {
         </>
       }
     >
-      {failed ? <LoadError what="Answer quality" onRetry={() => setAttempt((n) => n + 1)} /> : data && <Body data={data} />}
+      {failed && !running ? <LoadError what="Answer quality" onRetry={() => setAttempt((n) => n + 1)} /> : data && <Body data={data} />}
 
       <Modal
         id="run-eval"

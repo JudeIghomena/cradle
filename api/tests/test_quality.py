@@ -5,6 +5,7 @@ judge's HTTP client runs on an httpx mock transport. No request leaves the machi
 """
 
 import json
+import math
 import uuid
 from contextlib import nullcontext
 from datetime import UTC, datetime, time, timedelta
@@ -24,9 +25,11 @@ from cradle.core.config import get_settings
 from cradle.embeddings.client import get_embedder
 from cradle.models import AuditLog, Chunk, Conversation, EvalRun, Message
 from cradle.quality import gold as gold_set
+from cradle.quality import run as run_module
 from cradle.quality.gold import section_matches
 from cradle.quality.judge import Grade, JudgeUnavailable, OpenAIJudge, get_judge, parse_grade
 from cradle.quality.run import (
+    CRASHED,
     GOLD_MISMATCH,
     SPEND_LIMIT,
     STOPPED,
@@ -396,6 +399,35 @@ def test_the_pre_check_error_leaves_the_hourly_start_free(rig, db, admin, gold_d
     assert rig.get(headers).json()["can_run"] == {"ok": True, "reason": None, "code": None}
 
 
+class FailingEmbedder:
+    model = "fake-bag-of-words"
+
+    def embed_query(self, text):
+        raise RuntimeError("embedding provider down")
+
+
+def test_a_run_that_passed_the_pre_check_uses_up_the_hourly_start_even_if_it_crashed_at_once(
+    rig, db, admin, gold_docs, monkeypatch
+):
+    _, headers = admin
+    monkeypatch.setattr(run_module.live, "query_embedder", lambda db, configured: FailingEmbedder())
+    assert rig.start(headers).status_code == 202
+    (run,) = runs(db)
+    db.refresh(run)
+    # Crashed while embedding the first question: nothing spent, no progress, but past the pre check.
+    assert run.status == "error" and run.error == CRASHED and rig.answerer.calls == []
+    assert run.metrics["cost_usd"] == 0 and run.metrics["prechecked"] is True
+    assert rig.get(headers).json()["can_run"]["code"] == "quality_too_soon"
+    assert rig.start(headers).status_code == 429
+
+
+def test_a_run_marked_stopped_after_the_pre_check_keeps_the_marker_and_counts(rig, db, admin, gold_docs):
+    _, headers = admin
+    # The worker died after writing its pre check marker; startup recovery marked it stopped.
+    add_run(db, status="error", age=timedelta(minutes=20), metrics={"progress": 0, "prechecked": True})
+    assert rig.start(headers).status_code == 429
+
+
 def test_a_gold_set_that_does_not_match_the_library_costs_nothing(rig, db, admin, gold_docs):
     _, headers = admin
     missing = "fda754f6-d0f3-4dce-a17a-927d64f912f7"
@@ -406,6 +438,7 @@ def test_a_gold_set_that_does_not_match_the_library_costs_nothing(rig, db, admin
     db.refresh(run)
     assert run.status == "error" and run.error == GOLD_MISMATCH
     assert run.metrics["problems"] == [f"Missing label {missing}"] and run.metrics["cost_usd"] == 0
+    assert run.metrics["prechecked"] is False
     assert rig.answerer.calls == [] and rig.judge.calls == []
 
 
@@ -423,13 +456,49 @@ def test_a_label_missing_the_expected_sections_fails_the_pre_check(db, gold_docs
     }
 
 
-def test_the_spend_guard_stops_the_run(db, gold_docs):
+def test_the_spend_guard_stops_before_a_question_that_would_cross_the_cap(db, gold_docs):
     rig = Rig(db, {"eval_max_cost_usd": 0.025})
     run = add_run(db, status="running", age=timedelta(0))
     rig.runner().run(run.id)
     db.refresh(run)
+    assert run.status == "error" and run.error == SPEND_LIMIT and run.metrics["result"] is None
+    # An answered question costs 0.011: the one that would have crossed 0.025 is never started.
+    assert len(rig.answerer.calls) < 32 and 0.02 < run.metrics["cost_usd"] <= 0.025
+
+
+class JumpingAnswerer(FakeAnswerer):
+    """Costs 0.01 per answer until the given call, which costs 1.00."""
+
+    def __init__(self, jump_at: int):
+        super().__init__()
+        self.jump_at = jump_at
+
+    def answer(self, question, retrieval, document_count, history=(), name=""):
+        self.cost = 1.0 if len(self.calls) + 1 == self.jump_at else 0.01
+        stream = super().answer(question, retrieval, document_count, history, name)
+        if isinstance(stream, RefusalStream):  # a refusal is charged the same, so the jump always lands
+            return RefusalStream(document_count, "this question", stream.result.usage, self.cost)
+        return stream
+
+
+def test_the_hard_stop_still_ends_a_run_whose_question_cost_more_than_projected(db, gold_docs):
+    rig = Rig(db, {"eval_max_cost_usd": 0.5})
+    rig.answerer = JumpingAnswerer(jump_at=3)
+    run = add_run(db, status="running", age=timedelta(0))
+    rig.runner().run(run.id)
+    db.refresh(run)
     assert run.status == "error" and run.error == SPEND_LIMIT
-    assert len(rig.answerer.calls) < 32 and run.metrics["cost_usd"] > 0.025 and run.metrics["result"] is None
+    assert len(rig.answerer.calls) == 3 and run.metrics["cost_usd"] > 0.5
+
+
+def test_a_run_whose_last_question_crosses_the_cap_is_kept(db, gold_docs):
+    rig = Rig(db, {"eval_max_cost_usd": 0.6})
+    rig.answerer = JumpingAnswerer(jump_at=32)
+    run = add_run(db, status="running", age=timedelta(0))
+    rig.runner().run(run.id)
+    db.refresh(run)
+    assert run.status == "done" and run.error is None and len(rig.answerer.calls) == 32
+    assert run.metrics["cost_usd"] > 0.6 and run.metrics["result"] in ("passed", "below_target")
 
 
 def test_a_judge_that_refuses_every_request_stops_the_run(db, gold_docs):
@@ -449,7 +518,7 @@ def test_a_late_worker_never_overwrites_a_run_marked_stopped(db, gold_docs):
     db.flush()
     rig.runner().run(run.id)
     db.refresh(run)
-    assert run.status == "error" and run.error == STOPPED and len(rig.answerer.calls) == 1
+    assert run.status == "error" and run.error == STOPPED and rig.answerer.calls == []
 
 
 # Recovery
@@ -463,6 +532,42 @@ def test_startup_marks_runs_older_than_30_minutes_as_stopped(db):
     db.refresh(fresh)
     assert (old.status, old.error) == ("error", STOPPED) and old.finished_at is not None
     assert fresh.status == "running"
+
+
+def test_recovery_marks_a_run_with_no_progress_for_10_minutes_as_stopped(db):
+    now = datetime.now(UTC)
+    quiet = add_run(db, status="running", age=timedelta(minutes=15))
+    quiet.heartbeat_at = now - timedelta(minutes=11)
+    never = add_run(db, status="running", age=timedelta(minutes=12))  # no heartbeat: its start counts
+    alive = add_run(db, status="running", age=timedelta(minutes=25))
+    alive.heartbeat_at = now - timedelta(minutes=1)
+    capped = add_run(db, status="running", age=timedelta(minutes=31))  # the 30 minute rule still bounds it
+    capped.heartbeat_at = now - timedelta(minutes=1)
+    db.flush()
+    assert mark_stale(db, now) == 3
+    for run in (quiet, never, alive, capped):
+        db.refresh(run)
+    assert [r.status for r in (quiet, never, capped)] == ["error"] * 3 and quiet.error == STOPPED
+    assert alive.status == "running"
+
+
+def test_progress_moves_the_heartbeat(db, gold_docs):
+    rig = Rig(db)
+    run = add_run(db, status="running", age=timedelta(minutes=20))
+    before = datetime.now(UTC)
+    assert rig.runner()._progress(run.id, 4)
+    db.refresh(run)
+    assert run.heartbeat_at is not None and run.heartbeat_at >= before
+    assert run.metrics["progress"] == 4 and run.metrics["prechecked"] is True
+    assert run.metrics["gold"]["count"] == 32
+
+
+def test_a_started_run_has_a_heartbeat(rig, db, admin, gold_docs):
+    _, headers = admin
+    assert rig.start(headers).status_code == 202
+    (run,) = runs(db)
+    db.refresh(run)
+    assert run.heartbeat_at is not None
 
 
 def test_the_page_marks_a_stale_run_stopped_so_a_new_one_can_start(rig, db, admin):
@@ -614,6 +719,40 @@ def test_a_judge_server_error_is_a_judge_error_but_a_refused_key_stops_the_run()
     judge, _ = judge_with(reply("{}", status=401))
     with pytest.raises(JudgeUnavailable):
         judge.grade("q", ["p"], "a")
+
+
+def test_a_reply_without_usage_is_charged_a_worst_case_estimate():
+    content = json.dumps({"faithful": 0.9, "relevant": 0.8, "reason": ""})
+    body = {"choices": [{"message": {"content": content}}]}
+    judge, seen = judge_with(lambda request: httpx.Response(200, json=body))
+    grade = judge.grade("q", ["p" * 3000], "a")
+    assert grade.ok
+    (request,) = seen
+    sent = json.loads(request.content)
+    assert sent["max_completion_tokens"] == 2000
+    assert grade.input_tokens == math.ceil(len(request.content) / 3) and grade.output_tokens == 2000
+    assert judge.cost_usd(grade) == pytest.approx((grade.input_tokens * 2.0 + 2000 * 8.0) / 1e6)
+
+
+def test_a_judge_reply_over_64_kb_is_a_judge_error():
+    content = json.dumps({"faithful": 0.9, "relevant": 0.8, "reason": "x" * 70_000})
+    judge, _ = judge_with(reply(content))
+    grade = judge.grade("q", ["p"], "a")
+    assert not grade.ok and grade.output_tokens == 2000  # charged as if billed in full
+
+
+def test_a_judge_call_over_90_seconds_is_a_judge_error():
+    content = json.dumps({"faithful": 0.9, "relevant": 0.8, "reason": ""}).encode()
+    ticks = iter(range(0, 10_000, 40))  # every look at the clock is 40 s later
+
+    def slow(request):
+        return httpx.Response(200, content=iter([content[:10], content[10:20], content[20:]]))
+
+    judge = OpenAIJudge(
+        "sk-test", "judge-test", 2.0, 8.0, transport=httpx.MockTransport(slow), clock=lambda: next(ticks)
+    )
+    grade = judge.grade("q", ["p"], "a")
+    assert not grade.ok and grade.output_tokens == 2000
 
 
 def test_parse_grade_clamps():

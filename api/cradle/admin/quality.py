@@ -4,7 +4,8 @@ GET /api/admin/quality reads; POST /api/admin/quality/runs starts one evaluation
 Postgres so it holds across replicas: model keys, the judge model and both judge prices must be set (503;
 prices above 0, so the spend guard sees judge cost), no run may be going (409, checked under a transaction
 advisory lock) and at most one run may start per hour, by any admin (429; a run that ended in the free pre
-check does not count). The run itself is one background worker (quality/run.py).
+check does not count, one that passed it does even if it then crashed). The run itself is one background
+worker (quality/run.py).
 """
 
 import math
@@ -394,6 +395,7 @@ def start_run(
         kind=KIND,
         status="running",
         started_by=admin.id,
+        heartbeat_at=now,
         metrics={"progress": 0, "gold": {"name": gold.name, "version": gold.version, "count": gold.count}},
     )
     db.add(run)

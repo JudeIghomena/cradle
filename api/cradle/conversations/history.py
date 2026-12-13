@@ -20,7 +20,7 @@ from sqlalchemy.dialects.postgresql import JSONB, distinct_on, insert
 from sqlalchemy.orm import Session, aliased
 
 from cradle.chat.external import empty_results
-from cradle.chat.quota import counted_question, free_question, midnight_utc
+from cradle.chat.quota import counted_question, free_question, lock_user, midnight_utc
 from cradle.documents.access import searchable
 from cradle.models import Chunk, Conversation, DeletedQuestions, Document, Message, User
 from cradle.retrieval.present import passage_out
@@ -392,11 +392,6 @@ def conversation_detail(db: Session, user: User, conversation: Conversation) -> 
     }
 
 
-def lock_user(db: Session, user: User) -> None:
-    """The same row lock chat takes before counting the daily cap, so a delete and a question never race."""
-    db.execute(select(User.id).where(User.id == user.id).with_for_update())
-
-
 def _keep_todays_questions(db: Session, user: User, where: Any) -> None:
     """Carry today's questions and free turns from the conversations about to be deleted into the tally."""
     midnight = midnight_utc()
@@ -425,7 +420,7 @@ def _keep_todays_questions(db: Session, user: User, where: Any) -> None:
 
 def delete_one(db: Session, user: User, conversation_id: uuid.UUID) -> bool:
     """Delete one of the caller's conversations; False when there is none of theirs with that id."""
-    lock_user(db, user)
+    lock_user(db, user.id)
     where = and_(Conversation.id == conversation_id, Conversation.user_id == user.id)
     if db.execute(select(Conversation.id).where(where)).scalar_one_or_none() is None:
         db.commit()  # ends the transaction and its lock
@@ -439,7 +434,7 @@ def delete_one(db: Session, user: User, conversation_id: uuid.UUID) -> bool:
 
 def delete_all(db: Session, user: User) -> int:
     """Delete every conversation of the caller's, and only theirs."""
-    lock_user(db, user)
+    lock_user(db, user.id)
     where = Conversation.user_id == user.id
     _keep_todays_questions(db, user, where)
     empty_results(db, where)

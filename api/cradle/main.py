@@ -22,6 +22,7 @@ from cradle.admin import router as admin_router
 from cradle.admin import settings as _settings  # noqa: F401
 from cradle.admin.index import recover_interrupted
 from cradle.auth.routes import router as auth_router
+from cradle.chat.external import EXTERNAL_CHECK_TTL_S
 from cradle.chat.external import router as external_check_router
 from cradle.chat.routes import router as chat_router
 from cradle.conversations.retention import retention_task
@@ -155,7 +156,7 @@ def create_app() -> FastAPI:
     app.state.bulk_import_throttle = SlidingWindow(1, 10 * 60)  # one bulk DailyMed import per admin
     # External check: the chat per minute allowance (its own counter) and one check at a time per person.
     app.state.external_check_throttle = SlidingWindow(get_settings().chat_per_minute, 60)
-    app.state.external_check_in_flight = InFlight(1, ttl_seconds=180.0)
+    app.state.external_check_in_flight = InFlight(1, ttl_seconds=EXTERNAL_CHECK_TTL_S)
     app.include_router(auth_router)
     app.include_router(documents_router)
     app.include_router(library_router)

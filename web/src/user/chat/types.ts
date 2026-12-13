@@ -101,7 +101,7 @@ export type ExternalCheck = {
 };
 
 /** checking: waiting for the API. limit: the daily cap was reached. error: no result, the answer is unchanged. */
-export type CheckState = { status: "checking" } | { status: "done"; result: ExternalCheck } | { status: "error" } | { status: "limit" };
+export type CheckState = { status: "checking" } | { status: "done"; result: ExternalCheck } | { status: "error" } | { status: "limit" } | { status: "busy" };
 
 /** Reading progress of a document being read (GET /api/documents, null unless uploaded or processing).
  * page_count is null for text and Markdown files, which have no pages. */

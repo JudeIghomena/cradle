@@ -3,13 +3,15 @@ load and netops share (Implementation.md 4.6b, Security.md "Web content from Ext
 
 Off unless an admin turns it on: the person's own setting when netops set one, otherwise the app wide
 switch (a missing row is off). A check runs only on its owner's POST for one stored assistant message that
-was answered with sources; a repeat returns the stored row without a new call. Each check is one row, with
-an audit entry; its web text never touches the message.
+was answered with sources; a repeat returns the stored row without a new call. Each check is one row: it
+is inserted as pending under the person's row lock before the paid call (so the daily cap holds across
+replicas), then updated to done or error with its one audit entry, whatever happened during the call. Its
+web text never touches the message.
 """
 
 import time
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
@@ -28,7 +30,7 @@ from cradle.answer.external import (
     get_external_checker,
 )
 from cradle.auth.deps import current_user
-from cradle.chat.quota import midnight_utc
+from cradle.chat.quota import lock_user, midnight_utc
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
 from cradle.core.logging import log
@@ -45,6 +47,10 @@ NO_SOURCES = "Only answers with sources can be checked."
 TOO_FAST = "Too many requests in a minute. Wait a moment, then try again."
 BUSY = "Wait for your current check to finish, then try again."
 NOT_SET_UP = "External check is not set up yet. Try again later."
+PENDING_STALE = timedelta(minutes=10)
+# A per replica in flight ticket expires after this, well past the model call's own 90 second timeout
+# (answer/external.py CALL_TIMEOUT_S), so a running check can never lose its ticket to a second one.
+EXTERNAL_CHECK_TTL_S = 180.0
 
 
 def daily_limit_text(limit: int) -> str:
@@ -89,7 +95,7 @@ def empty_results(db: Session, conversations: ColumnElement[bool]) -> None:
 
 
 def used_today(db: Session, user_id: uuid.UUID) -> int:
-    """Checks this person ran since midnight UTC, errors included (each one was a paid call)."""
+    """Checks this person ran since midnight UTC, errors and pending ones included (each is a paid call)."""
     count = db.execute(
         select(func.count(ExternalCheck.id)).where(
             ExternalCheck.user_id == user_id, ExternalCheck.created_at >= midnight_utc()
@@ -182,6 +188,7 @@ def checks_for_messages(db: Session, user: User, message_ids: list[uuid.UUID]) -
             .limit(len(message_ids))
         ).scalars()
     )
+    rows = [r for r in rows if not _hidden(r)]  # still running: no result yet
     if not rows:
         return {}
     used, limit = used_today(db, user.id), get_settings().external_check_daily_limit
@@ -207,15 +214,101 @@ def _own_answer(db: Session, user: User, message_id: uuid.UUID) -> Message | Non
     return message
 
 
-def _existing(db: Session, user: User, message_id: uuid.UUID) -> ExternalCheck | None:
+def _existing(db: Session, user_id: uuid.UUID, message_id: uuid.UUID) -> ExternalCheck | None:
     row: ExternalCheck | None = db.execute(
-        select(ExternalCheck).where(ExternalCheck.message_id == message_id, ExternalCheck.user_id == user.id)
+        select(ExternalCheck)
+        .where(ExternalCheck.message_id == message_id, ExternalCheck.user_id == user_id)
+        .execution_options(populate_existing=True)
     ).scalar_one_or_none()
     return row
 
 
 def _cited_titles(citations: list[Any]) -> list[str]:
     return [str(c["document_title"]) for c in citations if isinstance(c, dict) and c.get("document_title")]
+
+
+def _hidden(row: ExternalCheck) -> bool:
+    """A pending check still running somewhere: counted, never shown. Past ten minutes it never finished
+    (a crashed replica), and it shows as an error instead."""
+    return row.status == "pending" and row.created_at > datetime.now(UTC) - PENDING_STALE
+
+
+def _shown(db: Session, request: Request, row: ExternalCheck, limit: int) -> ExternalCheckOut | JSONResponse:
+    """A stored check for a repeat POST: the result, or busy while it is still running."""
+    used = used_today(db, row.user_id)
+    db.commit()
+    if _hidden(row):
+        return _refuse(429, "busy", BUSY, request)
+    return check_out(row, used, limit)
+
+
+def _reserve(
+    db: Session, request: Request, user_id: uuid.UUID, message_id: uuid.UUID, limit: int
+) -> ExternalCheck | ExternalCheckOut | JSONResponse:
+    """Before the paid call, in one transaction under the person's row lock: a stored check for the message
+    is returned as is, the daily cap is checked, and a pending row is inserted, so it counts at once on
+    every replica. Anything but a fresh pending row is the answer to send."""
+    lock_user(db, user_id)
+    existing = _existing(db, user_id, message_id)
+    if existing is not None:
+        return _shown(db, request, existing, limit)
+    if used_today(db, user_id) >= limit:
+        db.commit()
+        return _refuse(429, "daily_limit", daily_limit_text(limit), request)
+    row = ExternalCheck(user_id=user_id, message_id=message_id, status="pending", result={}, metrics={})
+    db.add(row)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()  # the same message reserved at the same moment: show that one
+        stored = _existing(db, user_id, message_id)
+        if stored is None:
+            raise
+        return _shown(db, request, stored, limit)
+    return row
+
+
+def _store(
+    db: Session,
+    user_id: uuid.UUID,
+    row_id: uuid.UUID,
+    message_id: uuid.UUID,
+    run: CheckRun,
+    metrics: dict[str, Any],
+) -> ExternalCheck | None:
+    """The pending row updated to done or error, with its one audit entry, in one transaction. The row is
+    read again under the lock: when the conversation was deleted during the call its message_id is now
+    null, and the web result is not kept (the delete already emptied it)."""
+    lock_user(db, user_id)
+    row = db.get(ExternalCheck, row_id, populate_existing=True)
+    if row is None:  # the account itself was deleted meanwhile
+        db.commit()
+        return None
+    row.status = run.status
+    row.result = {"items": run.items} if run.status == "done" and row.message_id is not None else {}
+    row.metrics = metrics
+    audit.record(
+        db,
+        "external_check.run",
+        actor_id=user_id,
+        target_type="message",
+        target_id=str(message_id),
+        details={"message_id": str(message_id), "status": run.status, "searches": run.searches},
+    )
+    db.commit()
+    return row
+
+
+def _metrics(run: CheckRun, started: float, model: str) -> dict[str, Any]:
+    usage = run.usage
+    return {
+        "latency_ms": int((time.monotonic() - started) * 1000),
+        "searches": run.searches,
+        "input_tokens": usage.input_tokens if usage else 0,
+        "output_tokens": usage.output_tokens if usage else 0,
+        "cost_usd": run.cost_usd,
+        "model": usage.model if usage else model,
+    }
 
 
 @router.post("/messages/{message_id}/external-check", response_model=None)
@@ -241,67 +334,51 @@ def external_check(
     if message.outcome != "answered" or not citations:
         return _refuse(409, "no_sources", NO_SOURCES, request)
     limit = settings.external_check_daily_limit
-    existing = _existing(db, user, message.id)
+    user_id, answer_id = user.id, message.id
+    existing = _existing(db, user_id, answer_id)
     if existing is not None:  # shown again, never run or counted again
-        return check_out(existing, used_today(db, user.id), limit)
+        return _shown(db, request, existing, limit)
 
     in_flight = request.app.state.external_check_in_flight
-    key = str(user.id)
+    key = str(user_id)
     ticket = in_flight.acquire(key)
     if ticket is None:
         return _refuse(429, "busy", BUSY, request)
     try:
-        if used_today(db, user.id) >= limit:
-            db.commit()
-            return _refuse(429, "daily_limit", daily_limit_text(limit), request)
         if checker is None:
             log.error("external_check.not_configured")
+            db.commit()
             return _refuse(503, "not_configured", NOT_SET_UP, request)
         forbidden = forbidden_words(user.name, user.email)
         finding = findings_of(message.content, _cited_titles(citations), forbidden)
-        conversation_message = message.id
-        db.commit()  # no connection is held while the model and the web search work
-        run: CheckRun = checker.run(finding, forbidden)
-        latency_ms = int((time.monotonic() - started) * 1000)
-        usage = run.usage
-        row = ExternalCheck(
-            user_id=user.id,
-            message_id=conversation_message,
-            status=run.status,
-            result={"items": run.items} if run.status == "done" else {},
-            metrics={
-                "latency_ms": latency_ms,
-                "searches": run.searches,
-                "input_tokens": usage.input_tokens if usage else 0,
-                "output_tokens": usage.output_tokens if usage else 0,
-                "cost_usd": run.cost_usd,
-                "model": usage.model if usage else checker.model,
-            },
-        )
-        db.add(row)
-        audit.record(
-            db,
-            "external_check.run",
-            actor_id=user.id,
-            target_type="message",
-            target_id=str(conversation_message),
-            details={"message_id": str(conversation_message), "status": run.status, "searches": run.searches},
-        )
+        reserved = _reserve(db, request, user_id, answer_id, limit)
+        if not isinstance(reserved, ExternalCheck):
+            return reserved
+        row_id = reserved.id
+        # Committed: the pending row counts, and no connection is held while the model and web search work.
         try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()  # the same message checked twice at once (another replica): show the stored one
-            stored = _existing(db, user, conversation_message)
-            if stored is None:
-                raise
-            return check_out(stored, used_today(db, user.id), limit)
+            run: CheckRun = checker.run(finding, forbidden)
+        except Exception:  # run() reports provider errors itself; anything else is still a paid attempt
+            log.exception("external_check.run_failed")
+            run = CheckRun(status="error", reason="exception")
+        try:
+            row = _store(db, user_id, row_id, answer_id, run, _metrics(run, started, checker.model))
+        except Exception:
+            log.exception("external_check.store_failed")
+            db.rollback()
+            failed = CheckRun(
+                status="error", searches=run.searches, usage=run.usage, cost_usd=run.cost_usd, reason="store"
+            )
+            row = _store(db, user_id, row_id, answer_id, failed, _metrics(failed, started, checker.model))
+        if row is None or row.message_id is None:  # deleted during the call: stored, but nothing to show
+            return _refuse(404, "not_found", NOT_FOUND, request)
         log.info(
             "external_check.stored",
-            user_id=str(user.id),
-            message_id=str(conversation_message),
-            status=run.status,
+            user_id=str(user_id),
+            message_id=str(answer_id),
+            status=row.status,
             reason=run.reason,
         )
-        return check_out(row, used_today(db, user.id), limit)
+        return check_out(row, used_today(db, user_id), limit)
     finally:
         in_flight.release(key, ticket)

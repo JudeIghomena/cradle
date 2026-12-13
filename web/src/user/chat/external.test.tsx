@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { turnsFrom } from "../history";
-import { CHECK_ERROR, checkSteps, externalCheckOf, safeHref } from "./external";
+import { CHECK_BUSY, CHECK_ERROR, checkSteps, externalCheckOf, safeHref } from "./external";
 import { applyEvent } from "./stream";
 import type { Turn } from "./types";
 
@@ -216,8 +216,27 @@ describe("External check limit and errors", () => {
     expect(screen.queryByRole("button", { name: "Check sources" })).toBeNull();
   });
 
+  it("says Cradle is busy for a 429 that is not the daily limit", async () => {
+    const busy = [
+      json({ error: "Wait for your current check to finish, then try again.", code: "busy" }, 429),
+      json({ error: "Too many requests in a minute. Wait a moment, then try again.", code: "rate_limited" }, 429),
+      json({ error: "Too many requests. Wait a minute, then try again." }, 429),
+    ];
+    for (const reply of busy) {
+      serve(meWith({ enabled: true, used: 0, limit: 10 }), saved(), (url) => (url.pathname === checkPath ? reply : undefined));
+      await open();
+      fireEvent.click(screen.getByRole("button", { name: "Check sources" }));
+      expect(await screen.findByText(CHECK_BUSY)).toBeTruthy();
+      expect(CHECK_BUSY).toBe("Cradle is busy. Try the check again in a minute.");
+      expect(screen.queryByText(CHECK_ERROR)).toBeNull();
+      expect(screen.queryByText(/external checks\. They reset/)).toBeNull();
+      cleanup();
+      vi.restoreAllMocks();
+    }
+  });
+
   it("shows the error sentence, with no retry, for an error result, a refusal or a failed request", async () => {
-    for (const reply of [json({ ...RESULT, status: "error", items: [] }), json({ error: "Only answers with sources can be checked." }, 409), json({ error: "Too many requests. Wait a minute, then try again." }, 429)]) {
+    for (const reply of [json({ ...RESULT, status: "error", items: [] }), json({ error: "Only answers with sources can be checked." }, 409), json({ error: "Internal error." }, 500)]) {
       const calls = serve(meWith({ enabled: true, used: 0, limit: 10 }), saved(), (url) => (url.pathname === checkPath ? reply : undefined));
       await open();
       fireEvent.click(screen.getByRole("button", { name: "Check sources" }));

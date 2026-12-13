@@ -31,6 +31,7 @@ Verdict = Literal["agrees", "adds", "differs"]
 VERDICTS: frozenset[str] = frozenset({"agrees", "adds", "differs"})
 WEB_SEARCH_TOOL = "web_search_20260318"
 MAX_TOKENS = 4000
+CALL_TIMEOUT_S = 90.0  # below the Worker's 120 s for this route and the 180 s in flight expiry
 MAX_ITEMS = 4
 MAX_SOURCES = 3
 CLAIM_CHARS = 200
@@ -111,25 +112,43 @@ def _escape(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
 
-def scrub(text: str, forbidden: Sequence[str]) -> str:
-    """The account's name and email removed, then one space between words. The email, the full name and
-    the email's local part match in any case; a single name word matches only as written ("May", never
+@dataclass(frozen=True)
+class Forbidden:
+    """The account's name and email, to keep out of searches and web text. any_case holds the email, its
+    local part and the full name, removed in any case ("SMITH" for the name "Smith", "JSmith" for the local
+    part "jsmith"); as_written holds each part of a longer name, removed only as written ("May", never
     "may"), so ordinary words in a note survive."""
-    for word in sorted({w for w in forbidden if w}, key=len, reverse=True):
-        flags = 0 if word.isalpha() else re.IGNORECASE
+
+    any_case: tuple[str, ...] = ()
+    as_written: tuple[str, ...] = ()
+
+
+NO_ONE = Forbidden()
+
+
+def scrub(text: str, forbidden: Forbidden) -> str:
+    """The account's name and email removed, then one space between words."""
+    words = [(w, re.IGNORECASE) for w in forbidden.any_case if w] + [
+        (w, re.NOFLAG) for w in forbidden.as_written if w
+    ]
+    for word, flags in sorted(set(words), key=lambda pair: len(pair[0]), reverse=True):
         text = re.sub(rf"(?<!\w){re.escape(word)}(?!\w)", " ", text, flags=flags)
     return _SPACES.sub(" ", text).strip()
 
 
-def forbidden_words(name: str, email: str) -> list[str]:
-    """The account's email, full name and each name part of three letters or more."""
-    words = [email, name.strip(), *(part for part in name.split() if len(part) >= 3)]
+def forbidden_words(name: str, email: str) -> Forbidden:
+    """The account's email, its local part and full name in any case; each part of a longer name of three
+    letters or more as written."""
+    full = name.strip()
+    any_case = [email, full]
     if "@" in email:
-        words.append(email.split("@", 1)[0])
-    return [w for w in words if w]
+        any_case.append(email.split("@", 1)[0])
+    parts = full.split()
+    as_written = [part for part in parts if len(part) >= 3] if len(parts) > 1 else []
+    return Forbidden(any_case=tuple(w for w in any_case if w), as_written=tuple(as_written))
 
 
-def findings_of(content: str, document_titles: Sequence[str], forbidden: Sequence[str]) -> Finding:
+def findings_of(content: str, document_titles: Sequence[str], forbidden: Forbidden) -> Finding:
     """The stored answer as findings: its title line and the lines that cite a passage, citation marks
     removed. Only the answer text and cited document titles are used, never the person's question."""
     lines = [line.strip() for line in content.splitlines() if line.strip()]
@@ -160,7 +179,7 @@ def user_turn(finding: Finding) -> str:
     )
 
 
-def clean_text(value: Any, limit: int, forbidden: Sequence[str]) -> str | None:
+def clean_text(value: Any, limit: int, forbidden: Forbidden) -> str | None:
     """Plain text from untrusted web wording, or None when nothing is left. Markdown, dashes, backticks,
     tags, links and addresses go (answer/sanitize.py), then control characters, then the account's name and
     email; spaces are collapsed and the text is cut at a word boundary to the limit."""
@@ -209,7 +228,7 @@ def _key(url: str) -> str:
     return f"{parts.netloc.lower()}{path}?{parts.query}" if parts.query else f"{parts.netloc.lower()}{path}"
 
 
-def clean_items(data: Any, seen: dict[str, str] | None, forbidden: Sequence[str]) -> list[dict[str, Any]]:
+def clean_items(data: Any, seen: dict[str, str] | None, forbidden: Forbidden) -> list[dict[str, Any]]:
     """The findings worth showing, at most four. seen maps each page the search tool returned (comparison
     form) to its exact URL; a source must be one of them. None skips that check (unit tests only)."""
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
@@ -316,7 +335,7 @@ class ExternalChecker:
             "tools": [{"type": WEB_SEARCH_TOOL, "name": "web_search", "max_uses": self.max_searches}],
         }
 
-    def run(self, finding: Finding, forbidden: Sequence[str]) -> CheckRun:
+    def run(self, finding: Finding, forbidden: Forbidden) -> CheckRun:
         """One check. Every failure is a CheckRun with status error; nothing here raises to the route."""
         started = time.monotonic()
         try:
@@ -358,8 +377,10 @@ def get_external_checker() -> ExternalChecker | None:
     settings = get_settings()
     if settings.anthropic_api_key is None:
         return None
+    # One attempt with a 90 second budget: a retry could double the paid web searches and outrun the
+    # Worker's 120 second timeout for this route, after which the person would see an error anyway.
     client = anthropic.Anthropic(
-        api_key=settings.anthropic_api_key.get_secret_value(), timeout=90.0, max_retries=1
+        api_key=settings.anthropic_api_key.get_secret_value(), timeout=CALL_TIMEOUT_S, max_retries=0
     )
     return ExternalChecker(
         create=client.messages.create,

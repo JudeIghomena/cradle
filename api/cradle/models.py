@@ -321,7 +321,7 @@ class ExternalCheck(Base):
 
     __tablename__ = "external_checks"
     __table_args__ = (
-        CheckConstraint("status IN ('done', 'error')", name="external_checks_status"),
+        CheckConstraint("status IN ('pending', 'done', 'error')", name="external_checks_status"),
         Index("external_checks_user", "user_id", "created_at"),
     )
 
@@ -332,6 +332,8 @@ class ExternalCheck(Base):
     message_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("messages.id", ondelete="SET NULL"), unique=True, nullable=True
     )
+    # 'pending' from just before the paid call until it is stored as 'done' or 'error'. A pending row counts
+    # toward the daily cap and is never shown as a result; one older than ten minutes is shown as an error.
     status: Mapped[str] = mapped_column(String(10), nullable=False)
     result: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")

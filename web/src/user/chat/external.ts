@@ -7,6 +7,8 @@ import type { CheckItem, CheckSource, CheckState, ExternalCheck, Verdict } from 
 
 export const CHECK_ERROR = "Cradle could not check external sources this time. Your answer is unchanged.";
 
+export const CHECK_BUSY = "Cradle is busy. Try the check again in a minute.";
+
 export const limitText = (limit: number) => `You have used today's ${limit} external checks. They reset at midnight UTC.`;
 
 const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -86,9 +88,11 @@ export async function runExternalCheck(messageId: string): Promise<CheckReply> {
   } catch {
     body = null;
   }
-  // The daily cap is the API's 429 with its own sentence; the edge's burst limit is not the daily cap.
-  if (response.status === 429 && isObj(body) && typeof body.error === "string" && body.error.includes("external checks")) {
-    return { state: { status: "limit" } };
+  // The daily cap is the API's 429 with its own code and sentence. Any other 429 (a check still running,
+  // or the per minute or edge rate limit) is short lived: say so rather than show the error sentence.
+  if (response.status === 429) {
+    const daily = isObj(body) && (body.code === "daily_limit" || (typeof body.error === "string" && body.error.includes("external checks")));
+    return { state: { status: daily ? "limit" : "busy" } };
   }
   if (!response.ok) return { state: { status: "error" } };
   const check = externalCheckOf(body);

@@ -20,9 +20,10 @@ depends_on: str | Sequence[str] | None = None
 
 def upgrade() -> None:
     """App settings changed in netops (a missing row means off), the per person External check setting
-    (null follows the app setting), and one stored check per assistant message. Web text lives only in
-    external_checks.result, never in messages. A check outlives its message (set null), so deleting a
-    conversation never hands back that day's checks."""
+    (null follows the app setting), and one stored check per assistant message. The row is inserted as
+    'pending' before the paid call (it counts toward the daily cap at once) and updated to 'done' or
+    'error' after it. Web text lives only in external_checks.result, never in messages. A check outlives
+    its message (set null), so deleting a conversation never hands back that day's checks."""
     op.create_table(
         "app_settings",
         sa.Column("key", sa.String(64), primary_key=True),
@@ -49,7 +50,7 @@ def upgrade() -> None:
         sa.Column("result", postgresql.JSONB(), nullable=False, server_default=sa.text("'{}'::jsonb")),
         sa.Column("metrics", postgresql.JSONB(), nullable=False, server_default=sa.text("'{}'::jsonb")),
         sa.Column("created_at", sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False),
-        sa.CheckConstraint("status IN ('done', 'error')", name="external_checks_status"),
+        sa.CheckConstraint("status IN ('pending', 'done', 'error')", name="external_checks_status"),
     )
     op.create_index("external_checks_user", "external_checks", ["user_id", "created_at"])
 

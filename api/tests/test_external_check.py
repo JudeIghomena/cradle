@@ -12,15 +12,20 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from cradle.answer.external import (
+    CALL_TIMEOUT_S,
+    NO_ONE,
     SYSTEM_PROMPT,
     WEB_SEARCH_TOOL,
     ExternalChecker,
+    Forbidden,
     clean_items,
     findings_of,
+    forbidden_words,
     get_external_checker,
     safe_url,
+    scrub,
 )
-from cradle.chat.external import SETTING_KEY
+from cradle.chat.external import EXTERNAL_CHECK_TTL_S, SETTING_KEY
 from cradle.models import AppSetting, AuditLog, Conversation, ExternalCheck, Message, User
 from tests.conftest import make_app
 from tests.test_answer import api_error
@@ -95,9 +100,13 @@ class FakeWeb:
     def __init__(self, result: Any = None):
         self.result = result if result is not None else reply()
         self.calls: list[dict[str, Any]] = []
+        self.during: Any = None  # runs inside the call, as another request would meanwhile
 
     def create(self, **kwargs: Any) -> Any:
         self.calls.append(kwargs)
+        if self.during is not None:
+            during, self.during = self.during, None
+            during()
         if isinstance(self.result, Exception):
             raise self.result
         return self.result
@@ -405,7 +414,7 @@ def test_sources_must_be_pages_the_search_returned_and_items_without_one_are_dro
             item(claim="No sources", sources=[]),
         ]
     }
-    kept = clean_items(data, seen, [])
+    kept = clean_items(data, seen, NO_ONE)
     assert [i["claim"] for i in kept] == ["INR target of 2.0 to 3.0"]
     assert kept[0]["sources"] == [
         {
@@ -439,7 +448,7 @@ def test_instruction_like_notes_and_claims_are_dropped():
             item(claim="Kept"),
         ]
     }
-    assert [i["claim"] for i in clean_items(data, None, [])] == ["Kept"]
+    assert [i["claim"] for i in clean_items(data, None, NO_ONE)] == ["Kept"]
 
 
 def test_web_text_is_sanitized_bounded_and_loses_the_account_name_and_email():
@@ -454,7 +463,7 @@ def test_web_text_is_sanitized_bounded_and_loses_the_account_name_and_email():
             *[item(claim=f"Claim {n}") for n in range(6)],
         ]
     }
-    kept = clean_items(data, None, ["ana.obi@example.com", "Ana Obi", "Ana", "Obi", "ana.obi"])
+    kept = clean_items(data, None, forbidden_words("Ana Obi", "ana.obi@example.com"))
     assert len(kept) == 4  # at most four findings
     first = kept[0]
     for text in (first["claim"], first["note"], first["sources"][0]["title"]):
@@ -468,7 +477,7 @@ def test_web_text_is_sanitized_bounded_and_loses_the_account_name_and_email():
 
 
 def test_findings_are_the_title_and_cited_lines_only():
-    finding = findings_of(ANSWER, ["Coumadin label", "Coumadin label", " "], ["Ana"])
+    finding = findings_of(ANSWER, ["Coumadin label", "Coumadin label", " "], Forbidden(as_written=("Ana",)))
     assert finding.title == "Warfarin INR target"
     assert finding.findings == [
         "The target INR is 2.0 to 3.0 for most indications.",
@@ -634,3 +643,174 @@ def test_deleting_the_conversation_does_not_hand_back_todays_checks(world, db, m
     assert world.client.get("/api/me", headers=world.headers).json()["external_check"]["used"] == 1
     capped = world.check(world.answer().id)
     assert capped.status_code == 429 and len(world.web.calls) == 1
+
+
+# Review fixes: the cap across replicas, paid calls never lost, timeouts, name stripping
+
+
+def other_replica(world: World) -> TestClient:
+    """A second API process: its own throttle and in flight state, the same database."""
+    app = make_app(world.db)
+    app.dependency_overrides[get_external_checker] = lambda: world.web.checker()
+    return TestClient(app)
+
+
+def test_a_pending_row_is_stored_and_counted_before_the_paid_call(world, db, monkeypatch):
+    world.switch(True)
+    message = world.answer()
+    locked: list[uuid.UUID] = []
+    from cradle.chat import external as route
+
+    real_lock = route.lock_user
+    monkeypatch.setattr(route, "lock_user", lambda d, uid: (locked.append(uid), real_lock(d, uid)))
+    seen: list[tuple[str, int, int]] = []
+
+    def during() -> None:
+        row = db.execute(select(ExternalCheck).where(ExternalCheck.message_id == message.id)).scalar_one()
+        used = world.client.get("/api/me", headers=world.headers).json()["external_check"]["used"]
+        seen.append((row.status, used, len(locked)))
+
+    world.web.during = during
+    assert world.check(message.id).json()["status"] == "done"
+    assert seen == [("pending", 1, 1)]  # the lock was taken once, before the call
+    assert locked == [world.user.id, world.user.id]  # and again to store the outcome
+
+
+def test_the_daily_cap_holds_across_replicas_during_a_call(world, db, monkeypatch):
+    monkeypatch.setattr(world.settings, "external_check_daily_limit", 1)
+    world.switch(True)
+    first, second = world.answer(), world.answer()
+    other = other_replica(world)
+    answers: list[Any] = []
+    world.web.during = lambda: answers.append(
+        other.post(str(URL).format(second.id), headers=world.headers, json={})
+    )
+    assert world.check(first.id).json()["status"] == "done"
+    (capped,) = answers
+    assert capped.status_code == 429 and capped.json()["code"] == "daily_limit"
+    assert len(world.web.calls) == 1
+
+
+def test_the_same_answer_checked_on_another_replica_meanwhile_is_busy_not_paid_twice(world, db):
+    world.switch(True)
+    message = world.answer()
+    other = other_replica(world)
+    answers: list[Any] = []
+    world.web.during = lambda: answers.append(
+        other.post(str(URL).format(message.id), headers=world.headers, json={})
+    )
+    assert world.check(message.id).status_code == 200
+    (busy,) = answers
+    assert busy.status_code == 429 and busy.json()["code"] == "busy"
+    assert len(world.web.calls) == 1 and len(audit_rows(db, "external_check.run")) == 1
+
+
+def test_a_pending_check_shows_no_result_and_a_stale_one_shows_as_error(world, db):
+    world.switch(True)
+    message = world.answer()
+    row = ExternalCheck(user_id=world.user.id, message_id=message.id, status="pending", result={}, metrics={})
+    db.add(row)
+    db.flush()
+    path = f"/api/conversations/{message.conversation_id}"
+    shown = next(
+        m
+        for m in world.client.get(path, headers=world.headers).json()["messages"]
+        if m["id"] == str(message.id)
+    )
+    assert shown["external_check"] is None
+    assert world.client.get("/api/me", headers=world.headers).json()["external_check"]["used"] == 1
+    assert world.check(message.id).status_code == 429 and world.web.calls == []
+
+    row.created_at = datetime.now(UTC) - timedelta(minutes=11)  # never finished: a crashed replica
+    db.flush()
+    shown = next(
+        m
+        for m in world.client.get(path, headers=world.headers).json()["messages"]
+        if m["id"] == str(message.id)
+    )
+    assert shown["external_check"]["status"] == "error" and shown["external_check"]["items"] == []
+    again = world.check(message.id)
+    assert again.status_code == 200 and again.json()["status"] == "error" and world.web.calls == []
+
+
+def test_any_failure_after_the_paid_call_is_stored_as_error_and_audited(world, db, monkeypatch):
+    world.switch(True)
+    message = world.answer()
+    world.web.result = RuntimeError("unexpected response shape")
+    response = world.check(message.id)
+    assert response.status_code == 200 and response.json()["status"] == "error"
+    row = db.execute(select(ExternalCheck).where(ExternalCheck.message_id == message.id)).scalar_one()
+    assert row.status == "error"
+    assert [a.details["status"] for a in audit_rows(db, "external_check.run")] == ["error"]
+
+    from cradle.chat import external as route
+
+    real_record = route.audit.record
+    calls = {"n": 0}
+
+    def flaky(*args: Any, **kwargs: Any) -> None:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("database hiccup")
+        real_record(*args, **kwargs)
+
+    monkeypatch.setattr(route.audit, "record", flaky)
+    world.web.result = reply()
+    second = world.answer()
+    response = world.check(second.id)
+    assert response.status_code == 200 and response.json()["status"] == "error"
+    row = db.execute(select(ExternalCheck).where(ExternalCheck.message_id == second.id)).scalar_one()
+    assert row.status == "error" and row.metrics["searches"] == 2
+    assert len(audit_rows(db, "external_check.run")) == 2  # once per paid call
+
+
+def test_an_answer_deleted_during_the_call_is_stored_without_its_result_and_not_found(world, db):
+    world.switch(True)
+    message = world.answer()
+    message_id, conversation_id = message.id, message.conversation_id
+
+    def delete_it() -> None:
+        gone = world.client.delete(f"/api/conversations/{conversation_id}", headers=world.headers)
+        assert gone.status_code == 204
+
+    world.web.during = delete_it
+    response = world.check(message_id)
+    assert response.status_code == 404 and response.json()["error"] == "Not found."
+    (row,) = db.execute(select(ExternalCheck).where(ExternalCheck.user_id == world.user.id)).scalars()
+    db.refresh(row)
+    assert row.message_id is None and row.status == "done" and row.result == {}
+    assert row.metrics["searches"] == 2
+    (entry,) = audit_rows(db, "external_check.run")
+    assert entry.details["message_id"] == str(message_id)
+    assert world.client.get("/api/me", headers=world.headers).json()["external_check"]["used"] == 1
+
+
+def test_the_model_call_makes_one_attempt_within_the_worker_timeout(monkeypatch, settings):
+    from pydantic import SecretStr
+
+    from cradle.answer import external as module
+
+    built: list[dict[str, Any]] = []
+
+    class Client:
+        def __init__(self, **kwargs: Any):
+            built.append(kwargs)
+            self.messages = SimpleNamespace(create=lambda **_: None)
+
+    monkeypatch.setattr(module.anthropic, "Anthropic", Client)
+    monkeypatch.setattr(settings, "anthropic_api_key", SecretStr("test-key"))
+    get_external_checker.cache_clear()
+    try:
+        assert get_external_checker() is not None
+    finally:
+        get_external_checker.cache_clear()
+    (kwargs,) = built
+    assert kwargs["max_retries"] == 0 and kwargs["timeout"] == CALL_TIMEOUT_S == 90.0
+    assert EXTERNAL_CHECK_TTL_S > CALL_TIMEOUT_S
+
+
+def test_the_full_name_and_email_are_stripped_in_any_case_but_name_parts_only_as_written():
+    single = forbidden_words("Smith", "jsmith@example.com")
+    assert scrub("SMITH and smith wrote to JSmith at JSMITH@EXAMPLE.COM", single) == "and wrote to at"
+    longer = forbidden_words("May Lee", "may.lee@example.com")
+    assert scrub("MAY LEE says you may take it in May", longer) == "says you may take it in"

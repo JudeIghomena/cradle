@@ -17,7 +17,7 @@ import {
   streamingText,
   tokens,
 } from "./answer";
-import { CHECK_ERROR, VERDICT_VIEW, limitText, safeHref, searchesText } from "./external";
+import { CHECK_BUSY, CHECK_ERROR, VERDICT_VIEW, limitText, safeHref, searchesText } from "./external";
 import { headOf, isSummary, sectionsRead } from "./steps";
 import type { Doc, ExternalCheck, Passage, Suggestion, Turn } from "./types";
 import { toneOf } from "../library";
@@ -506,6 +506,7 @@ function External({ turn, check }: { turn: Turn; check?: CheckControls }) {
   if (state?.status === "done") return <ExtResult turnId={turn.id} check={state.result} onFocus={check?.onFocus} />;
   if (state?.status === "error") return <ExtNote text={CHECK_ERROR} alert />;
   if (state?.status === "limit") return <ExtNote text={limitText(check?.limit ?? 0)} />;
+  if (state?.status === "busy") return <ExtNote text={CHECK_BUSY} />;
   if (state?.status === "checking") {
     const points = Math.max(1, parseAnswer(turn.text, turn.passages).findings.length);
     return (

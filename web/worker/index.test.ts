@@ -458,8 +458,8 @@ describe("PR 12: External check routes", () => {
     expect(calls[0]!.headers.get("Content-Type")).toBe("application/json");
   });
 
-  it("gives the check request a timeout of at least 60 seconds, and no other route a timeout", async () => {
-    expect(EXTERNAL_CHECK_TIMEOUT_MS).toBeGreaterThanOrEqual(60_000);
+  it("gives the check request a 120 second timeout, past the API's 90 second model call, and no other route a timeout", async () => {
+    expect(EXTERNAL_CHECK_TIMEOUT_MS).toBe(120_000);
     expect(proxyTimeoutMs("POST", CHECK)).toBe(EXTERNAL_CHECK_TIMEOUT_MS);
     expect(proxyTimeoutMs("POST", "/api/chat")).toBeNull();
     expect(proxyTimeoutMs("GET", "/api/me")).toBeNull();

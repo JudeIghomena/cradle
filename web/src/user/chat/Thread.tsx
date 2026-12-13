@@ -17,11 +17,22 @@ import {
   streamingText,
   tokens,
 } from "./answer";
+import { CHECK_ERROR, VERDICT_VIEW, limitText, safeHref, searchesText } from "./external";
 import { headOf, isSummary, sectionsRead } from "./steps";
-import type { Doc, Passage, Suggestion, Turn } from "./types";
+import type { Doc, ExternalCheck, Passage, Suggestion, Turn } from "./types";
 import { toneOf } from "../library";
 
 export type Selected = { turnId: number; n: number } | null;
+
+/** External check for this person: off unless an admin turned it on (GET /api/me external_check). */
+export type CheckControls = {
+  enabled: boolean;
+  used: number;
+  limit: number;
+  onCheck: (turnId: number) => void;
+  /** The person looked at a result: the work panel shows how it ran. */
+  onFocus: (turnId: number) => void;
+};
 
 type TurnProps = {
   turn: Turn;
@@ -33,6 +44,7 @@ type TurnProps = {
   busy: boolean;
   onRetry: (turnId: number) => void;
   onFollowUp: () => void;
+  check?: CheckControls;
 };
 
 /** Decorative band for a passage's page drawing. */
@@ -420,6 +432,116 @@ function Stopped({ turn }: { turn: Turn }) {
   );
 }
 
+// External check: exact ports of the .ext-offer, .ext.working and .ext blocks in
+// design/mockups/external-check.html. Web text renders as text nodes; links are https only.
+
+function ExtNote({ text, alert = false }: { text: string; alert?: boolean }) {
+  return (
+    <div className="ext-offer done" role={alert ? "alert" : "status"}>
+      <Icon name="globe" size={16} />
+      <span>{text}</span>
+    </div>
+  );
+}
+
+function ExtResult({ turnId, check, onFocus }: { turnId: number; check: ExternalCheck; onFocus?: (turnId: number) => void }) {
+  const id = `ext-${turnId}`;
+  const m = check.metrics;
+  return (
+    <section className="card ext lift" aria-labelledby={id} onClick={() => onFocus?.(turnId)} onFocus={() => onFocus?.(turnId)}>
+      <div className="ext-head">
+        <span className="icon-badge" aria-hidden="true">
+          <Icon name="globe" size={20} />
+        </span>
+        <div>
+          <h3 className="h3" id={id}>
+            External check
+          </h3>
+          <p className="small">From the web, not your documents. The answer above has not changed.</p>
+        </div>
+      </div>
+      <ol className="ext-list">
+        {check.items.map((item, i) => {
+          const view = VERDICT_VIEW[item.verdict];
+          return (
+            <li key={i}>
+              <span className={view.className}>{view.label}</span>
+              <div>
+                <b>{item.claim}</b>
+                {item.note && <p>{item.note}</p>}
+                <div className="links">
+                  {item.sources.map((s, j) => {
+                    const href = safeHref(s.url);
+                    return href ? (
+                      <a key={j} className="chip" href={href.href} target="_blank" rel="noopener noreferrer" title={s.title || undefined}>
+                        <Icon name="external-link" size={13} />
+                        {s.domain}
+                      </a>
+                    ) : null;
+                  })}
+                </div>
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+      <div className="foot">
+        <div className="metrics">
+          <span>
+            <Icon name="clock" size={13} />
+            {seconds(m)}
+          </span>
+          <span>{searchesText(m.searches ?? 0)}</span>
+          <span>{cost(m)}</span>
+        </div>
+        <span className="small">Web pages can be wrong or out of date. Ask a clinician or pharmacist before acting on a difference.</span>
+      </div>
+    </section>
+  );
+}
+
+/** The offer, the checking card, the result, or one line for an error or the daily limit. */
+function External({ turn, check }: { turn: Turn; check?: CheckControls }) {
+  const state = turn.externalCheck;
+  if (state?.status === "done") return <ExtResult turnId={turn.id} check={state.result} onFocus={check?.onFocus} />;
+  if (state?.status === "error") return <ExtNote text={CHECK_ERROR} alert />;
+  if (state?.status === "limit") return <ExtNote text={limitText(check?.limit ?? 0)} />;
+  if (state?.status === "checking") {
+    const points = Math.max(1, parseAnswer(turn.text, turn.passages).findings.length);
+    return (
+      <div className="card ext working" role="status">
+        <div className="work-head">
+          <span className="icon-badge" aria-hidden="true">
+            <Icon name="globe" size={20} />
+          </span>
+          <div>
+            <h3 className="h3">Checking external sources</h3>
+            <p className="small" style={{ margin: "2px 0 0" }}>
+              Searching the web for {plural(points, "point")}. Your answer stays as it is.
+            </p>
+          </div>
+          <span className="spinner"></span>
+        </div>
+        <div className="skeleton" aria-hidden="true">
+          <i className="w90"></i>
+          <i className="w60"></i>
+        </div>
+      </div>
+    );
+  }
+  if (!check?.enabled || !turn.messageId || turn.cited.length === 0) return null;
+  if (check.used >= check.limit) return <ExtNote text={limitText(check.limit)} />;
+  return (
+    <div className="ext-offer">
+      <Icon name="globe" size={16} />
+      <span>Check external sources against your document?</span>
+      <button className="btn btn-secondary btn-sm" type="button" onClick={() => check.onCheck(turn.id)}>
+        Check sources
+      </button>
+    </div>
+  );
+}
+
 export function TurnView(props: TurnProps) {
   const { turn, docs, onAsk, busy } = props;
   return (
@@ -431,6 +553,7 @@ export function TurnView(props: TurnProps) {
       {turn.status === "reply" && turn.reply && <ReplyCard {...props} />}
       {turn.status === "clarify" && turn.clarify && <ClarifyCard {...props} />}
       {turn.status === "answered" && <Answer {...props} />}
+      {turn.status === "answered" && <External turn={turn} check={props.check} />}
       {turn.status === "refusal" && turn.notice && (
         <div className="card notice lift" role="status">
           <Panda mood="unsure" size={64} />

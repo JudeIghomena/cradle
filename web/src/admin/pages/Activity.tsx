@@ -118,6 +118,14 @@ export function sentenceOf(row: ActivityRow): Sentence {
       const meta = done !== null && total !== null ? `Stopped at ${fmt(done)} of ${fmt(total)} passages. The current index is unchanged.` : "The current index is unchanged.";
       return { ...base, meta, icon: "refresh-cw", tone: "risk", text: <>Rebuilding the search index failed</> };
     }
+    case "settings.external_check":
+      return { ...base, icon: "globe", tone: "", text: by(<>turned external check {d.to === true || d.to === "on" ? "on" : "off"} for everyone</>) };
+    case "user.external_check": {
+      const to = d.to === "on" || d.to === "off" ? d.to : "same as everyone";
+      return { ...base, icon: "globe", tone: "", text: by(<>set external check to {to} for {target}</>) };
+    }
+    case "external_check.run":
+      return { ...base, icon: "globe", tone: "ink", text: by(<>ran an external check</>) };
     default: {
       const words = row.action.replace(/[._]+/g, " ").trim() || "an action";
       return { ...base, icon: "history", tone: "ink", text: by(<>recorded {words}{label ? <> for {target}</> : null}</>) };

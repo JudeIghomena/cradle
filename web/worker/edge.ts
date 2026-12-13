@@ -125,6 +125,16 @@ export function apiAllowed(scope: Scope, path: string): boolean {
   return ADMIN_HOST_API.some((rule) => rule.test(path));
 }
 
+// An External check runs a model with web search for one answer, which can take most of a minute. Its
+// request gets an explicit 90 second budget (the contract asks for at least 60); every other route keeps no
+// Worker timeout, so the chat stream is never cut short here.
+const EXTERNAL_CHECK = /^\/api\/messages\/[0-9a-f-]{36}\/external-check$/i;
+export const EXTERNAL_CHECK_TIMEOUT_MS = 90_000;
+
+export function proxyTimeoutMs(method: string, path: string): number | null {
+  return method === "POST" && EXTERNAL_CHECK.test(path) ? EXTERNAL_CHECK_TIMEOUT_MS : null;
+}
+
 // The city Cloudflare located the visitor in, percent encoded for the X-Cradle-City header (the API decodes
 // it and keeps at most 80 characters). null when there is no cf object or no city, or on any failure.
 export function cityHeader(request: Request): string | null {

@@ -19,6 +19,7 @@ from sqlalchemy import CursorResult, and_, delete, exists, func, not_, or_, sele
 from sqlalchemy.dialects.postgresql import JSONB, distinct_on, insert
 from sqlalchemy.orm import Session, aliased
 
+from cradle.chat.external import empty_results
 from cradle.chat.quota import counted_question, free_question, midnight_utc
 from cradle.documents.access import searchable
 from cradle.models import Chunk, Conversation, DeletedQuestions, Document, Message, User
@@ -430,6 +431,7 @@ def delete_one(db: Session, user: User, conversation_id: uuid.UUID) -> bool:
         db.commit()  # ends the transaction and its lock
         return False
     _keep_todays_questions(db, user, where)
+    empty_results(db, where)  # External check rows stay for the daily cap, without their web result
     db.execute(delete(Conversation).where(where))  # messages go with it (ON DELETE CASCADE)
     db.commit()
     return True
@@ -440,6 +442,7 @@ def delete_all(db: Session, user: User) -> int:
     lock_user(db, user)
     where = Conversation.user_id == user.id
     _keep_todays_questions(db, user, where)
+    empty_results(db, where)
     deleted = cast(CursorResult[Any], db.execute(delete(Conversation).where(where))).rowcount
     db.commit()
     return int(deleted or 0)

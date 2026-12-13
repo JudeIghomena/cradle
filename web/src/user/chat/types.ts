@@ -77,7 +77,31 @@ export type Turn = {
   cited: number[];
   metrics?: Metrics;
   error?: TurnError;
+  /** The stored assistant message (from the done event, or the saved conversation). */
+  messageId?: string;
+  /** The External check under this answer, when one was asked for. */
+  externalCheck?: CheckState;
 };
+
+/** A source of an External check finding: an https link only, shown as its domain. */
+export type CheckSource = { url: string; title: string; domain: string };
+export type Verdict = "agrees" | "adds" | "differs";
+export type CheckItem = { claim: string; verdict: Verdict; note: string; sources: CheckSource[] };
+
+/** POST /api/messages/{id}/external-check and the saved conversation's external_check (PR 12 contract). */
+export type ExternalCheck = {
+  id: string;
+  message_id: string;
+  status: "done" | "error";
+  items: CheckItem[];
+  metrics: { latency_ms?: number; searches?: number; cost_usd?: number };
+  used: number | null;
+  limit: number | null;
+  created_at: string;
+};
+
+/** checking: waiting for the API. limit: the daily cap was reached. error: no result, the answer is unchanged. */
+export type CheckState = { status: "checking" } | { status: "done"; result: ExternalCheck } | { status: "error" } | { status: "limit" };
 
 /** Reading progress of a document being read (GET /api/documents, null unless uploaded or processing).
  * page_count is null for text and Markdown files, which have no pages. */

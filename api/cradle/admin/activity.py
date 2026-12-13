@@ -25,7 +25,7 @@ Filter = Literal["all", "signins", "people", "limits", "documents", "settings"]
 # The audit actions that exist in this codebase, by filter.
 FILTER_ACTIONS: dict[str, tuple[str, ...]] = {
     "signins": ("admin.signin", "signin.refused"),
-    "people": ("user.suspend", "user.unsuspend"),
+    "people": ("user.suspend", "user.unsuspend", "user.external_check", "external_check.run"),
     "limits": ("user.limit",),
     "documents": (
         "document.shared_upload",
@@ -37,7 +37,7 @@ FILTER_ACTIONS: dict[str, tuple[str, ...]] = {
         "index.rebuild_finish",
         "index.rebuild_failed",
     ),
-    "settings": ("admin.add", "admin.remove", "admin.add_refused"),
+    "settings": ("admin.add", "admin.remove", "admin.add_refused", "settings.external_check"),
 }
 SEARCH_INDEX = "Search index"
 

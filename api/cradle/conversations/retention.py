@@ -14,6 +14,7 @@ from typing import Any, cast
 from sqlalchemy import CursorResult, Engine, delete, exists, select, text
 from sqlalchemy.orm import Session
 
+from cradle.chat.external import empty_results
 from cradle.core.config import get_settings
 from cradle.core.logging import log
 from cradle.models import AuditLog, Conversation, DeletedQuestions, Message
@@ -37,6 +38,9 @@ def delete_expired(db: Session, now: datetime, days: int | None = None) -> int:
             .limit(BATCH)
             .scalar_subquery()
         )
+        empty_results(
+            db, Conversation.id.in_(batch)
+        )  # check rows outlive their message, their result does not
         result = cast(CursorResult[Any], db.execute(delete(Conversation).where(Conversation.id.in_(batch))))
         deleted = int(result.rowcount or 0)
         db.commit()

@@ -43,7 +43,12 @@ class User(Base):
     """One Google account is exactly one kind: a user (app host) or an admin (admin host)."""
 
     __tablename__ = "users"
-    __table_args__ = (CheckConstraint("kind IN ('user', 'admin')", name="users_kind"),)
+    __table_args__ = (
+        CheckConstraint("kind IN ('user', 'admin')", name="users_kind"),
+        CheckConstraint(
+            "external_check IS NULL OR external_check IN ('on', 'off')", name="users_external_check"
+        ),
+    )
 
     id: Mapped[uuid.UUID] = _id()
     google_sub: Mapped[str] = mapped_column(String(255), unique=True, nullable=False)
@@ -59,6 +64,8 @@ class User(Base):
     # Copy of the Google profile photo, saved at sign in (auth/avatars.py); null shows initials.
     avatar_key: Mapped[str | None] = mapped_column(String(100))
     avatar_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # External check for this person, set in netops: "on", "off", or null to follow the app setting.
+    external_check: Mapped[str | None] = mapped_column(String(8))
 
 
 class AdminGrant(Base):
@@ -295,6 +302,44 @@ class IndexState(Base):
     live_model: Mapped[str | None] = mapped_column(String(100))
     building_model: Mapped[str | None] = mapped_column(String(100))
     build_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("index_builds.id", ondelete="SET NULL"))
+
+
+class AppSetting(Base):
+    """A setting changed in netops, one row per key. A missing row means the default (off)."""
+
+    __tablename__ = "app_settings"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"))
+
+
+class ExternalCheck(Base):
+    """One External check of one stored answer, run only on its owner's request. Web text is kept here and
+    nowhere else: never in messages.content or citations, never in a later prompt."""
+
+    __tablename__ = "external_checks"
+    __table_args__ = (
+        CheckConstraint("status IN ('done', 'error')", name="external_checks_status"),
+        Index("external_checks_user", "user_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = _id()
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    # Set null when the message is deleted: the row stays and still counts toward the daily cap, and its
+    # result is never shown again (the conversation load finds checks only by a live message id).
+    message_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("messages.id", ondelete="SET NULL"), unique=True, nullable=True
+    )
+    status: Mapped[str] = mapped_column(String(10), nullable=False)
+    result: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    metrics: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, nullable=False, default=dict, server_default=text("'{}'::jsonb")
+    )
+    created_at: Mapped[datetime] = _created()
 
 
 class EvalRun(Base):

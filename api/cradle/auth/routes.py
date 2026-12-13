@@ -36,6 +36,7 @@ from cradle.auth.sessions import (
     set_session_cookie,
     set_signin_cookie,
 )
+from cradle.chat.external import MeExternalCheck, me_external_check
 from cradle.chat.quota import daily_limit, questions_left
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
@@ -258,6 +259,8 @@ class Me(BaseModel):
     accepted_types: list[str] | None = None
     # Relative URL of the saved Google photo, or null to show initials.
     avatar_url: str | None = None
+    # User accounts only: whether External check is on for this person, and today's use of its cap.
+    external_check: MeExternalCheck | None = None
 
 
 @router.get("/api/me")
@@ -282,6 +285,7 @@ def me(
         upload_max_bytes=settings.upload_max_bytes if user.kind == "user" else None,
         accepted_types=list(ACCEPTED_SUFFIXES) if user.kind == "user" else None,
         avatar_url=avatar_url(user, "/api/admin/avatars" if user.kind == "admin" else "/api/avatars"),
+        external_check=me_external_check(db, user, settings) if user.kind == "user" else None,
     )
 
 

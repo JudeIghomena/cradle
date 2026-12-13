@@ -133,22 +133,29 @@ export function applyEvent(turn: Turn, { event, data }: ChatEvent): Turn {
         error: { kind: "failed", code: str(data.code), title: FAILED_TITLE, message: str(data.message) || FAILED_MESSAGE, retry: true },
       };
     case "done": {
-      const metrics = (data.metrics as Metrics) ?? turn.metrics;
-      if (turn.status !== "running") return { ...turn, metrics };
-      if (data.outcome !== "answered") return { ...turn, metrics, status: "error", error: failed() };
-      // The final grounded answer can be shorter than what streamed (uncited points, links and markup
-      // removed): when the done event carries it, it replaces the streamed text.
-      const text = typeof data.text === "string" && data.text ? data.text : turn.text;
-      const fromDone = arr<{ number?: unknown }>(data.citations)
-        .map((c) => Number(c.number))
-        .filter((n) => turn.passages.some((p) => p.number === n));
-      const cited = citedNumbers(text, turn.passages);
-      for (const n of fromDone) if (!cited.includes(n)) cited.push(n);
-      return { ...turn, text, metrics, status: "answered", cited };
+      // The stored message an External check asks about, when the done event names it.
+      const saved = typeof data.message_id === "string" && data.message_id ? { messageId: data.message_id } : {};
+      return { ...afterDone(turn, data), ...saved };
     }
     default:
       return turn;
   }
+}
+
+/** The turn after a done event. A done event never overwrites a card or error already shown. */
+function afterDone(turn: Turn, data: Record<string, unknown>): Turn {
+  const metrics = (data.metrics as Metrics) ?? turn.metrics;
+  if (turn.status !== "running") return { ...turn, metrics };
+  if (data.outcome !== "answered") return { ...turn, metrics, status: "error", error: failed() };
+  // The final grounded answer can be shorter than what streamed (uncited points, links and markup
+  // removed): when the done event carries it, it replaces the streamed text.
+  const text = typeof data.text === "string" && data.text ? data.text : turn.text;
+  const fromDone = arr<{ number?: unknown }>(data.citations)
+    .map((c) => Number(c.number))
+    .filter((n) => turn.passages.some((p) => p.number === n));
+  const cited = citedNumbers(text, turn.passages);
+  for (const n of fromDone) if (!cited.includes(n)) cited.push(n);
+  return { ...turn, text, metrics, status: "answered", cited };
 }
 
 function suggestion(s: unknown): s is Suggestion {

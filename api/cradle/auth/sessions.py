@@ -84,7 +84,7 @@ def _signin_serializer(settings: Settings) -> URLSafeTimedSerializer:
     return URLSafeTimedSerializer(settings.jwt_secret.get_secret_value(), salt="cradle.signin")
 
 
-def set_signin_cookie(response: Response, data: dict[str, str], settings: Settings) -> None:
+def set_signin_cookie(response: Response, data: dict[str, Any], settings: Settings) -> None:
     value = _signin_serializer(settings).dumps(data)
     response.set_cookie(
         SIGNIN_COOKIE, value, max_age=SIGNIN_MAX_AGE, path="/", secure=True, httponly=True, samesite="lax"

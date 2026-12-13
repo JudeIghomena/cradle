@@ -30,13 +30,16 @@ def decide_sign_in(
     settings: Settings,
     existing: User | None,
     invited: bool,
+    granted: bool = False,
 ) -> Decision:
+    """granted: the email has an active portal admin grant (added in netops by an owner)."""
     if not identity.email_verified:
         return _refuse("Google has not verified this email")
-    on_admin_list = identity.email in settings.admin_emails
+    # Owners live in Railway settings (ADMIN_EMAILS); portal admins are added by an owner after a fresh
+    # Google sign in, and removing one deactivates the grant, which refuses their next sign in here.
+    on_admin_list = identity.email in settings.admin_emails or granted
 
     if scope == "admin":
-        # The admin list lives in Railway settings; nothing inside the app can add to it.
         if not on_admin_list:
             return _refuse("Personal account, not on the admin list")
         if existing is not None and existing.kind != "admin":

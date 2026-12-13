@@ -37,6 +37,13 @@ class GoogleIdentity:
     email: str
     email_verified: bool
     name: str
+    # Seconds since the epoch when the person last entered their password at Google. Present when the
+    # request asked for max_age (the owner step up for adding an admin); null otherwise.
+    auth_time: int | None = None
+    # When Google issued the ID token (seconds since the epoch); required by verify_id_token.
+    issued_at: int | None = None
+    # Profile photo URL; downloaded only through auth/avatars.py, which allowlists Google's photo hosts.
+    picture: str | None = None
 
 
 def new_pkce_pair() -> tuple[str, str]:
@@ -55,7 +62,18 @@ class GoogleClient:
         self._keys_at = 0.0
         self._lock = threading.Lock()
 
-    def authorization_url(self, *, redirect_uri: str, state: str, nonce: str, code_challenge: str) -> str:
+    def authorization_url(
+        self,
+        *,
+        redirect_uri: str,
+        state: str,
+        nonce: str,
+        code_challenge: str,
+        step_up_hint: str | None = None,
+    ) -> str:
+        """step_up_hint: the signed in owner's email. Asks Google for a new sign in on that account
+        (documented select_account prompt, max_age 0, login_hint). The callback checks the result itself:
+        same Google subject, a fresh ID token and a round trip within 5 minutes."""
         params = {
             "client_id": self.client_id,
             "redirect_uri": redirect_uri,
@@ -67,6 +85,8 @@ class GoogleClient:
             "code_challenge_method": "S256",
             "prompt": "select_account",
         }
+        if step_up_hint is not None:
+            params.update(prompt="select_account", max_age="0", login_hint=step_up_hint)
         return f"{AUTH_URL}?{urlencode(params)}"
 
     def exchange_code(self, *, code: str, redirect_uri: str, code_verifier: str) -> str:
@@ -128,11 +148,16 @@ class GoogleClient:
             raise GoogleError(f"id token rejected: {type(exc).__name__}") from exc
         if not hmac.compare_digest(str(claims.get("nonce", "")), nonce):
             raise GoogleError("nonce mismatch")
+        auth_time = claims.get("auth_time")
+        picture = claims.get("picture")
         return GoogleIdentity(
             sub=str(claims["sub"]),
             email=str(claims["email"]).strip().lower(),
             email_verified=claims.get("email_verified") is True,
             name=str(claims.get("name", ""))[:200],
+            auth_time=auth_time if isinstance(auth_time, int) and not isinstance(auth_time, bool) else None,
+            issued_at=int(claims["iat"]) if isinstance(claims["iat"], (int, float)) else None,
+            picture=picture if isinstance(picture, str) and len(picture) <= 2048 else None,
         )
 
 

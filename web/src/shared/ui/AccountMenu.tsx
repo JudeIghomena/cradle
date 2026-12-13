@@ -3,6 +3,7 @@
 import { type RefObject, useEffect, useRef } from "react";
 import { navigate } from "../navigate";
 import type { Me } from "../session";
+import { Avatar } from "./Avatar";
 import { Icon } from "./primitives";
 import "../styles/account.css";
 
@@ -38,7 +39,7 @@ export async function signOut(): Promise<boolean> {
 function Who({ me }: { me: Me }) {
   return (
     <div className="account-head">
-      <span className="avatar">{initials(me)}</span>
+      <Avatar url={me.avatar_url} initials={initials(me)} />
       <div>
         <b>{me.name || me.email}</b>
         <small>{me.email}</small>

@@ -1,0 +1,43 @@
+/* Ported verbatim from design/mockups/netops-users-admins.html <style> (approved 2026-12-13). Do not edit without Jude's approval. */
+/* Scoped with :where(.page-netops-users) on <body>, which adds no specificity; the drawer and dialogs sit outside .console. */
+  /* Person detail: a slide-over sheet, because admins compare it against the table behind it */
+  :where(.page-netops-users) .drawer { position: fixed; top: 12px; right: 12px; bottom: 12px; width: min(420px, 94vw); padding: 22px; display: flex; flex-direction: column; gap: 18px; box-shadow: 0 30px 80px -24px rgba(27, 29, 23, 0.45); overflow-y: auto; z-index: 5; transition: transform 0.45s var(--spring); }
+  body:where(.page-netops-users).drawer-collapsed .drawer { transform: translateX(calc(100% + 24px)); }
+  :where(.page-netops-users) .drawer .top { display: flex; align-items: center; gap: 12px; }
+  :where(.page-netops-users) .drawer .top .avatar { width: 52px; height: 52px; font-size: 16px; }
+  :where(.page-netops-users) .drawer .top .btn { margin-left: auto; }
+  :where(.page-netops-users) .facts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  :where(.page-netops-users) .facts div { padding: 14px; }
+  :where(.page-netops-users) .facts b { display: block; font-family: var(--font-display); font-size: 22px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+  :where(.page-netops-users) .facts span { font-size: 12px; color: var(--muted); }
+  :where(.page-netops-users) .setting label { display: block; font-weight: 600; font-size: 14px; margin-bottom: 8px; }
+  :where(.page-netops-users) .setting .row { display: flex; gap: 8px; align-items: center; }
+  :where(.page-netops-users) .setting .field { width: 110px; }
+  :where(.page-netops-users) .setting p { margin: 8px 0 0; font-size: 12.5px; color: var(--muted); }
+  :where(.page-netops-users) .recent-docs { display: flex; gap: 8px; }
+  :where(.page-netops-users) .recent-docs .thumb { width: 44px; height: 58px; border-radius: 6px; }
+  :where(.page-netops-users) .drawer .actions-row { margin-top: auto; display: flex; gap: 8px; padding-top: 16px; border-top: var(--border); }
+  :where(.page-netops-users) .drawer .actions-row .btn { flex: 1; }
+  :where(.page-netops-users) tr.on { background: var(--olive-50); }
+  :where(.page-netops-users) .row-link { cursor: pointer; }
+  :where(.page-netops-users) .consequences { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; font-size: 14px; color: var(--ink-2); }
+  :where(.page-netops-users) .consequences li { display: flex; gap: 10px; align-items: flex-start; }
+  :where(.page-netops-users) .consequences .lucide { color: var(--muted); margin-top: 2px; }
+  :where(.page-netops-users) .reason { margin-top: 16px; }
+  :where(.page-netops-users) .reason label { display: block; font-weight: 600; font-size: 14px; margin-bottom: 8px; }
+  :where(.page-netops-users) .reason textarea { width: 100%; min-height: 76px; border: var(--border); border-radius: 14px; padding: 10px 14px; resize: vertical; }
+
+  /* Phone: the table becomes a list of rows, like a settings list */
+  @media (max-width: 640px) {
+    :where(.page-netops-users) .table thead { display: none; }
+    :where(.page-netops-users) .table, :where(.page-netops-users) .table tbody, :where(.page-netops-users) .table tr, :where(.page-netops-users) .table td { display: block; }
+    :where(.page-netops-users) .table tr { display: grid; grid-template-columns: 1fr auto; gap: 6px 12px; padding: 14px 16px; border-bottom: var(--border); }
+    :where(.page-netops-users) .table td { padding: 0; border: 0; }
+    :where(.page-netops-users) .table td.hide-m { display: none; }
+    :where(.page-netops-users) .drawer { top: auto; left: 0; right: 0; bottom: 0; width: auto; max-height: 86vh; border-radius: 26px 26px 0 0; padding-top: 30px; }
+    :where(.page-netops-users) .drawer::before { content: ""; position: absolute; top: 10px; left: 50%; width: 38px; height: 5px; margin-left: -19px; border-radius: 3px; background: #CDD0C4; }
+    body:where(.page-netops-users).drawer-collapsed .drawer { transform: translateY(calc(100% + 24px)); }
+    :where(.page-netops-users) .drawer { z-index: 8; }
+    :where(.page-netops-users) .admins .table tr { grid-template-columns: 1fr auto; }
+    :where(.page-netops-users) .admins .table td.act { grid-column: 1 / -1; }
+  }

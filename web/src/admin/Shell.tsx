@@ -1,16 +1,55 @@
 // Signed in netops shell: rail, app bar, page head and phone tab bar. Exact port of the frame of
 // design/mockups/netops.html; the footer opens the approved account card (account-signout.html), which
 // Jude asked for in netops too. Loaded lazily so netops.css never reaches the sign in page.
-import { type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useContext, useEffect, useRef } from "react";
 // Page styles first: the account rules must come after them, as in the mockup.
 import "../shared/styles/netops.css";
+import "./pages/users.css";
+import "./pages/person.css";
 import type { Me } from "../shared/session";
 import { ACCOUNT_CARD_ID, AccountMenu, initials, sessionEnds } from "../shared/ui/AccountMenu";
+import { Avatar } from "../shared/ui/Avatar";
 import { Icon, Panda, ThemeSwitch, useCollapsed } from "../shared/ui/primitives";
+import { inApp, NavContext } from "./nav";
 
-type Props = { me: Me; title: string; overview?: boolean; children?: ReactNode };
+export type Section = "overview" | "users" | null;
 
-export default function Shell({ me, title, overview = false, children }: Props) {
+type Props = {
+  me: Me;
+  title: string;
+  /** The rail and tab bar entry marked as the current page. */
+  active?: Section;
+  /** The line under the page title. */
+  sub?: ReactNode;
+  /** Page actions after the theme switch and its divider (netops.html, netops-person.html). */
+  actions?: ReactNode;
+  /** Above the page head (the person page's way back to Users). */
+  before?: ReactNode;
+  children?: ReactNode;
+};
+
+type Entry = { path: string; icon: string; label: string; section?: Section };
+
+const MONITOR: Entry[] = [
+  { path: "/", icon: "layout-dashboard", label: "Overview", section: "overview" },
+  { path: "/questions", icon: "message-square", label: "Questions" },
+  { path: "/quality", icon: "gauge", label: "Answer quality" },
+];
+const MANAGE: Entry[] = [
+  { path: "/users", icon: "users", label: "Users", section: "users" },
+  { path: "/library", icon: "library", label: "Library" },
+];
+const AUDIT: Entry[] = [{ path: "/activity", icon: "history", label: "Activity log" }];
+const TABS: Entry[] = [
+  { path: "/", icon: "layout-dashboard", label: "Overview", section: "overview" },
+  { path: "/users", icon: "users", label: "Users", section: "users" },
+  { path: "/library", icon: "library", label: "Library" },
+  { path: "/questions", icon: "message-square", label: "Questions" },
+  { path: "/activity", icon: "more-horizontal", label: "More" },
+];
+
+export default function Shell({ me, title, active = null, sub, actions, before, children }: Props) {
+  const push = useContext(NavContext);
   const [collapsed, toggle] = useCollapsed("nav-collapsed", "admin");
   const anchor = useRef<HTMLButtonElement>(null);
   const sheet = useRef<HTMLDialogElement>(null);
@@ -39,39 +78,29 @@ export default function Shell({ me, title, overview = false, children }: Props) 
             </button>
           </div>
           <div className="nav-sections">
-            <div className="nav-section">
-              <div className="nav-label">Monitor</div>
-              <a className={overview ? "on" : undefined} href="/" title="Overview">
-                <Icon name="layout-dashboard" />
-                <span className="hide-rail">Overview</span>
-              </a>
-              <a href="/questions" title="Questions">
-                <Icon name="message-square" />
-                <span className="hide-rail">Questions</span>
-              </a>
-              <a href="/quality" title="Answer quality">
-                <Icon name="gauge" />
-                <span className="hide-rail">Answer quality</span>
-              </a>
-            </div>
-            <div className="nav-section">
-              <div className="nav-label">Manage</div>
-              <a href="/users" title="Users">
-                <Icon name="users" />
-                <span className="hide-rail">Users</span>
-              </a>
-              <a href="/library" title="Library">
-                <Icon name="library" />
-                <span className="hide-rail">Library</span>
-              </a>
-            </div>
-            <div className="nav-section">
-              <div className="nav-label">Audit</div>
-              <a href="/activity" title="Activity log">
-                <Icon name="history" />
-                <span className="hide-rail">Activity log</span>
-              </a>
-            </div>
+            {(
+              [
+                ["Monitor", MONITOR],
+                ["Manage", MANAGE],
+                ["Audit", AUDIT],
+              ] as const
+            ).map(([label, entries]) => (
+              <div className="nav-section" key={label}>
+                <div className="nav-label">{label}</div>
+                {entries.map((e) => (
+                  <a
+                    key={e.path}
+                    className={e.section && e.section === active ? "on" : undefined}
+                    href={e.path}
+                    title={e.label}
+                    onClick={(ev) => inApp(ev, push, e.path)}
+                  >
+                    <Icon name={e.icon} />
+                    <span className="hide-rail">{e.label}</span>
+                  </a>
+                ))}
+              </div>
+            ))}
           </div>
           <button
             className="who me-btn"
@@ -82,7 +111,7 @@ export default function Shell({ me, title, overview = false, children }: Props) 
             title="Account"
             ref={anchor}
           >
-            <span className="avatar">{avatar}</span>
+            <Avatar url={me.avatar_url} initials={avatar} />
             <div className="hide-rail">
               <b>{me.email}</b>
               Session ends {sessionEnds(me)}
@@ -102,44 +131,36 @@ export default function Shell({ me, title, overview = false, children }: Props) 
             <div className="end">
               <ThemeSwitch className="sky-switch sm" />
               <button className="avatar-btn" type="button" aria-label="Account" onClick={() => sheet.current?.showModal()}>
-                <span className="avatar" style={{ width: 30, height: 30, fontSize: 11 }}>
-                  {avatar}
-                </span>
+                <Avatar url={me.avatar_url} initials={avatar} style={{ width: 30, height: 30, fontSize: 11 }} />
               </button>
             </div>
           </div>
+          {before}
           <div className="page-head">
             <div>
               <h1 className="h2 large">{title}</h1>
+              {sub && <p className="small">{sub}</p>}
             </div>
             <div className="actions">
               <ThemeSwitch className="sky-switch" />
+              {actions && (
+                <>
+                  <span className="vr" aria-hidden="true"></span>
+                  {actions}
+                </>
+              )}
             </div>
           </div>
           {children}
         </main>
       </div>
       <nav className="tabbar material" aria-label="Netops">
-        <a href="/" className={overview ? "on" : undefined}>
-          <Icon name="layout-dashboard" size={22} />
-          Overview
-        </a>
-        <a href="/users">
-          <Icon name="users" size={22} />
-          Users
-        </a>
-        <a href="/library">
-          <Icon name="library" size={22} />
-          Library
-        </a>
-        <a href="/questions">
-          <Icon name="message-square" size={22} />
-          Questions
-        </a>
-        <a href="/activity">
-          <Icon name="more-horizontal" size={22} />
-          More
-        </a>
+        {TABS.map((e) => (
+          <a key={e.label} href={e.path} className={e.section && e.section === active ? "on" : undefined} onClick={(ev) => inApp(ev, push, e.path)}>
+            <Icon name={e.icon} size={22} />
+            {e.label}
+          </a>
+        ))}
       </nav>
 
       <AccountMenu me={me} anchor={anchor} sheet={sheet} />

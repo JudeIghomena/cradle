@@ -29,6 +29,12 @@ class Settings(BaseSettings):
 
     # Dedicated admin Google accounts. Changed in Railway, never from the console.
     admin_emails: Annotated[frozenset[str], NoDecode] = frozenset()
+    # Most netops admins: owners (ADMIN_EMAILS) plus admins added in the portal.
+    admins_max: int = Field(default=10, ge=1, le=100)
+    # Admin writes (limits, suspensions, admin changes) per admin per minute.
+    admin_writes_per_minute: int = Field(default=30, ge=1, le=1000)
+    # Profile photo requests per person per minute (a list page shows one per row).
+    avatars_per_minute: int = Field(default=300, ge=1, le=10_000)
     signup_mode: Literal["open", "invite"] = "open"
     daily_question_cap: int = Field(default=50, ge=0, le=10_000)
     # Greetings, help, thanks and clarify cards that do not count toward the cap, per person per UTC day.

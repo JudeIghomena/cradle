@@ -13,11 +13,13 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Identity,
     Index,
     Integer,
     String,
     Text,
     func,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB, TSVECTOR, UUID
 from sqlalchemy.orm import Mapped, mapped_column
@@ -52,6 +54,32 @@ class User(Base):
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # Goes into every session token. Sign out adds 1, which ends every session issued before it.
     session_epoch: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # Copy of the Google profile photo, saved at sign in (auth/avatars.py); null shows initials.
+    avatar_key: Mapped[str | None] = mapped_column(String(100))
+    avatar_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class AdminGrant(Base):
+    """A portal admin added in netops by an owner (owners are ADMIN_EMAILS). Removing one sets removed_at;
+    rows are kept for the audit trail, so the email is unique only among active grants."""
+
+    __tablename__ = "admin_grants"
+    __table_args__ = (
+        CheckConstraint("email = lower(email)", name="admin_grants_email_lower"),
+        Index(
+            "admin_grants_active_email",
+            "email",
+            unique=True,
+            postgresql_where=text("removed_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
+    email: Mapped[str] = mapped_column(String(320), nullable=False)
+    added_by: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
+    created_at: Mapped[datetime] = _created()
+    removed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    removed_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))
 
 
 class Invite(Base):
@@ -192,7 +220,10 @@ class AuditLog(Base):
     """Every admin action and refused sign in. Rows are never updated or deleted."""
 
     __tablename__ = "audit_log"
-    __table_args__ = (Index("audit_log_created", "created_at"),)
+    __table_args__ = (
+        Index("audit_log_created", "created_at"),
+        Index("audit_log_target", "target_type", "target_id", "created_at"),
+    )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     actor_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="RESTRICT"))

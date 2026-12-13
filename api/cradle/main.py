@@ -10,6 +10,10 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from cradle.admin import admins as _admins  # noqa: F401  (each module adds its routes to admin_router)
+from cradle.admin import overview as _overview  # noqa: F401
+from cradle.admin import people as _people  # noqa: F401
+from cradle.admin import questions as _questions  # noqa: F401
 from cradle.admin import router as admin_router
 from cradle.auth.routes import router as auth_router
 from cradle.chat.routes import router as chat_router
@@ -110,6 +114,8 @@ def create_app() -> FastAPI:
     app.state.library_add_throttle = SlidingWindow(get_settings().library_adds_per_hour, 60 * 60)
     app.state.documents_list_throttle = SlidingWindow(get_settings().documents_list_per_minute, 60)
     app.state.reads_throttle = SlidingWindow(get_settings().reads_per_minute, 60)
+    app.state.admin_writes_throttle = SlidingWindow(get_settings().admin_writes_per_minute, 60)
+    app.state.avatars_throttle = SlidingWindow(get_settings().avatars_per_minute, 60)
     app.include_router(auth_router)
     app.include_router(documents_router)
     app.include_router(library_router)

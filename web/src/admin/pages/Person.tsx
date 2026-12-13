@@ -12,7 +12,7 @@ import { inApp, NavContext } from "../nav";
 import Shell from "../Shell";
 import { useLoad } from "../useLoad";
 import { LoadError, OutcomePill, StatusPill, toneAt } from "../ui";
-import { LimitDialog, SuspendDialog, UnsuspendDialog } from "./PersonDialogs";
+import { LimitDialog, limitField, SuspendDialog, UnsuspendDialog } from "./PersonDialogs";
 
 /** "3 times their usual", "20% above their usual", "About their usual". */
 export function usualText(questions: number, usual: number | null): { text: string; tone: "up" | "down" | "flat" } {
@@ -372,7 +372,7 @@ export function Person({ me, id }: { me: Me; id: string }) {
             dialog={limitDialog}
             target={target}
             defaultLimit={person.defaultLimit}
-            initial={person.limit === null ? "" : String(person.limit)}
+            initial={limitField(person)}
             onDone={reload}
           />
           <SuspendDialog dialog={suspendDialog} target={target} onDone={reload} />

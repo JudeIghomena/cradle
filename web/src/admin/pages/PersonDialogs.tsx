@@ -40,7 +40,7 @@ function Reason({ id, value, onChange, placeholder }: { id: string; value: strin
 function useWrite(dialog: RefObject<HTMLDialogElement | null>, onDone: () => void) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const run = async (write: () => Promise<Done>) => {
+  const run = async (write: () => Promise<Done>, saved?: () => void) => {
     if (busy) return;
     setBusy(true);
     setError(null);
@@ -50,10 +50,16 @@ function useWrite(dialog: RefObject<HTMLDialogElement | null>, onDone: () => voi
       setError(result.error);
       return;
     }
+    saved?.();
     dialog.current?.close();
     onDone();
   };
   return { busy, error, run, reset: () => setError(null) };
+}
+
+/** The limit field starts empty for someone on the default, so saving it keeps them on the default. */
+export function limitField(p: { limit: number | null; limitIsDefault: boolean }): string {
+  return p.limitIsDefault || p.limit === null ? "" : String(p.limit);
 }
 
 type LimitProps = {
@@ -97,7 +103,7 @@ export function LimitDialog({ dialog, target, defaultLimit, initial, onDone }: L
             className="btn btn-primary"
             type="button"
             disabled={!ready || write.busy}
-            onClick={() => void write.run(() => setLimit(target.id, limit ?? null, reason.trim()))}
+            onClick={() => void write.run(() => setLimit(target.id, limit ?? null, reason.trim()), () => setReason(""))}
           >
             Save limit
           </button>
@@ -110,6 +116,7 @@ export function LimitDialog({ dialog, target, defaultLimit, initial, onDone }: L
       <input
         className="field"
         id="lim"
+        placeholder={defaultLimit !== null ? String(defaultLimit) : undefined}
         type="number"
         min={0}
         max={LIMIT_MAX}

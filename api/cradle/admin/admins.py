@@ -9,14 +9,13 @@ from datetime import UTC, datetime
 from typing import Literal
 
 from fastapi import Depends, HTTPException, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from cradle import audit
 from cradle.admin import router
 from cradle.admin.common import PersonRef, initials, person_ref, reads_allowed
-from cradle.admin.people import Reason
 from cradle.auth import stepup
 from cradle.auth.admins import admin_count, is_owner
 from cradle.auth.avatars import url_for_viewer
@@ -149,13 +148,23 @@ def start_add_admin(
     return StepUp(url=url)
 
 
-class Removal(Reason):
-    pass
+REMOVAL_REASON = "Removed in netops by an owner."
 
 
-@router.delete("/admins/{email}", status_code=204)
+class Removal(BaseModel):
+    """The email rides in the body, never the path: the Worker refuses any path with % (an encoded @)."""
+
+    email: str = Field(min_length=3, max_length=254)
+    reason: str = Field(default=REMOVAL_REASON, max_length=300)
+
+    @field_validator("reason")
+    @classmethod
+    def _default_when_blank(cls, value: str) -> str:
+        return value.strip() or REMOVAL_REASON
+
+
+@router.post("/admins/remove", status_code=204)
 def remove_admin(
-    email: str,
     body: Removal,
     owner: User = Depends(require_owner),
     _writes: User = Depends(admin_write_allowed),
@@ -163,7 +172,7 @@ def remove_admin(
     settings: Settings = Depends(get_settings),
 ) -> Response:
     """Ends the grant and every session of that admin at once; their next sign in on netops is refused."""
-    email = email.strip().lower()
+    email = body.email.strip().lower()
     if is_owner(email, settings):
         raise HTTPException(409, "Owners are set in Railway and cannot be removed here.")
     grant = db.execute(

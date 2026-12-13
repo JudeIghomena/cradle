@@ -68,7 +68,7 @@ function timeDelta({ value, previous }: Card): Delta {
   return d > 0 ? { text: `${d.toFixed(1)} s slower`, tone: "down" } : { text: `${(-d).toFixed(1)} s faster`, tone: "up" };
 }
 
-function Kpi({ label, icon, value, delta, spark }: { label: string; icon: string; value: string; delta: Delta; spark: number[] }) {
+function Kpi({ label, icon, value, delta, spark }: { label: string; icon: string; value: string; delta: Delta; spark: (number | null)[] }) {
   return (
     <div className="card kpi lift">
       <div className="top">

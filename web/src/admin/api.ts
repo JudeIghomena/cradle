@@ -15,8 +15,8 @@ const num = (v: unknown): number | null => (typeof v === "number" && Number.isFi
 const int = (v: unknown): number => num(v) ?? 0;
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const nums = (v: unknown): number[] => (Array.isArray(v) ? v.map((x) => num(x) ?? 0) : []);
-/** A sparkline series: days without a value (null) are left out, so the line joins the days that have one. */
-const sparkOf = (v: unknown): number[] => (Array.isArray(v) ? v.map(num).filter((x): x is number => x !== null) : []);
+/** A sparkline series, one entry per day; a day without a value stays null and is drawn as a gap. */
+const sparkOf = (v: unknown): (number | null)[] => (Array.isArray(v) ? v.map(num) : []);
 const rows = (v: unknown): Row[] => (Array.isArray(v) ? v.filter(isObj) : []);
 
 /** The stored outcome codes the API may send, folded into the four the pages show. */
@@ -54,9 +54,9 @@ function outcomesOf(v: unknown): Outcomes {
   };
 }
 
-export type Card = { value: number | null; previous: number | null; spark: number[] };
+export type Card = { value: number | null; previous: number | null; spark: (number | null)[] };
 
-function cardOf(v: unknown, spark: number[] = []): Card {
+function cardOf(v: unknown, spark: (number | null)[] = []): Card {
   const c = obj(v);
   return { value: num(c.value), previous: num(c.previous), spark: Array.isArray(c.spark) && c.spark.length ? sparkOf(c.spark) : spark };
 }
@@ -188,7 +188,14 @@ export type UserRow = {
   lastSeenAt: string | null;
 };
 
-export type UserList = { counts: Record<UserFilter, number>; items: UserRow[]; total: number; signupOpen: boolean };
+export type UserList = {
+  counts: Record<UserFilter, number>;
+  items: UserRow[];
+  total: number;
+  signupOpen: boolean;
+  /** The search this page answers ("" for none). */
+  q: string;
+};
 
 function userOf(u: Row): UserRow {
   return {
@@ -212,6 +219,7 @@ export function usersOf(v: unknown): UserList {
     counts: { all: int(c.all), active: int(c.active), at_limit: int(c.at_limit), suspended: int(c.suspended) },
     total: int(r.total),
     signupOpen: r.signup_mode !== "invite",
+    q: "",
     items: rows(r.rows).map(userOf),
   };
 }
@@ -232,8 +240,8 @@ export type PersonDetail = {
   questions14d: number;
   /** Their questions in the 14 days before, or null when there is nothing to compare. */
   usual14d: number | null;
-  questionsSpark: number[];
-  citedSpark: number[];
+  questionsSpark: (number | null)[];
+  citedSpark: (number | null)[];
   week: { questions: number; citedShare: number | null; documents: number; spendUsd: number | null } | null;
   citedShare: number | null;
   appCitedShare: number | null;
@@ -355,7 +363,7 @@ export async function loadUsers(
 ): Promise<UserList> {
   const params = new URLSearchParams({ filter: query.filter, limit: String(query.limit), offset: String(query.offset) });
   if (query.q) params.set("q", query.q);
-  return usersOf(await getJson(`/api/admin/users?${params.toString()}`, signal));
+  return { ...usersOf(await getJson(`/api/admin/users?${params.toString()}`, signal)), q: query.q };
 }
 
 /** null when the person does not exist (404); throws on other failures. */
@@ -409,7 +417,16 @@ export const unsuspendUser = (id: string, reason: string) =>
   send("POST", userPath(id, "/unsuspend"), { reason }, "The suspension could not be lifted. Try again in a moment.");
 
 export const removeAdmin = (email: string, reason: string) =>
-  send("DELETE", `/api/admin/admins/${encodeURIComponent(email)}`, { reason }, "The admin could not be removed. Try again in a moment.");
+  send("POST", "/api/admin/admins/remove", { email, reason }, "The admin could not be removed. Try again in a moment.");
+
+export function isGoogleSignIn(url: string): boolean {
+  try {
+    const u = new URL(url);
+    return u.protocol === "https:" && u.hostname === "accounts.google.com";
+  } catch {
+    return false;
+  }
+}
 
 export type Started = { ok: true; url: string } | { ok: false; error: string };
 
@@ -425,8 +442,8 @@ export async function startAddAdmin(email: string): Promise<Started> {
     });
     if (!response.ok) return { ok: false, error: await errorOf(response, fallback) };
     const url = str(obj(await response.json()).url);
-    // Only ever a web address: never a javascript: or other scheme.
-    return url && /^https:\/\//.test(url) ? { ok: true, url } : { ok: false, error: fallback };
+    // Only ever Google's own sign in page over https, never another host or scheme.
+    return url && isGoogleSignIn(url) ? { ok: true, url } : { ok: false, error: fallback };
   } catch {
     return { ok: false, error: fallback };
   }

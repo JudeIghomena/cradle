@@ -136,6 +136,17 @@ def google_callback(
             return _step_up_failed()  # cancelled at Google, or a stale tab: back to the Users page
         return _back_to_sign_in("try_again")
 
+    # The step up return shares the owner's admin write allowance (keyed by the owner id the signed
+    # cookie carries), counted before the Google code exchange or any lookup.
+    throttles = request.app.state.admin_writes_throttle
+    if (
+        pending.get("purpose") == stepup.PURPOSE
+        and scope == "admin"
+        and not throttles.allow(str(pending.get("owner_id", "")))
+    ):
+        log.warning("admin.add_throttled")
+        return _step_up_failed()
+
     try:
         id_token = google.exchange_code(
             code=code, redirect_uri=_redirect_uri(scope, settings), code_verifier=str(pending["verifier"])

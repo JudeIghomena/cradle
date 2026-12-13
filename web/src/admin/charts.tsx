@@ -260,23 +260,43 @@ export function Hist({ bins, step, marks, label }: HistProps) {
   );
 }
 
-/** Sparkline inside a KPI card. Never stretches less than a 20% swing to full height. */
-export function Spark({ data, tone }: { data: number[]; tone: "up" | "down" | "flat" }) {
-  if (data.length < 2) return <div className={`spark ${tone}`}></div>;
+/** Sparkline inside a KPI card, one point per day. A null day breaks the line, and never stretches less than a
+ * 20% swing to full height. */
+export function Spark({ data, tone }: { data: (number | null)[]; tone: "up" | "down" | "flat" }) {
+  const values = data.filter((v): v is number => v !== null);
+  if (data.length < 2 || values.length < 2) return <div className={`spark ${tone}`}></div>;
   const W = 120;
   const H = 32;
-  const hi = Math.max(...data);
-  const lo = Math.min(...data);
+  const hi = Math.max(...values);
+  const lo = Math.min(...values);
   const mid = (hi + lo) / 2;
   const span = Math.max(hi - lo, Math.abs(hi) * 0.2);
   const max = mid + span / 2;
   const min = mid - span / 2;
-  const pts: Pt[] = data.map((v, i) => [(i / (data.length - 1)) * W, 3 + (1 - (v - min) / (max - min || 1)) * (H - 6)]);
+  // Runs of consecutive days with a value; each is drawn on its own so a gap stays a gap.
+  const runs: Pt[][] = [];
+  let run: Pt[] = [];
+  data.forEach((v, i) => {
+    if (v === null) {
+      if (run.length) runs.push(run);
+      run = [];
+      return;
+    }
+    run.push([(i / (data.length - 1)) * W, 3 + (1 - (v - min) / (max - min || 1)) * (H - 6)]);
+  });
+  if (run.length) runs.push(run);
+  const drawn = runs.filter((r) => r.length > 1);
   return (
     <div className={`spark ${tone}`}>
       <svg viewBox={`0 0 ${W} ${H}`} preserveAspectRatio="none" className="spark-svg" aria-hidden="true">
-        <path d={`${smooth(pts)} L${W},${H} L0,${H} Z`} className="spark-fill" />
-        <path d={smooth(pts)} className="spark-line" />
+        {drawn.map((r) => {
+          const x0 = r[0]![0];
+          const x1 = r[r.length - 1]![0];
+          return <path key={`f${x0}`} d={`${smooth(r)} L${x1},${H} L${x0},${H} Z`} className="spark-fill" />;
+        })}
+        {drawn.map((r) => (
+          <path key={`l${r[0]![0]}`} d={smooth(r)} className="spark-line" />
+        ))}
       </svg>
     </div>
   );

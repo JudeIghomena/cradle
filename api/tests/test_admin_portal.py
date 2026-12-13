@@ -106,7 +106,7 @@ def test_admin_reads_refuse_user_accounts_and_signed_out_requests(client, db, se
         ("POST", "/api/admin/users/{id}/unsuspend"),
         ("GET", "/api/admin/avatars/{id}"),
         ("POST", "/api/admin/admins/start"),
-        ("DELETE", "/api/admin/admins/ops-tunde@cradlenest.app"),
+        ("POST", "/api/admin/admins/remove"),
     ],
 )
 def test_every_admin_route_refuses_a_user_account(client, db, settings, method, path):
@@ -273,6 +273,7 @@ def test_person_page_reports_their_numbers(client, google, db, settings):
     ask(db, sam, citations=[{"document_id": str(doc.id), "page": 1}], cost_usd=0.02)
     ask(db, sam, outcome="refused", cost_usd=0.0)
     ask(db, sam, outcome="flagged", moderation="safety", question="private words")
+    ask(db, sam, outcome="flagged", moderation="declined", question="declined words", cost_usd=0.5)
     client.patch(
         f"/api/admin/users/{sam.id}/limit", json={"limit": 80, "reason": "Review week"}, headers=owner
     )
@@ -281,24 +282,59 @@ def test_person_page_reports_their_numbers(client, google, db, settings):
     assert page["user"]["status"] == "active" and page["user"]["today_limit"] == 80
     assert page["limit"]["value"] == 80 and page["limit"]["custom"] is True
     assert page["limit"]["set_by"]["email"] == ADMIN_EMAIL and page["limit"]["set_at"]
-    # The safety response is left out of the person page entirely.
+    # Safety and declined turns are left out of the person page entirely.
     assert (page["questions_14d"]["value"], page["questions_14d"]["compare"]) == (2, 0)
     assert page["cited_share"]["value"] == 0.5
     assert page["documents"] == {"added": 2, "reading": 1}
     assert page["questions_14d"]["spark"] == [0.0] * 13 + [2.0]
     assert page["cited_share"]["spark"] == [None] * 13 + [0.5]
     assert page["week"] == {"questions": 2, "cited_share": 0.5, "documents": 2, "spend_usd": 0.02}
-    assert page["spend_14d"]["total_usd"] == pytest.approx(0.02)  # safety rows excluded
-    assert page["outcomes"] == {"answered": 1, "not_in_documents": 1, "declined": 0, "failed": 0}
+    assert page["spend_14d"]["total_usd"] == pytest.approx(0.02)  # flagged rows excluded
+    assert page["outcomes"] == {"answered": 1, "not_in_documents": 1, "failed": 0}
     assert len(page["per_day"]) == 14
     assert page["per_day"][-1] == {"date": str(chicago_today()), "questions": 2}
     cited = {d["title"]: d["times_cited"] for d in page["document_list"]}
     assert cited == {"Renal table": 1, "Protocol": 0}
-    assert len(page["recent_questions"]) == 2 and "private words" not in str(page)
+    assert len(page["recent_questions"]) == 2
+    assert "private words" not in str(page) and "declined words" not in str(page)
     answered = next(r for r in page["recent_questions"] if r["outcome"] == "answered")
     assert answered["question"] == "What is the dose?" and answered["sources"] == 1
     assert [a["action"] for a in page["admin_actions"]] == ["user.limit"]
     assert page["admin_actions"][0]["reason"] == "Review week"
+
+
+def test_flagged_turns_leave_no_trace_on_a_named_person(client, google, db, settings):
+    """Safety and declined turns count nowhere a person is named: users rows, last seen, the person page
+    and the app average it is compared with all share one definition (answered, refused or error)."""
+    owner = owner_session(client, google)
+    hidden, _ = account(db, settings, email="hidden@example.com")
+    signed_in = datetime.now(UTC) - timedelta(days=3)
+    hidden.last_login_at = signed_in
+    now = datetime.now(UTC)
+    ask(db, hidden, outcome="flagged", moderation="safety", when=now - timedelta(hours=1), cost_usd=0.3)
+    ask(db, hidden, outcome="flagged", moderation="declined", when=now - timedelta(hours=2), cost_usd=0.3)
+    sam, _ = account(db, settings, email="sam@example.com")
+    ask(db, sam, citations=[{"document_id": "x"}])
+    ask(db, sam, outcome="refused")
+    ask(db, sam, outcome="error")
+
+    rows = {r["email"]: r for r in client.get("/api/admin/users", headers=owner).json()["rows"]}
+    assert rows["hidden@example.com"]["questions_7d"] == 0
+    assert datetime.fromisoformat(rows["hidden@example.com"]["last_seen"]) == signed_in
+    assert rows["sam@example.com"]["questions_7d"] == 3
+
+    page = client.get(f"/api/admin/users/{hidden.id}", headers=owner).json()
+    assert page["questions_14d"]["value"] == 0 and page["questions_14d"]["spark"] == [0.0] * 14
+    assert page["cited_share"]["value"] is None
+    assert page["week"]["questions"] == 0 and page["week"]["spend_usd"] == 0
+    assert page["spend_14d"]["total_usd"] == 0
+    assert page["outcomes"] == {"answered": 0, "not_in_documents": 0, "failed": 0}
+    assert page["recent_questions"] == [] and all(d["questions"] == 0 for d in page["per_day"])
+    # The app average is on the same basis: 1 answered of Sam's 3, not 1 of 5.
+    assert page["cited_share"]["compare"] == pytest.approx(1 / 3, abs=1e-4)
+    theirs = client.get(f"/api/admin/users/{sam.id}", headers=owner).json()
+    assert theirs["questions_14d"]["value"] == 3
+    assert theirs["outcomes"] == {"answered": 1, "not_in_documents": 1, "failed": 1}
 
 
 def test_person_page_is_for_user_accounts_only(client, google, db, settings):
@@ -384,6 +420,19 @@ def test_admin_writes_are_rate_limited(db, google, settings):
         assert codes == [200, 200, 429]
 
 
+def test_the_step_up_return_shares_the_admin_write_allowance(db, google, settings):
+    app = make_app(db, google)
+    with TestClient(app) as client:
+        owner = owner_session(client, google)
+        start = start_step_up(client, owner)
+        owner_id = db.execute(select(User.id).where(User.email == ADMIN_EMAIL)).scalar_one()
+        app.state.admin_writes_throttle = SlidingWindow(1, 60)
+        assert app.state.admin_writes_throttle.allow(str(owner_id))  # the allowance is now spent
+        done = finish_step_up(client, google, start)
+        assert done.headers["location"] == "/users?admin_error=try_again"
+        assert db.execute(select(AdminGrant)).first() is None and not audit_rows(db, "admin.add")
+
+
 # Admins: listing, adding with step up, removing
 
 
@@ -421,6 +470,9 @@ def test_start_refuses_bad_emails(client, google, db, settings, monkeypatch):
     owner = owner_session(client, google)
     account(db, settings, email="ana.reyes@example.com")
     assert start_step_up(client, owner, "not an email").status_code == 422
+    # Nothing the Worker would refuse in a path (an encoded @ or a ;) is a valid admin email.
+    for odd in ("ops%40x@cradlenest.app", "ops%tunde@cradlenest.app", "ops;x@cradlenest.app"):
+        assert start_step_up(client, owner, odd).status_code == 422
     assert start_step_up(client, owner, ADMIN_EMAIL).status_code == 409  # an owner
     assert start_step_up(client, owner, "ANA.reyes@example.com").status_code == 409  # a user account
     add_admin(client, google, owner)
@@ -432,7 +484,7 @@ def test_start_refuses_bad_emails(client, google, db, settings, monkeypatch):
 def test_portal_admins_cannot_add_or_remove_admins(client, google, db):
     tunde = portal_admin_session(client, google, db)
     assert start_step_up(client, tunde, "ops-ife@cradlenest.app").status_code == 403
-    removal = client.request("DELETE", f"/api/admin/admins/{NEW_ADMIN}", json={"reason": "x"}, headers=tunde)
+    removal = client.post("/api/admin/admins/remove", json={"email": NEW_ADMIN}, headers=tunde)
     assert removal.status_code == 403
 
 
@@ -547,8 +599,10 @@ def test_a_portal_admin_signs_in_on_netops_but_not_on_the_user_app(client, googl
 def test_removing_an_admin_ends_their_sessions_and_blocks_sign_in(client, google, db):
     tunde = portal_admin_session(client, google, db)
     owner = owner_session(client, google)
-    removed = client.request(
-        "DELETE", f"/api/admin/admins/{NEW_ADMIN.upper()}", json={"reason": "Left the team"}, headers=owner
+    removed = client.post(
+        "/api/admin/admins/remove",
+        json={"email": NEW_ADMIN.upper(), "reason": "Left the team"},
+        headers=owner,
     )
     assert removed.status_code == 204
     assert client.get("/api/me", headers=tunde).status_code == 401
@@ -575,28 +629,36 @@ def test_every_request_rechecks_the_grant(client, google, db):
 
 def test_owners_cannot_be_removed_and_unknown_admins_are_404(client, google):
     owner = owner_session(client, google)
-    body = {"reason": "x"}
-    assert (
-        client.request("DELETE", f"/api/admin/admins/{ADMIN_EMAIL}", json=body, headers=owner).status_code
-        == 409
-    )
-    assert (
-        client.request("DELETE", "/api/admin/admins/nobody@x.com", json=body, headers=owner).status_code
-        == 404
-    )
-    assert (
-        client.request("DELETE", f"/api/admin/admins/{NEW_ADMIN}", json={}, headers=owner).status_code == 422
-    )
+
+    def remove(body):
+        return client.post("/api/admin/admins/remove", json=body, headers=owner).status_code
+
+    assert remove({"email": ADMIN_EMAIL, "reason": "x"}) == 409
+    assert remove({"email": "nobody@x.com"}) == 404
+    assert remove({"reason": "x"}) == 422  # the email is required
+    assert remove({"email": NEW_ADMIN, "reason": "x" * 301}) == 422
+
+
+def test_removal_never_puts_the_email_in_the_path(client, google, db):
+    """The Worker refuses any path with % (an encoded @), so the email rides in the body."""
+    owner = owner_session(client, google)
+    add_admin(client, google, owner)
+    old = client.request("DELETE", f"/api/admin/admins/{NEW_ADMIN}", json={"reason": "x"}, headers=owner)
+    assert old.status_code in (404, 405)
+    assert db.execute(select(AdminGrant.removed_at)).scalar_one() is None
+    done = client.post("/api/admin/admins/remove", json={"email": NEW_ADMIN}, headers=owner)
+    assert done.status_code == 204 and "%" not in str(done.request.url)
 
 
 def test_an_admin_who_never_signed_in_can_be_removed(client, google, db):
     owner = owner_session(client, google)
     add_admin(client, google, owner)
-    removed = client.request(
-        "DELETE", f"/api/admin/admins/{NEW_ADMIN}", json={"reason": "typo"}, headers=owner
+    removed = client.post(
+        "/api/admin/admins/remove", json={"email": NEW_ADMIN, "reason": "  "}, headers=owner
     )
     assert removed.status_code == 204
-    assert audit_rows(db, "admin.remove")[0].details["user_id"] is None
+    [row] = audit_rows(db, "admin.remove")
+    assert row.details["user_id"] is None and row.reason == "Removed in netops by an owner."
 
 
 # Overview and recent questions

@@ -27,7 +27,7 @@ from cradle.storage import ObjectStore, optional_store
 
 MAX_BYTES = 256 * 1024
 TIMEOUT_SECONDS = 5.0
-PHOTO_HOST = "googleusercontent.com"
+PHOTO_HOSTS = frozenset(f"lh{n}.googleusercontent.com" for n in (3, 4, 5, 6))
 SIZE_SUFFIX = re.compile(r"=s\d+(-c)?$")
 
 
@@ -45,8 +45,9 @@ def allowed_photo_url(url: str) -> str | None:
     host = (parts.hostname or "").lower()
     if parts.scheme != "https" or port not in (None, 443) or parts.username or parts.password:
         return None
-    # Dot anchored: lh3.googleusercontent.com passes; evilgoogleusercontent.com does not.
-    if not host.endswith("." + PHOTO_HOST):
+    # Exact names only: Google serves profile photos from lh3 to lh6; any other googleusercontent.com
+    # name (including user hosted content) is refused.
+    if host not in PHOTO_HOSTS:
         return None
     if parts.netloc.lower() != host:  # no port, userinfo or other decoration in the authority
         return None

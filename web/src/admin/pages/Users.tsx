@@ -24,7 +24,7 @@ import { inApp, NavContext } from "../nav";
 import Shell from "../Shell";
 import { useLoad } from "../useLoad";
 import { FormError, LoadError, Modal, Pager, StatusPill, toneAt } from "../ui";
-import { LimitDialog, SuspendDialog, type Target, UnsuspendDialog } from "./PersonDialogs";
+import { LimitDialog, limitField, SuspendDialog, type Target, UnsuspendDialog } from "./PersonDialogs";
 
 export const PAGE_SIZE = 20;
 const DEBOUNCE_MS = 250;
@@ -66,8 +66,16 @@ function Sheet({ row, open, detail, defaultLimit, onClose, onChanged }: SheetPro
   const limitDialog = useRef<HTMLDialogElement>(null);
   const suspendDialog = useRef<HTMLDialogElement>(null);
   const liftDialog = useRef<HTMLDialogElement>(null);
-  const [field, setField] = useState(row.limit === null ? "" : String(row.limit));
-  const [asked, setAsked] = useState(field);
+  // The person's own limit, from the detail (never today's effective limit): empty while on the default.
+  const custom = detail ? limitField(detail) : "";
+  const [field, setField] = useState(custom);
+  const [asked, setAsked] = useState(custom);
+  const [seen, setSeen] = useState(custom);
+  if (seen !== custom) {
+    setSeen(custom);
+    setField(custom);
+    setAsked(custom);
+  }
   const target: Target = { id: row.id, name: row.name, email: row.email };
   const fallbackDefault = detail?.defaultLimit ?? defaultLimit;
   const week = detail?.week ?? null;
@@ -124,7 +132,16 @@ function Sheet({ row, open, detail, defaultLimit, onClose, onChanged }: SheetPro
         <div className="setting">
           <label htmlFor="cap">Daily question limit</label>
           <div className="row">
-            <input className="field" id="cap" type="number" min={0} max={10000} value={field} onChange={(e) => setField(e.target.value)} />
+            <input
+              className="field"
+              id="cap"
+              type="number"
+              min={0}
+              max={10000}
+              value={field}
+              placeholder={fallbackDefault !== null ? String(fallbackDefault) : undefined}
+              onChange={(e) => setField(e.target.value)}
+            />
             <button
               className="btn btn-secondary btn-sm"
               type="button"
@@ -482,10 +499,19 @@ export function Users({ me }: { me: Me }) {
     setDetailAttempt((n) => n + 1);
   }, []);
 
-  const all = list?.counts.all ?? 0;
+  // The subtitle counts everyone: remembered from an unsearched load, never the search result.
+  const [everyone, setEveryone] = useState<number | null>(null);
+  if (list && list.q === "" && list.counts.all !== everyone) setEveryone(list.counts.all);
+  const all = everyone ?? 0;
+
+  // After a suspend or unsuspend the filtered list can shrink below the page shown: step back to its last page.
+  if (list && query.offset > 0 && query.offset >= list.total) {
+    const last = Math.max(0, Math.floor((list.total - 1) / PAGE_SIZE) * PAGE_SIZE);
+    setQuery((cur) => (cur.offset === query.offset ? { ...cur, offset: last } : cur));
+  }
 
   return (
-    <Shell me={me} title="Users" active="users" sub={list ? list.signupOpen ? `${count(all, "person", "people")}. Anyone with a Google account can sign up.` : `${count(all, "person", "people")}.` : undefined}>
+    <Shell me={me} title="Users" active="users" sub={list && everyone !== null ? list.signupOpen ? `${count(all, "person", "people")}. Anyone with a Google account can sign up.` : `${count(all, "person", "people")}.` : undefined}>
       <div className="toolbar">
         <label className="search">
           <span className="sr-only">Search users</span>

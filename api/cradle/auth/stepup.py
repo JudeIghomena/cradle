@@ -29,7 +29,8 @@ from cradle.models import AdminGrant, User
 PURPOSE = "add_admin"
 FRESH_SECONDS = 300
 CLOCK_SKEW_SECONDS = 30
-EMAIL = re.compile(r"^[a-z0-9._%+'-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$")
+# No % or ; (the Worker refuses either in any path), so an admin email is always safe to carry anywhere.
+EMAIL = re.compile(r"^[a-z0-9._+'-]+@[a-z0-9-]+(\.[a-z0-9-]+)+$")
 # Serialises admin additions, so two at once cannot both pass the ADMINS_MAX count.
 GRANT_LOCK = 0x43_52_41_44  # "CRAD"
 

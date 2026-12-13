@@ -80,6 +80,9 @@ def headers_for(response, host: str) -> dict[str, str]:
         "https://evilgoogleusercontent.com/a/x",  # suffix without the dot
         "https://googleusercontent.com.evil.com/a/x",
         "https://googleusercontent.com/a/x",  # bare domain, no photo host
+        "https://lh7.googleusercontent.com/a/x",  # only lh3 to lh6 serve profile photos
+        "https://doc-0s-docs.googleusercontent.com/a/x",  # user hosted content on the same domain
+        "https://x.lh3.googleusercontent.com/a/x",
         "https://lh3.googleusercontent.com:8443/a/x",  # another port
         "https://user@lh3.googleusercontent.com/a/x",  # userinfo
         "https://169.254.169.254/latest/meta-data",
@@ -98,6 +101,8 @@ def test_only_google_photo_hosts_over_https_are_fetched(url, photos):
 
 def test_the_photo_is_requested_at_96_px():
     assert allowed_photo_url(PICTURE) == "https://lh3.googleusercontent.com/a/ACg8ocK=s96-c"
+    for n in (4, 6):
+        assert allowed_photo_url(f"https://lh{n}.googleusercontent.com/a/p")
     assert allowed_photo_url("https://lh5.googleusercontent.com/a/p=s400") == (
         "https://lh5.googleusercontent.com/a/p=s96-c"
     )

@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from fastapi import Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import and_, func, not_, select, update
+from sqlalchemy import and_, func, select, update
 from sqlalchemy.orm import Session
 
 from cradle import audit
@@ -23,10 +23,9 @@ from cradle.admin.common import (
     chicago_today,
     cost_usd,
     initials,
-    is_question,
-    is_safety,
     outcome_of,
     people_query,
+    person_question,
     person_ref,
     reads_allowed,
     search_filter,
@@ -45,7 +44,7 @@ PERSON_DAYS = 14
 PERSON_QUESTIONS = 10
 PERSON_DOCUMENTS = 50
 PERSON_ACTIONS = 20
-PERSON_OUTCOMES: tuple[Outcome, ...] = tuple(k for k in OUTCOME_KEYS if k != "safety")
+PERSON_OUTCOMES: tuple[Outcome, ...] = ("answered", "not_in_documents", "failed")
 Filter = Literal["all", "active", "at_limit", "suspended"]
 
 
@@ -176,7 +175,7 @@ class Compared(BaseModel):
 
 
 class Week(BaseModel):
-    """The last 7 days (rolling, from now), for the Users page person sheet. Safety responses excluded."""
+    """The last 7 days (rolling, from now), for the Users page person sheet. Flagged turns excluded."""
 
     questions: int
     cited_share: float | None
@@ -227,7 +226,7 @@ class PersonPage(BaseModel):
     documents: Documents
     spend_14d: Spend
     per_day: list[DayCount]
-    outcomes: dict[Outcome, int]  # answered, not_in_documents, declined, failed (never safety)
+    outcomes: dict[Outcome, int]  # answered, not_in_documents, failed (never safety or declined)
     recent_questions: list[QuestionRow]
     document_list: list[PersonDocument]
     admin_actions: list[AdminAction]
@@ -252,14 +251,15 @@ def person(
     today = chicago_today()
     start = chicago_midnight(today - timedelta(days=PERSON_DAYS - 1))
     previous_start = chicago_midnight(today - timedelta(days=2 * PERSON_DAYS - 1))
-    # Safety responses never appear on a named person's page (no rows, no counts), so the hidden rows in
-    # recent questions cannot be matched back to a person.
-    theirs = and_(Conversation.user_id == user_id, not_(is_safety()))
+    # Flagged turns (safety and declined) never appear on a named person's page, in rows, counts or spend,
+    # so the hidden rows in recent questions cannot be matched back to a person (person_question()).
+    theirs = Conversation.user_id == user_id
+    not_flagged = Message.outcome.is_distinct_from("flagged")
 
     days_now = (
         select(chicago_day().label("day"), (Message.outcome == "answered").label("answered"))
         .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(theirs, is_question(), Message.created_at >= start)
+        .where(theirs, person_question(), Message.created_at >= start)
         .subquery()
     )
     daily: dict[date, tuple[int, int]] = {
@@ -280,12 +280,12 @@ def person(
     week_questions, week_answered = db.execute(
         select(func.count(Message.id), func.count(Message.id).filter(Message.outcome == "answered"))
         .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(theirs, is_question(), Message.created_at >= week_start)
+        .where(theirs, person_question(), Message.created_at >= week_start)
     ).one()
     week_spend = db.execute(
         select(func.coalesce(func.sum(cost_usd()), 0))
         .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(theirs, Message.role == "assistant", Message.created_at >= week_start)
+        .where(theirs, Message.role == "assistant", not_flagged, Message.created_at >= week_start)
     ).scalar_one()
     week_documents = db.execute(
         select(func.count(Document.id)).where(
@@ -296,7 +296,7 @@ def person(
     theirs_now = (
         select(outcome_of().label("outcome"))
         .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(theirs, is_question(), Message.created_at >= start)
+        .where(theirs, person_question(), Message.created_at >= start)
         .subquery()
     )
     outcome_counts: dict[str, int] = dict(
@@ -309,17 +309,18 @@ def person(
     previous = db.execute(
         select(func.count(Message.id))
         .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(theirs, is_question(), Message.created_at >= previous_start, Message.created_at < start)
+        .where(theirs, person_question(), Message.created_at >= previous_start, Message.created_at < start)
     ).scalar_one()
     app_answered, app_asked = db.execute(
         select(func.count(Message.id).filter(Message.outcome == "answered"), func.count(Message.id)).where(
-            is_question(), Message.created_at >= start
+            person_question(),
+            Message.created_at >= start,  # the same basis as the person's share
         )
     ).one()
     spend = db.execute(
         select(func.coalesce(func.sum(cost_usd()), 0))
         .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(theirs, Message.role == "assistant", Message.created_at >= start)
+        .where(theirs, Message.role == "assistant", not_flagged, Message.created_at >= start)
     ).scalar_one()
     added, reading = db.execute(
         select(
@@ -396,7 +397,7 @@ def person(
         ),
         per_day=per_day,
         outcomes=outcomes,
-        recent_questions=question_rows(db, theirs, PERSON_QUESTIONS, 0),
+        recent_questions=question_rows(db, and_(theirs, person_question()), PERSON_QUESTIONS, 0),
         document_list=[
             PersonDocument(
                 id=d.id, title=d.title, status=d.status, pages=d.page_count, times_cited=cited.get(d.id, 0)

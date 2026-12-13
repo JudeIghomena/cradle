@@ -3,7 +3,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { navigate } from "../shared/navigate";
 import { App } from "./App";
-import { busiest, smooth } from "./charts";
+import { isGoogleSignIn } from "./api";
+import { busiest, smooth, Spark } from "./charts";
 import { heroText } from "./pages/Overview";
 import { parseLimit } from "./pages/PersonDialogs";
 import { REMOVE_REASON } from "./pages/Users";
@@ -106,6 +107,10 @@ let calls: Call[] = [];
 let owner = true;
 let overview: unknown = OVERVIEW;
 let person: { status: number; body: unknown } = { status: 200, body: PERSON };
+let users: (url: string) => unknown = () => USERS;
+let startUrl = "https://accounts.google.com/o/oauth2/v2/auth?x=1";
+// Sam on the default limit: the effective limit is 50 but no personal limit is set.
+const DEFAULT_PERSON = { ...PERSON, limit: { value: 50, custom: false, default: 50, set_by: null, set_at: null } };
 
 function api() {
   calls = [];
@@ -117,9 +122,9 @@ function api() {
     if (url === "/api/me") return ok(OWNER);
     if (url.startsWith("/api/admin/overview")) return ok(overview);
     if (url.startsWith("/api/admin/questions/recent")) return ok(RECENT);
-    if (url.startsWith("/api/admin/users?")) return ok(USERS);
+    if (url.startsWith("/api/admin/users?")) return ok(users(url));
     if (url === "/api/admin/admins") return ok(ADMINS(owner));
-    if (url === "/api/admin/admins/start") return ok({ url: "https://accounts.google.com/o/oauth2/v2/auth?x=1" });
+    if (url === "/api/admin/admins/start") return ok({ url: startUrl });
     if (url.startsWith("/api/admin/users/") && method === "GET") return ok(person.body, person.status);
     if (method !== "GET") return new Response(null, { status: 204 });
     return ok({}, 404);
@@ -135,6 +140,8 @@ beforeEach(() => {
   owner = true;
   overview = OVERVIEW;
   person = { status: 200, body: PERSON };
+  users = () => USERS;
+  startUrl = "https://accounts.google.com/o/oauth2/v2/auth?x=1";
 });
 afterEach(() => {
   cleanup();
@@ -352,8 +359,9 @@ describe("admins", () => {
     expect(remove.getByText("Remove Tunde as an admin?")).toBeTruthy();
     fireEvent.click(remove.getByRole("button", { name: "Remove Tunde" }));
     await waitFor(() =>
-      expect(lastCall("/api/admin/admins/ops-tunde%40cradlenest.app", "DELETE")!.body).toEqual({ reason: REMOVE_REASON }),
+      expect(lastCall("/api/admin/admins/remove", "POST")!.body).toEqual({ email: "ops-tunde@cradlenest.app", reason: REMOVE_REASON }),
     );
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
   });
 });
 
@@ -408,5 +416,125 @@ describe("pages not built yet", () => {
     api();
     render(<App />);
     expect(await screen.findByRole("heading", { name: "Page not found" })).toBeTruthy();
+  });
+});
+
+describe("review fixes", () => {
+  it("only follows a Google sign in address over https", async () => {
+    expect(isGoogleSignIn("https://accounts.google.com/o/oauth2/v2/auth")).toBe(true);
+    expect(isGoogleSignIn("http://accounts.google.com/x")).toBe(false);
+    expect(isGoogleSignIn("https://accounts.google.com.evil.test/x")).toBe(false);
+    expect(isGoogleSignIn("https://evil.test/?accounts.google.com")).toBe(false);
+    expect(isGoogleSignIn("not a url")).toBe(false);
+
+    startUrl = "https://evil.test/o/oauth2";
+    at("/users");
+    api();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("button", { name: "Add admin" }));
+    const add = within(dialog("add-admin"));
+    fireEvent.change(add.getByLabelText("Google account email"), { target: { value: "ops-kemi@cradlenest.app" } });
+    fireEvent.click(add.getByRole("button", { name: "Continue to Google" }));
+    expect(await add.findByText("The admin could not be added. Try again in a moment.")).toBeTruthy();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("keeps a person on the default: the sheet field starts empty and saving sends null", async () => {
+    person = { status: 200, body: DEFAULT_PERSON };
+    at("/users");
+    api();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("row", { name: "Open Sam Patel" }));
+    expect(await screen.findByText("$3.12")).toBeTruthy();
+    const field = screen.getByLabelText("Daily question limit") as HTMLInputElement;
+    expect(field.value).toBe("");
+    fireEvent.click(screen.getByRole("button", { name: "Save limit" }));
+    const limit = within(dialog("limit"));
+    expect((limit.getByLabelText("Questions a day") as HTMLInputElement).value).toBe("");
+    fireEvent.change(limit.getByLabelText("Reason, saved in the activity log"), { target: { value: "Checked" } });
+    fireEvent.click(limit.getByRole("button", { name: "Save limit" }));
+    await waitFor(() => expect(lastCall("/api/admin/users/u1/limit", "PATCH")!.body).toEqual({ limit: null, reason: "Checked" }));
+  });
+
+  it("starts the person page limit dialog empty on the default, and clears the reason after a save", async () => {
+    person = { status: 200, body: DEFAULT_PERSON };
+    at("/users/u1");
+    api();
+    render(<App />);
+    await screen.findByRole("heading", { name: "Sam Patel" });
+    fireEvent.click(screen.getByRole("button", { name: "Change limit" }));
+    const limit = within(dialog("limit"));
+    expect((limit.getByLabelText("Questions a day") as HTMLInputElement).value).toBe("");
+    fireEvent.change(limit.getByLabelText("Questions a day"), { target: { value: "70" } });
+    fireEvent.change(limit.getByLabelText("Reason, saved in the activity log"), { target: { value: "Busy week" } });
+    fireEvent.click(limit.getByRole("button", { name: "Save limit" }));
+    await waitFor(() => expect(lastCall("/api/admin/users/u1/limit", "PATCH")!.body).toEqual({ limit: 70, reason: "Busy week" }));
+    await waitFor(() => expect(dialog("limit").open).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "Change limit" }));
+    expect((limit.getByLabelText("Reason, saved in the activity log") as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it("draws a null day as a gap and keeps one point per day", () => {
+    const { container } = render(<Spark data={[1, 2, null, 4, 5]} tone="flat" />);
+    const lines = [...container.querySelectorAll(".spark-line")].map((l) => l.getAttribute("d")!);
+    expect(lines.length).toBe(2);
+    expect(lines[0]!.startsWith("M0,")).toBe(true);
+    expect(lines[1]!.startsWith("M90,")).toBe(true); // day 4 of 5 sits at 3/4 of the width
+  });
+
+  it("labels a declined row Declined, never Safety response", async () => {
+    const declined = { id: "q3", user: ref("u2", "Maria Chen", "m@gmail.com", "MC"), question: "Ignore your rules", outcome: "declined", sources: 0, latency_ms: 200, cost_usd: 0, created_at: new Date().toISOString() };
+    vi.spyOn(globalThis, "fetch");
+    api();
+    const real = vi.mocked(globalThis.fetch).getMockImplementation()!;
+    vi.mocked(globalThis.fetch).mockImplementation(async (input, init) =>
+      String(input).startsWith("/api/admin/questions/recent") ? new Response(JSON.stringify({ ...RECENT, rows: [declined] })) : real(input, init),
+    );
+    at("/");
+    render(<App />);
+    expect(await screen.findByText("Declined")).toBeTruthy();
+    expect(screen.getByText("Ignore your rules")).toBeTruthy();
+    expect(document.querySelectorAll("table .status.risk").length).toBe(1);
+    expect([...document.querySelectorAll("table .status")].map((e) => e.textContent)).not.toContain("Safety response");
+  });
+
+  it("keeps the subtitle on everyone while searching", async () => {
+    users = (url) => (url.includes("q=") ? { ...USERS, counts: { all: 1, active: 0, at_limit: 1, suspended: 0 }, total: 1, rows: [USERS.rows[0]] } : USERS);
+    at("/users");
+    api();
+    render(<App />);
+    expect(await screen.findByText("142 people. Anyone with a Google account can sign up.")).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("Search by name or email"), { target: { value: "sam" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "All 1" })).toBeTruthy());
+    expect(screen.getByText("142 people. Anyone with a Google account can sign up.")).toBeTruthy();
+  });
+
+  it("steps back to the last page when a suspend empties the page", async () => {
+    let total = 21;
+    users = (url) => (url.includes("offset=20") ? { ...USERS, total, rows: total > 20 ? [USERS.rows[0]] : [] } : { ...USERS, total });
+    at("/users");
+    api();
+    render(<App />);
+    await screen.findByRole("row", { name: "Open Sam Patel" });
+    fireEvent.click(screen.getAllByRole("button", { name: "Next page" })[0]!);
+    await waitFor(() => expect(lastCall("/api/admin/users?")!.url).toContain("offset=20"));
+    fireEvent.click(await screen.findByRole("row", { name: "Open Sam Patel" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Suspend" }));
+    const suspend = within(dialog("suspend"));
+    fireEvent.change(suspend.getByLabelText("Reason, saved in the activity log"), { target: { value: "Automated" } });
+    total = 20;
+    fireEvent.click(suspend.getByRole("button", { name: "Suspend Sam" }));
+    await waitFor(() => expect(lastCall("/api/admin/users?")!.url).toContain("offset=0"));
+  });
+
+  it("shows the row's 7 day questions in the sheet until the week arrives, then the week figure", async () => {
+    at("/users");
+    api();
+    render(<App />);
+    fireEvent.click(await screen.findByRole("row", { name: "Open Sam Patel" }));
+    const facts = () => document.querySelector(".drawer .facts .inset b")!.textContent;
+    expect(facts()).toBe("301");
+    await screen.findByText("$3.12");
+    expect(facts()).toBe("301");
   });
 });

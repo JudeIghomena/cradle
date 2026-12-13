@@ -57,6 +57,17 @@ def is_question() -> ColumnElement[bool]:
     return question
 
 
+PERSON_COUNTED = ("answered", "refused", "error")
+
+
+def person_question() -> ColumnElement[bool]:
+    """The one definition of a person's questions wherever netops names the person (users rows, person
+    page, last seen): answered, refused or error. Flagged turns (safety and declined) are never counted
+    against a named person, so a hidden row in recent questions cannot be traced back to anyone."""
+    counted: ColumnElement[bool] = and_(Message.role == "assistant", Message.outcome.in_(PERSON_COUNTED))
+    return counted
+
+
 def outcome_of() -> ColumnElement[str]:
     """The netops outcome key of a question row (see the module docstring)."""
     return case(
@@ -160,7 +171,7 @@ def people_query(settings: Settings) -> Select[Any]:
             func.max(Message.created_at).label("last_question_at"),
         )
         .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(counted_question(), Message.created_at >= datetime.now(UTC) - timedelta(days=7))
+        .where(person_question(), Message.created_at >= datetime.now(UTC) - timedelta(days=7))
         .group_by(Conversation.user_id)
         .subquery()
     )
@@ -171,6 +182,7 @@ def people_query(settings: Settings) -> Select[Any]:
         (used_today >= limit, literal("at_limit")),
         else_=literal("active"),
     ).label("status")
+    # Latest sign in or latest counted question (never a flagged turn, which would reveal a hidden row).
     last_seen = func.greatest(User.last_login_at, week.c.last_question_at).label("last_seen")
     return (
         select(

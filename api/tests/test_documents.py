@@ -218,7 +218,7 @@ def test_admin_shares_a_label_that_users_add_and_remove_without_deleting_it(api,
     assert db.execute(select(AuditLog).where(AuditLog.action == "document.shared_upload")).scalar_one()
     # A catalogue entry until Ben adds it.
     assert api.get("/api/documents", headers=ben).json() == []
-    assert [c["id"] for c in api.get("/api/library/catalogue", headers=ben).json()] == [doc_id]
+    assert [c["id"] for c in api.get("/api/library/catalogue", headers=ben).json()["rows"]] == [doc_id]
     assert api.post(f"/api/library/{doc_id}", headers=ben).status_code == 201
     [seen] = api.get("/api/documents", headers=ben).json()
     assert seen["id"] == doc_id and seen["mine"] is False and seen["kind"] == "label"

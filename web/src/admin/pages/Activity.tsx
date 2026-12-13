@@ -82,6 +82,22 @@ export function sentenceOf(row: ActivityRow): Sentence {
     case "document.shared_upload":
     case "document.dailymed_import":
       return { ...base, icon: "library", tone: "", text: by(<>added the shared label {target}</>) };
+    case "document.rename": {
+      const from = strOf(d.from) ?? label;
+      const to = strOf(d.to) ?? "";
+      return { ...base, icon: "file-text", tone: "", text: by(<>renamed the shared label <b>{from}</b> to <b>{to}</b></>) };
+    }
+    case "document.bulk_import": {
+      const count = numOf(d.count) ?? 0;
+      const skipped = numOf(d.skipped) ?? 0;
+      return {
+        ...base,
+        meta: skipped > 0 ? `${fmt(skipped)} skipped` : place,
+        icon: "library",
+        tone: "",
+        text: by(<>started adding {fmt(count)} shared {count === 1 ? "label" : "labels"} from DailyMed</>),
+      };
+    }
     case "document.shared_delete":
       return { ...base, icon: "trash-2", tone: "risk", text: by(<>deleted the shared label {target}</>) };
     case "document.reprocess":

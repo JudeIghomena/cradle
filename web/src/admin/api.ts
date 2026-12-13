@@ -784,6 +784,57 @@ export async function uploadSharedPdf(file: File): Promise<Done> {
   }
 }
 
+/** PATCH a shared label's title. The API trims it and keeps the source line. */
+export const renameDocument = (id: string, title: string) =>
+  send("PATCH", docPath(id), { title }, "The label could not be renamed. Try again in a moment.");
+
+/** Why the API skipped a set ID in a bulk import. */
+export type SkipReason = "invalid" | "duplicate" | "already_shared" | "other";
+export type BulkResult = { ok: true; accepted: string[]; skipped: { setId: string; reason: SkipReason }[] } | { ok: false; error: string };
+
+const skipReasonOf = (v: unknown): SkipReason =>
+  v === "invalid" ? "invalid" : v === "duplicate" ? "duplicate" : v === "already_shared" || v === "already shared" ? "already_shared" : "other";
+
+export function bulkResultOf(v: unknown): { accepted: string[]; skipped: { setId: string; reason: SkipReason }[] } {
+  const r = obj(v);
+  return {
+    accepted: Array.isArray(r.accepted) ? r.accepted.filter((x): x is string => typeof x === "string") : [],
+    skipped: rows(r.skipped).map((x) => ({ setId: str(x.set_id) ?? "", reason: skipReasonOf(x.reason) })),
+  };
+}
+
+/** The lines of the Add several field, trimmed and in lower case, blank lines left out. */
+export const setIdLines = (text: string): string[] =>
+  text
+    .split(/\r?\n/)
+    .map((line) => line.trim().toLowerCase())
+    .filter(Boolean);
+
+export const BULK_MAX = 50;
+
+/** POST /api/admin/documents/dailymed/bulk: up to 50 set IDs, each imported in turn by the server. */
+export async function addDailyMedBulk(setIds: string[]): Promise<BulkResult> {
+  const fallback = "The labels could not be added. Try again in a moment.";
+  try {
+    const response = await fetch("/api/admin/documents/dailymed/bulk", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { ...JSON_HEADERS, "Content-Type": "application/json" },
+      body: JSON.stringify({ set_ids: setIds }),
+    });
+    if (!response.ok) return { ok: false, error: await errorOf(response, fallback) };
+    let body: unknown = null;
+    try {
+      body = await response.json();
+    } catch {
+      body = null;
+    }
+    return { ok: true, ...bulkResultOf(body) };
+  } catch {
+    return { ok: false, error: fallback };
+  }
+}
+
 export const reprocessDocument = (id: string) =>
   send("POST", docPath(id, "/reprocess"), {}, "The label could not be reprocessed. Try again in a moment.");
 

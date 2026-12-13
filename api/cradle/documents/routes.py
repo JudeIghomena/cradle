@@ -12,9 +12,19 @@ import uuid
 from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, HTTPException, Request, Response, UploadFile
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from pydantic import BaseModel
-from sqlalchemy import CursorResult, delete, distinct, exists, func, select
+from sqlalchemy import CursorResult, and_, delete, distinct, exists, func, select
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -25,7 +35,7 @@ from cradle.auth.deps import current_user, require_admin
 from cradle.chat.routes import suggestion_label
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
-from cradle.core.logging import log
+from cradle.core.logging import in_request_context, log
 from cradle.documents.access import addable, catalogue_for, in_library, visible_to
 from cradle.documents.files import CheckedFile, FileRefused, check_file, clean_filename, title_from
 from cradle.ingest.pipeline import Ingestor, get_ingestor
@@ -38,6 +48,7 @@ library_router = APIRouter(prefix="/api/library")
 LIST_LIMIT = 200
 SECTIONS_LIMIT = 200
 CATALOGUE_LIMIT = 50
+CATALOGUE_DEFAULT = 24
 NOT_FOUND = "Document not found."
 TOO_MANY_UPLOADS = "Too many uploads in an hour. Try again later."
 TOO_MANY_ADDS = "Too many documents added in an hour. Try again later."
@@ -288,7 +299,7 @@ def upload_document(
     if kept >= settings.documents_per_user:
         raise HTTPException(409, DOCUMENT_LIMIT.format(limit=settings.documents_per_user))
     doc = _store_document(data, upload, user, "private", db, store)
-    background.add_task(ingestor.run, doc.id)  # runs after the response is sent
+    background.add_task(in_request_context(ingestor.run), doc.id)  # runs after the response is sent
     return _out(doc, user)
 
 
@@ -375,19 +386,39 @@ def delete_document(
 # The catalogue of shared labels and adding one to the caller's library.
 
 
+class CataloguePage(BaseModel):
+    rows: list[CatalogueItem]
+    total: int  # labels matching the search, for "Show more"
+
+
 @library_router.get("/catalogue")
 def catalogue(
-    request: Request, user: User = Depends(current_user), db: Session = Depends(get_db)
-) -> list[CatalogueItem]:
+    request: Request,
+    q: str = Query("", max_length=100),
+    limit: int = Query(CATALOGUE_DEFAULT, ge=1, le=CATALOGUE_LIMIT),
+    offset: int = Query(0, ge=0, le=100_000),
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+) -> CataloguePage:
+    """Shared, ready labels not yet in the caller's library, by title, optionally matching a search."""
     _users_only(user)
     reads_allowed(request, user)
+    where = catalogue_for(user)
+    if q.strip():
+        escaped = q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        where = and_(where, Document.title.ilike(f"%{escaped}%", escape="\\"))
+    total = db.execute(select(func.count(Document.id)).where(where)).scalar_one()
     rows = db.execute(
         select(Document.id, Document.title, Document.page_count)
-        .where(catalogue_for(user))
+        .where(where)
         .order_by(Document.title, Document.id)
-        .limit(CATALOGUE_LIMIT)
+        .limit(limit)
+        .offset(offset)
     ).all()
-    return [CatalogueItem(id=row.id, title=row.title, page_count=row.page_count) for row in rows]
+    return CataloguePage(
+        rows=[CatalogueItem(id=row.id, title=row.title, page_count=row.page_count) for row in rows],
+        total=total,
+    )
 
 
 @library_router.post("/{document_id}", status_code=201)
@@ -450,7 +481,7 @@ def upload_shared_document(
     _upload_allowed(request, admin)
     data = _read_capped(file, settings.upload_max_bytes)
     doc = _store_document(data, _check_upload(data, file.filename, settings), admin, "shared", db, store)
-    background.add_task(ingestor.run, doc.id)  # runs after the response is sent
+    background.add_task(in_request_context(ingestor.run), doc.id)  # runs after the response is sent
     return _out(doc, admin)
 
 

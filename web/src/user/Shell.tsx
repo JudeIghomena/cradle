@@ -14,7 +14,7 @@ import { ACCOUNT_CARD_ID, AccountMenu, initials } from "../shared/ui/AccountMenu
 import { Avatar } from "../shared/ui/Avatar";
 import { Icon, PageSvg, Panda, ThemeSwitch, useBodyClass, useCollapsed } from "../shared/ui/primitives";
 import type { Doc } from "./chat/types";
-import { toneOf } from "./library";
+import { isReading, toneOf } from "./library";
 import { DocumentsChip } from "./pages/NewQuestion";
 import { inApp, isMac, NavContext } from "./nav";
 
@@ -36,7 +36,7 @@ type Props = {
 };
 
 function docNote(doc: Doc): ReactNode {
-  if (doc.status === "uploaded" || doc.status === "processing") {
+  if (isReading(doc)) {
     return (
       <div className="progress">
         <i></i>

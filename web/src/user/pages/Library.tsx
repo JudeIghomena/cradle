@@ -7,6 +7,7 @@ import { Icon, PageSvg, Panda } from "../../shared/ui/primitives";
 import { plural } from "../chat/answer";
 import type { Doc } from "../chat/types";
 import {
+  type Catalogue,
   type CatalogueItem,
   type DocDetail,
   addFromCatalogue,
@@ -23,6 +24,12 @@ import {
   toneOf,
 } from "../library";
 import { NavContext } from "../nav";
+
+/** How long the catalogue search waits after the last key before it asks. */
+const CATALOGUE_DEBOUNCE_MS = 250;
+
+/** The catalogue as shown: the search it answers, and the labels loaded so far. */
+type CatalogueView = Catalogue & { q: string };
 
 type Filter = "all" | "ready" | "reading" | "failed";
 
@@ -127,7 +134,11 @@ export function Library({ docs, docsLoaded, onAskAbout }: Props) {
   const { openAdd, refreshDocs } = useContext(NavContext);
   const [text, setText] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
-  const [catalogue, setCatalogue] = useState<CatalogueItem[] | null>(null);
+  const [catalogue, setCatalogue] = useState<CatalogueView | null>(null);
+  const [catText, setCatText] = useState("");
+  const [catQ, setCatQ] = useState("");
+  const [loadingMore, setLoadingMore] = useState(false);
+  const catRequest = useRef<AbortController | null>(null);
   const [adding, setAdding] = useState<Record<string, boolean>>({});
   const [addError, setAddError] = useState<Record<string, string>>({});
   // The document sheet and the remove dialog.
@@ -139,11 +150,35 @@ export function Library({ docs, docsLoaded, onAskAbout }: Props) {
   const [removeError, setRemoveError] = useState<string | null>(null);
   const detailRequest = useRef<AbortController | null>(null);
 
-  const refreshCatalogue = useCallback(() => {
-    void loadCatalogue().then((rows) => rows && setCatalogue(rows));
+  // One catalogue request at a time: a newer search or page replaces an older one still on its way.
+  const fetchCatalogue = useCallback((q: string, offset: number) => {
+    catRequest.current?.abort();
+    const abort = new AbortController();
+    catRequest.current = abort;
+    void loadCatalogue({ q, offset }, abort.signal).then((page) => {
+      if (abort.signal.aborted) return;
+      setLoadingMore(false);
+      if (!page) return;
+      setCatalogue((cur) => {
+        if (offset === 0 || !cur || cur.q !== q) return { q, rows: page.rows, total: page.total };
+        const seen = new Set(cur.rows.map((r) => r.id));
+        return { q, rows: [...cur.rows, ...page.rows.filter((r) => !seen.has(r.id))], total: page.total };
+      });
+    });
   }, []);
-  useEffect(refreshCatalogue, [refreshCatalogue]);
-  useEffect(() => () => detailRequest.current?.abort(), []);
+  useEffect(() => {
+    const timer = setTimeout(() => setCatQ(catText.trim()), CATALOGUE_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [catText]);
+  useEffect(() => fetchCatalogue(catQ, 0), [catQ, fetchCatalogue]);
+  const refreshCatalogue = () => fetchCatalogue(catQ, 0);
+  useEffect(
+    () => () => {
+      detailRequest.current?.abort();
+      catRequest.current?.abort();
+    },
+    [],
+  );
 
   const counts = useMemo(() => {
     const c: Record<Filter, number> = { all: docs.length, ready: 0, reading: 0, failed: 0 };
@@ -196,8 +231,9 @@ export function Library({ docs, docsLoaded, onAskAbout }: Props) {
     });
     const result = await addFromCatalogue(item.id);
     if (result.ok) {
+      // The added label leaves the catalogue here at once, so the pages already shown stay in place.
+      setCatalogue((cur) => (cur ? { ...cur, rows: cur.rows.filter((r) => r.id !== item.id), total: Math.max(0, cur.total - 1) } : cur));
       await refreshDocs();
-      refreshCatalogue();
     } else {
       setAddError((e) => ({ ...e, [item.id]: result.error }));
     }
@@ -315,44 +351,69 @@ export function Library({ docs, docsLoaded, onAskAbout }: Props) {
         </div>
       )}
 
-      {catalogue && catalogue.length > 0 && (
+      {catalogue && (catalogue.rows.length > 0 || catalogue.q !== "") && (
         <>
           <div className="section-title">
             <h2 className="h3">Public FDA labels</h2>
             <p className="small">From DailyMed. Add one and it is ready in under a minute.</p>
           </div>
-          <div className="samples">
-            {catalogue.map((item, i) => (
-              <div className="card sample" key={item.id}>
-                <span className="thumb">
-                  <PageSvg tone={catalogueTone(i)} />
-                </span>
-                <div>
-                  <b>{item.title}</b>
-                  {addError[item.id] ? (
-                    <small role="alert" style={{ color: "var(--risk)" }}>
-                      {addError[item.id]}
-                    </small>
-                  ) : (
-                    item.page_count !== null && <small>{plural(item.page_count, "page")}</small>
-                  )}
-                </div>
-                <button className="btn btn-secondary btn-sm" type="button" disabled={adding[item.id]} onClick={() => void add(item)}>
-                  {adding[item.id] ? (
-                    <>
-                      <span className="spinner" style={{ width: 14, height: 14 }}></span>
-                      Adding
-                    </>
-                  ) : (
-                    <>
-                      <Icon name="plus" size={14} />
-                      Add
-                    </>
-                  )}
-                </button>
-              </div>
-            ))}
+          <div className="tools">
+            <label className="search">
+              <span className="sr-only">Search FDA labels</span>
+              <Icon name="search" size={16} />
+              <input className="field" type="search" placeholder="Search FDA labels" maxLength={100} value={catText} onChange={(e) => setCatText(e.target.value)} />
+            </label>
           </div>
+          {catalogue.rows.length === 0 && <p className="small">No FDA labels match.</p>}
+          {catalogue.rows.length > 0 && (
+            <div className="samples">
+              {catalogue.rows.map((item, i) => (
+                <div className="card sample" key={item.id}>
+                  <span className="thumb">
+                    <PageSvg tone={catalogueTone(i)} />
+                  </span>
+                  <div>
+                    <b>{item.title}</b>
+                    {addError[item.id] ? (
+                      <small role="alert" style={{ color: "var(--risk)" }}>
+                        {addError[item.id]}
+                      </small>
+                    ) : (
+                      item.page_count !== null && <small>{plural(item.page_count, "page")}</small>
+                    )}
+                  </div>
+                  <button className="btn btn-secondary btn-sm" type="button" disabled={adding[item.id]} onClick={() => void add(item)}>
+                    {adding[item.id] ? (
+                      <>
+                        <span className="spinner" style={{ width: 14, height: 14 }}></span>
+                        Adding
+                      </>
+                    ) : (
+                      <>
+                        <Icon name="plus" size={14} />
+                        Add
+                      </>
+                    )}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          {catalogue.rows.length < catalogue.total && (
+            <div style={{ display: "flex", justifyContent: "center", marginTop: 14 }}>
+              <button
+                className="btn btn-secondary btn-sm"
+                type="button"
+                disabled={loadingMore}
+                onClick={() => {
+                  setLoadingMore(true);
+                  fetchCatalogue(catalogue.q, catalogue.rows.length);
+                }}
+              >
+                Show more
+              </button>
+            </div>
+          )}
         </>
       )}
 

@@ -217,6 +217,28 @@ describe("request size", () => {
     expect(calls).toHaveLength(1);
   });
 
+  it("caps every other body at 64 KB, without calling the API", async () => {
+    const calls = mockApi();
+    const big = { method: "POST", headers: { ...SIGNED_IN, "Content-Length": String(64 * 1024 + 1) }, body: "x" };
+    const response = await call("https://app.test/api/chat", big);
+    expect(response.status).toBe(413);
+    expect(((await response.json()) as { error: string }).error).toBe("This request is too large.");
+    const bulk = { ...big, method: "POST" };
+    expect((await call("https://netops.test/api/admin/documents/dailymed/bulk", bulk)).status).toBe(413);
+    const rename = { ...big, method: "PATCH" };
+    expect((await call("https://netops.test/api/admin/documents/x", rename)).status).toBe(413);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("lets a normal JSON body through and refuses a chunked one with 411", async () => {
+    const calls = mockApi();
+    const ok = { method: "POST", headers: { ...SIGNED_IN, "Content-Length": String(64 * 1024) } };
+    expect((await call("https://app.test/api/chat", ok)).status).toBe(200);
+    const chunked = { method: "POST", headers: { ...SIGNED_IN, "Transfer-Encoding": "chunked" } };
+    expect((await call("https://app.test/api/chat", chunked)).status).toBe(411);
+    expect(calls).toHaveLength(1);
+  });
+
   it("does not ask other API calls to declare a size", async () => {
     mockApi();
     expect((await call("https://app.test/api/auth/signout", { method: "POST" })).status).not.toBe(413);

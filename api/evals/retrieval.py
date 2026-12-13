@@ -21,6 +21,7 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from cradle.core.config import Settings
 from cradle.embeddings.client import passage_text
 from cradle.ingest.chunk import ChunkDraft, chunk_document
 from cradle.ingest.parse import pdf_lines
@@ -40,6 +41,7 @@ MIN_HIT_RATE = 0.92
 MIN_MRR = 0.75
 MIN_OUT_OF_SCOPE_REFUSED = 1.0
 MIN_IN_SCOPE_KEPT = 1.0
+KEYWORD_FLOOR: float = Settings.model_fields["retrieval_keyword_min_similarity"].default
 
 
 class StaleVectors(RuntimeError):
@@ -155,10 +157,17 @@ class Report:
 
 
 def run(db: Session, user: User, floors: Sequence[float] = FLOORS) -> Report:
+    # The shipped keyword floor (tests lower the setting for the fake embedder; the eval uses real vectors).
+    keyword_floor = KEYWORD_FLOOR
     results = []
     for q in questions()["questions"]:
         found = retrieve(
-            db, user, q["question"], vector_for("queries", q["id"], q["question"]), min_similarity=0
+            db,
+            user,
+            q["question"],
+            vector_for("queries", q["id"], q["question"]),
+            min_similarity=0,
+            min_keyword_similarity=keyword_floor,
         )
         rank = next(
             (
@@ -177,13 +186,23 @@ def run(db: Session, user: User, floors: Sequence[float] = FLOORS) -> Report:
     for floor in floors:
         kept = [
             retrieve(
-                db, user, q["question"], vector_for("queries", q["id"], q["question"]), min_similarity=floor
+                db,
+                user,
+                q["question"],
+                vector_for("queries", q["id"], q["question"]),
+                min_similarity=floor,
+                min_keyword_similarity=keyword_floor,
             )
             for q in questions()["questions"]
         ]
         refused = [
             retrieve(
-                db, user, q["question"], vector_for("queries", q["id"], q["question"]), min_similarity=floor
+                db,
+                user,
+                q["question"],
+                vector_for("queries", q["id"], q["question"]),
+                min_similarity=floor,
+                min_keyword_similarity=keyword_floor,
             )
             for q in questions()["out_of_scope"]
         ]
@@ -198,6 +217,7 @@ def render(report: Report, chosen_floor: float) -> str:
     lines = [
         f"hit rate at {HIT_AT}: {report.hit_rate:.3f} (minimum {MIN_HIT_RATE})",
         f"mean reciprocal rank: {report.mrr:.3f} (minimum {MIN_MRR})",
+        f"keyword floor: {KEYWORD_FLOOR}",
         "",
         "floor  in scope kept  out of scope refused",
     ]

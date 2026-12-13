@@ -19,6 +19,7 @@ from sqlalchemy import (
     SmallInteger,
     String,
     Text,
+    false,
     func,
     text,
 )
@@ -95,7 +96,9 @@ class Document(Base):
     __tablename__ = "documents"
     __table_args__ = (
         CheckConstraint("visibility IN ('private', 'shared')", name="documents_visibility"),
-        CheckConstraint("status IN ('uploaded', 'processing', 'ready', 'failed')", name="documents_status"),
+        CheckConstraint(
+            "status IN ('queued', 'uploaded', 'processing', 'ready', 'failed')", name="documents_status"
+        ),
         Index("documents_owner", "owner_id", "created_at"),
         Index(
             "documents_shared_source",
@@ -115,6 +118,7 @@ class Document(Base):
     mime_type: Mapped[str] = mapped_column(String(100), nullable=False)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     page_count: Mapped[int | None] = mapped_column(Integer)
+    # queued (waiting for a bulk DailyMed import, no file yet), uploaded, processing, ready or failed.
     status: Mapped[str] = mapped_column(String(12), nullable=False, default="uploaded")
     error: Mapped[str | None] = mapped_column(Text)
     embed_model: Mapped[str | None] = mapped_column(String(100))
@@ -172,6 +176,11 @@ class Chunk(Base):
     embedding: Mapped[Any] = mapped_column(Vector(EMBED_DIMENSIONS))
     # Filled by a search index rebuild with the new model, then moved into embedding in one transaction.
     embedding_next: Mapped[Any] = mapped_column(Vector(EMBED_DIMENSIONS), nullable=True, deferred=True)
+    # Set at ingest when the text looks like instructions to a model (ingest/injection.py). The text is never
+    # changed: the passage stays searchable and the answer prompt marks it as quoted content.
+    instruction_like: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
     tsv: Mapped[Any] = mapped_column(
         TSVECTOR,
         Computed("to_tsvector('english', coalesce(heading, '') || ' ' || text)", persisted=True),

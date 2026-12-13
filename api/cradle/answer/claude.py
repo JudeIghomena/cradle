@@ -16,6 +16,7 @@ from typing import Any, Protocol
 
 import anthropic
 
+from cradle.answer.ground import SERVER_CLOSING, ground, unsafe
 from cradle.answer.plan import (
     PLAN_DOCUMENTS,
     PLAN_MAX_TOKENS,
@@ -32,6 +33,7 @@ from cradle.answer.prompt import (
     SUMMARY_PROMPT,
     SUMMARY_PROMPT_VERSION,
     SYSTEM_PROMPT,
+    question_block,
     section_label,
     user_turn,
 )
@@ -102,6 +104,7 @@ class AnswerResult:
     stop_reason: str | None
     refused: bool = False
     prompt_version: str = PROMPT_VERSION
+    unsafe: bool = False  # repeats a prompt or names an address no cited passage has (answer/ground.py)
 
     @property
     def grounded(self) -> bool:
@@ -160,7 +163,9 @@ class AnswerStream:
         passages: Sequence[Passage],
         model: str,
         prompt_version: str = PROMPT_VERSION,
+        closing: str | None = SERVER_CLOSING,
     ):
+        self._closing = closing
         self._open = open_stream
         self._request = request
         self._passages = passages
@@ -199,7 +204,7 @@ class AnswerStream:
         return self._pieces
 
     def _stream_pieces(self) -> Generator[str]:
-        sanitizer = StreamSanitizer(len(self._passages))
+        sanitizer = StreamSanitizer(len(self._passages), [p.text for p in self._passages])
         parts: list[str] = []
         try:
             with self._open(self._request) as stream:
@@ -217,13 +222,22 @@ class AnswerStream:
         if tail:
             parts.append(tail)
             yield tail
-        text = "".join(parts).strip()
+        raw = "".join(parts).strip()
         usage = _usage(message)
         if message.stop_reason not in ("end_turn", "stop_sequence"):
             log.warning("answer.stopped", stop_reason=message.stop_reason, model=usage.model)
+        # Only cited sentences and points survive; with none the text stays as written and is a refusal.
+        grounded = ground(raw, self._closing)
+        text = grounded if grounded is not None else raw
+        citations = _citations(grounded, self._passages) if grounded is not None else []
+        cited = [self._passages[c.number - 1].text for c in citations]
+        flagged = unsafe(raw, text, cited)
+        if flagged:
+            log.warning("answer.unsafe_output", model=usage.model)
         self.result = AnswerResult(
             text=text,
-            citations=_citations(text, self._passages),
+            citations=citations,
+            unsafe=flagged,
             usage=usage,
             cost_usd=usage.cost_usd(self._model),
             stop_reason=message.stop_reason,
@@ -299,7 +313,9 @@ class Answerer:
             "betas": [FALLBACK_BETA],
             "fallbacks": "default",
         }
-        return AnswerStream(self._open, request, sections, self.answer_model, SUMMARY_PROMPT_VERSION)
+        return AnswerStream(
+            self._open, request, sections, self.answer_model, SUMMARY_PROMPT_VERSION, closing=None
+        )
 
     def plan_turn(
         self,
@@ -343,7 +359,7 @@ class Answerer:
                 model=self.rewrite_model,
                 max_tokens=TOPIC_MAX_TOKENS,
                 system=TOPIC_PROMPT,
-                messages=[{"role": "user", "content": f"<question>\n{question[:2000]}\n</question>"}],
+                messages=[{"role": "user", "content": question_block(question[:2000])}],
                 output_config={"effort": "low"},
                 betas=[FALLBACK_BETA],
                 fallbacks="default",

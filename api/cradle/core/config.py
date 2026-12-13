@@ -84,6 +84,10 @@ class Settings(BaseSettings):
     # Tuned on the eval set (2026-12-12, voyage-4): real questions bottom out at 0.565, unrelated ones top out
     # at 0.447 (a drug none of the labels cover). 0.50 sits in the gap.
     retrieval_min_similarity: float = Field(default=0.50, ge=0, le=1)
+    # A keyword match must also reach this similarity to count (Janus finding 5): a passage that only shares
+    # words with the question cannot ride along. Eval set (2026-12-13, voyage-4): keyword hits that answer
+    # the question score 0.53 or more at the top of each question, unrelated questions have no keyword hit.
+    retrieval_keyword_min_similarity: float = Field(default=0.30, ge=0, le=1)
     # Answering (Claude). Opus writes answers; Sonnet rewrites follow ups into standalone search queries.
     anthropic_api_key: SecretStr | None = None
     answer_model: str = "claude-opus-5-5"

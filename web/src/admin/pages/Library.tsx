@@ -9,12 +9,17 @@ import {
   type LibraryFilter,
   type LibraryRow,
   type SearchIndex,
+  type SkipReason,
+  BULK_MAX,
   addDailyMed,
+  addDailyMedBulk,
   deleteDocument,
   loadIndex,
   loadLibrary,
   rebuildIndex,
+  renameDocument,
   reprocessDocument,
+  setIdLines,
   setIdOf,
   uploadSharedPdf,
 } from "../api";
@@ -66,19 +71,43 @@ const readIndex = async (_: unknown, signal: AbortSignal): Promise<IndexView> =>
 
 type AddProps = { dialog: RefObject<HTMLDialogElement | null>; onDone: () => void };
 
-/** Add a shared label: a DailyMed set ID, or a label PDF dropped or chosen. A chosen file wins over the set ID. */
+/** A text link inside a dialog. No mockup draws one, so it is plain text in the ink colour, underlined. */
+const LINK_STYLE = { background: "none", border: 0, padding: 0, font: "inherit", fontSize: 13, fontWeight: 600, color: "var(--ink)", textDecoration: "underline", cursor: "pointer" } as const;
+
+const SKIPPED: Record<SkipReason, string> = {
+  invalid: "is not a valid set ID",
+  duplicate: "is listed more than once",
+  already_shared: "is already shared",
+  other: "was not added",
+};
+
+type BulkView = { accepted: number; skipped: { setId: string; reason: SkipReason }[] };
+
+/** "Adding 3 labels. They appear below as each one is read." */
+export const addingSentence = (n: number) => `Adding ${n} ${n === 1 ? "label" : "labels"}. They appear below as each one is read.`;
+
+/**
+ * Add a shared label: a DailyMed set ID, or a label PDF dropped or chosen. A chosen file wins over the set ID.
+ * Add several switches the set ID field to one set ID per line, up to 50, sent in one bulk request.
+ */
 function AddDialog({ dialog, onDone }: AddProps) {
   const [setId, setSetId] = useState("");
   const [file, setFile] = useState<File | null>(null);
+  const [several, setSeveral] = useState(false);
+  const [lines, setLines] = useState("");
+  const [result, setResult] = useState<BulkView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const id = setIdOf(setId);
-  const ready = !!file || !!id;
+  const ready = several ? setIdLines(lines).length > 0 : !!file || !!id;
 
   const reset = () => {
     setSetId("");
     setFile(null);
+    setSeveral(false);
+    setLines("");
+    setResult(null);
     setError(null);
   };
 
@@ -88,8 +117,38 @@ function AddDialog({ dialog, onDone }: AddProps) {
     setFile(f);
   };
 
+  const switchMode = (next: boolean) => {
+    setSeveral(next);
+    setError(null);
+    setResult(null);
+  };
+
+  const submitSeveral = async () => {
+    const ids = setIdLines(lines);
+    if (ids.length === 0 || ids.length > BULK_MAX) {
+      setError("One set ID per line, up to 50.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setResult(null);
+    const done = await addDailyMedBulk(ids);
+    setBusy(false);
+    if (!done.ok) {
+      setError(done.error);
+      return;
+    }
+    setResult({ accepted: done.accepted.length, skipped: done.skipped });
+    setLines("");
+    onDone();
+  };
+
   const submit = async () => {
     if (busy) return;
+    if (several) {
+      await submitSeveral();
+      return;
+    }
     if (!file && !id) {
       setError("Enter a DailyMed set ID, for example 4a0166c7-1234-4abc-8def-0123456789ab, or choose a label PDF.");
       return;
@@ -111,6 +170,8 @@ function AddDialog({ dialog, onDone }: AddProps) {
     choose(e.dataTransfer?.files?.[0]);
   };
 
+  const fieldLabel = { display: "block", fontWeight: 600, fontSize: 14, marginBottom: 6 } as const;
+
   return (
     <Modal
       id="add-shared"
@@ -122,59 +183,168 @@ function AddDialog({ dialog, onDone }: AddProps) {
       foot={
         <>
           <button className="btn btn-ghost" type="button" onClick={() => dialog.current?.close()}>
-            Cancel
+            {result ? "Close" : "Cancel"}
           </button>
-          <button className="btn btn-primary" type="button" disabled={busy || (!ready && setId.trim() === "")} onClick={() => void submit()}>
-            Add label
+          <button
+            className="btn btn-primary"
+            type="button"
+            disabled={busy || (several ? !ready : !ready && setId.trim() === "")}
+            onClick={() => void submit()}
+          >
+            {several ? "Add labels" : "Add label"}
           </button>
         </>
       }
     >
-      <label style={{ display: "block", fontWeight: 600, fontSize: 14, marginBottom: 6 }} htmlFor="setid">
-        DailyMed set ID
-      </label>
-      <input
-        className="field"
-        id="setid"
-        placeholder="For example 4a0166c7-..."
-        maxLength={64}
-        autoComplete="off"
-        spellCheck={false}
-        value={setId}
-        onChange={(e) => setSetId(e.target.value)}
-      />
+      <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", gap: 12 }}>
+        <label style={fieldLabel} htmlFor={several ? "setids" : "setid"}>
+          {several ? "DailyMed set IDs" : "DailyMed set ID"}
+        </label>
+        <button type="button" style={LINK_STYLE} onClick={() => switchMode(!several)}>
+          {several ? "Add one" : "Add several"}
+        </button>
+      </div>
+      {several ? (
+        <div className="reason">
+          <textarea
+            id="setids"
+            placeholder="One set ID per line, up to 50"
+            maxLength={4000}
+            autoComplete="off"
+            spellCheck={false}
+            value={lines}
+            onChange={(e) => setLines(e.target.value)}
+          />
+        </div>
+      ) : (
+        <input
+          className="field"
+          id="setid"
+          placeholder="For example 4a0166c7-..."
+          maxLength={64}
+          autoComplete="off"
+          spellCheck={false}
+          value={setId}
+          onChange={(e) => setSetId(e.target.value)}
+        />
+      )}
       <p className="small" style={{ margin: "8px 0 16px" }}>
         Cradle fetches the latest version of the label and checks it is an FDA label.
       </p>
-      <div
-        className="dropzone"
-        role="button"
-        tabIndex={0}
-        aria-label="Choose a label PDF"
-        style={{ cursor: "pointer" }}
-        onClick={() => picker.current?.click()}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            picker.current?.click();
-          }
-        }}
-        onDragOver={(e) => e.preventDefault()}
-        onDrop={onDrop}
-      >
-        <Icon name="file-text" size={26} />
-        <b>{file ? file.name : "Or drop a label PDF here"}</b>
-        {file ? "This file is added instead of the set ID" : "Up to 20 MB"}
-      </div>
+      {!several && (
+        <>
+          <div
+            className="dropzone"
+            role="button"
+            tabIndex={0}
+            aria-label="Choose a label PDF"
+            style={{ cursor: "pointer" }}
+            onClick={() => picker.current?.click()}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                picker.current?.click();
+              }
+            }}
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={onDrop}
+          >
+            <Icon name="file-text" size={26} />
+            <b>{file ? file.name : "Or drop a label PDF here"}</b>
+            {file ? "This file is added instead of the set ID" : "Up to 20 MB"}
+          </div>
+          <input
+            ref={picker}
+            type="file"
+            accept="application/pdf,.pdf"
+            hidden
+            data-testid="label-file"
+            onChange={(e) => {
+              choose(e.target.files?.[0]);
+              e.target.value = "";
+            }}
+          />
+        </>
+      )}
+      {result && (
+        <div role="status" style={{ fontSize: 13.5 }}>
+          {result.accepted > 0 && <p style={{ margin: 0 }}>{addingSentence(result.accepted)}</p>}
+          {result.skipped.length > 0 && (
+            <ul className="bulk-skipped" style={{ margin: result.accepted > 0 ? "8px 0 0" : 0, paddingLeft: 18, color: "var(--ink-2)" }}>
+              {result.skipped.map((s, i) => (
+                <li key={`${s.setId}-${i}`}>
+                  {`${s.setId || "A blank line"} ${SKIPPED[s.reason]}`}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+      <FormError text={error} />
+    </Modal>
+  );
+}
+
+type RenameProps = { dialog: RefObject<HTMLDialogElement | null>; row: LibraryRow | null; onRenamed: () => void };
+
+export const TITLE_MAX = 200;
+
+/** Rename a shared label: the title field starts with the current title. The source line does not change. */
+function RenameDialog({ dialog, row, onRenamed }: RenameProps) {
+  // Mounted afresh for each ask (see its key), so the field always starts with the current title.
+  const [title, setTitle] = useState(row?.title ?? "");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const next = title.trim();
+
+  const save = async () => {
+    if (!row || busy || !next) return;
+    setBusy(true);
+    setError(null);
+    const done = await renameDocument(row.id, next);
+    setBusy(false);
+    if (!done.ok) {
+      setError(done.error);
+      return;
+    }
+    dialog.current?.close();
+    onRenamed();
+  };
+
+  return (
+    <Modal
+      id="rename-shared"
+      dialog={dialog}
+      icon="file-text"
+      title="Rename shared label"
+      lead={row?.source || undefined}
+      onClose={() => setError(null)}
+      foot={
+        <>
+          <button className="btn btn-ghost" type="button" onClick={() => dialog.current?.close()}>
+            Cancel
+          </button>
+          <button className="btn btn-primary" type="button" disabled={busy || !next || next === row?.title} onClick={() => void save()}>
+            Save
+          </button>
+        </>
+      }
+    >
+      <label style={{ display: "block", fontWeight: 600, fontSize: 14, marginBottom: 6 }} htmlFor="rename-title">
+        Title
+      </label>
       <input
-        ref={picker}
-        type="file"
-        accept="application/pdf,.pdf"
-        hidden
-        data-testid="label-file"
-        onChange={(e) => {
-          choose(e.target.files?.[0]);
-          e.target.value = "";
+        className="field"
+        id="rename-title"
+        maxLength={TITLE_MAX}
+        autoComplete="off"
+        value={title}
+        onChange={(e) => setTitle(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            void save();
+          }
         }}
       />
       <FormError text={error} />
@@ -346,6 +516,9 @@ export function Library({ me }: { me: Me }) {
   const { data: lib, failed } = useLoad<Query, LibraryData>(query, readLibrary);
   const addDialog = useRef<HTMLDialogElement>(null);
   const deleteDialog = useRef<HTMLDialogElement>(null);
+  const renameDialog = useRef<HTMLDialogElement>(null);
+  const [renaming, setRenaming] = useState<LibraryRow | null>(null);
+  const [askedRename, setAskedRename] = useState(0);
   const [deleting, setDeleting] = useState<LibraryRow | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -400,6 +573,13 @@ export function Library({ me }: { me: Me }) {
   useEffect(() => {
     if (asked > 0) deleteDialog.current?.showModal();
   }, [asked]);
+  useEffect(() => {
+    if (askedRename > 0) renameDialog.current?.showModal();
+  }, [askedRename]);
+  const askRename = (row: LibraryRow) => {
+    setRenaming(row);
+    setAskedRename((n) => n + 1);
+  };
   const askDelete = (row: LibraryRow) => {
     setDeleting(row);
     setDeleteError(null);
@@ -409,6 +589,7 @@ export function Library({ me }: { me: Me }) {
   const menuFor = (row: LibraryRow): MenuItem[] =>
     row.shared
       ? [
+          { label: "Rename", icon: "file-text", onSelect: () => askRename(row) },
           { label: "Reprocess", icon: "refresh-cw", onSelect: () => void reprocess(row) },
           { label: "Delete", icon: "trash-2", risk: true, onSelect: () => askDelete(row) },
         ]
@@ -569,6 +750,8 @@ export function Library({ me }: { me: Me }) {
       <IndexPanel onFinished={refresh} />
 
       <AddDialog dialog={addDialog} onDone={refresh} />
+
+      <RenameDialog key={askedRename} dialog={renameDialog} row={renaming} onRenamed={refresh} />
 
       <Modal
         id="delete-shared"

@@ -73,21 +73,36 @@ async def _call(request: Request, call_next: Callable[[Request], Awaitable[Respo
 
 UPLOAD_PATHS = frozenset({"/api/documents", "/api/admin/documents"})
 FORM_ROOM = 1024 * 1024  # multipart boundaries and headers around the file
+# Every other body is a small JSON object: the largest is a bulk import of 50 set ids (about 2.5 KB) or a
+# 2,000 character question. The Worker applies the same cap (web/worker/edge.ts MAX_JSON_BODY_BYTES).
+JSON_MAX_BYTES = 64 * 1024
+BODY_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+TOO_LARGE = "This request is too large."
+NO_LENGTH = "The request did not say how large it is. Try again from the app."
 
 
 def upload_size_refusal(request: Request, settings: Settings) -> tuple[int, str] | None:
-    """Uploads must declare their size, and it must fit, before FastAPI parses the form.
+    """Every body must declare its size, and it must fit, before FastAPI reads it.
 
-    The form is parsed before any route dependency runs, sign in included, so without this an
-    unauthenticated client could make the API spool a huge body to disk.
+    The form of an upload is parsed before any route dependency runs, sign in included, so without this an
+    unauthenticated client could make the API spool a huge body to disk; a JSON body is read into memory
+    whole before validation, so the same applies to it with a much smaller cap.
     """
-    if request.method != "POST" or request.url.path not in UPLOAD_PATHS:
+    if request.method not in BODY_METHODS:
         return None
     declared = request.headers.get("content-length", "")
-    if not declared.isdigit():
-        return 411, "The upload did not say how large it is. Try again from the app."
-    if int(declared) > settings.upload_max_bytes + FORM_ROOM:
-        return 413, f"The file is larger than {settings.upload_max_bytes // (1024 * 1024)} MB."
+    if request.method == "POST" and request.url.path in UPLOAD_PATHS:
+        if not declared.isdigit():
+            return 411, "The upload did not say how large it is. Try again from the app."
+        if int(declared) > settings.upload_max_bytes + FORM_ROOM:
+            return 413, f"The file is larger than {settings.upload_max_bytes // (1024 * 1024)} MB."
+        return None
+    if "chunked" in request.headers.get("transfer-encoding", "").lower():
+        return 411, NO_LENGTH
+    if declared.isdigit() and int(declared) > JSON_MAX_BYTES:
+        return 413, TOO_LARGE
+    if declared and not declared.isdigit():
+        return 411, NO_LENGTH
     return None
 
 
@@ -135,6 +150,7 @@ def create_app() -> FastAPI:
     app.state.reads_throttle = SlidingWindow(get_settings().reads_per_minute, 60)
     app.state.admin_writes_throttle = SlidingWindow(get_settings().admin_writes_per_minute, 60)
     app.state.avatars_throttle = SlidingWindow(get_settings().avatars_per_minute, 60)
+    app.state.bulk_import_throttle = SlidingWindow(1, 10 * 60)  # one bulk DailyMed import per admin
     app.include_router(auth_router)
     app.include_router(documents_router)
     app.include_router(library_router)
@@ -179,6 +195,9 @@ def create_app() -> FastAPI:
         for name, value in SECURITY_HEADERS.items():
             response.headers.setdefault(name, value)
         response.headers[REQUEST_ID_HEADER] = request_id
+        # The route, its streamed body and its background tasks run with their own copy of the context
+        # (bound above), so clearing here ends the request's log context without touching theirs.
+        structlog.contextvars.clear_contextvars()
         return response
 
     @app.exception_handler(StarletteHTTPException)

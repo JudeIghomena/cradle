@@ -11,7 +11,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select, update
@@ -40,7 +40,7 @@ from cradle.chat.quota import daily_limit, questions_left
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
 from cradle.core.edge import Scope, host_for_scope, public_host, public_scheme, scope_for_host
-from cradle.core.logging import log
+from cradle.core.logging import in_request_context, log
 from cradle.documents.files import ACCEPTED_SUFFIXES
 from cradle.models import Invite, User
 from cradle.storage import ObjectStore
@@ -113,9 +113,9 @@ def _find_account(db: Session, identity: GoogleIdentity) -> tuple[User | None, b
 def google_callback(
     request: Request,
     background: BackgroundTasks,
-    code: str | None = None,
-    state: str | None = None,
-    error: str | None = None,
+    code: str | None = Query(None, max_length=2048),
+    state: str | None = Query(None, max_length=1024),
+    error: str | None = Query(None, max_length=200),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     google: GoogleClient = Depends(get_google),
@@ -211,7 +211,7 @@ def google_callback(
     db.commit()
     log.info("signin.ok", scope=scope, user_id=str(user.id), new_account=existing is None)
     # After the commit and after the response: a slow or refused photo never delays or fails a sign in.
-    background.add_task(avatars.run, user.id, identity.picture)
+    background.add_task(in_request_context(avatars.run), user.id, identity.picture)
 
     token, max_age = issue_session(user.id, scope, user.session_epoch, settings)
     response = RedirectResponse("/", status_code=302)

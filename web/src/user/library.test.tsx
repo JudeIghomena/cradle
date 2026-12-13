@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { Doc } from "./chat/types";
-import { addedLabel, timeLeft } from "./library";
+import { addedLabel, isReading, timeLeft } from "./library";
 
 const ME = { id: "1", name: "Ada Obi", email: "ada@example.com", kind: "user", session_expires_at: "2026-12-12T15:42:00Z", questions_left_today: 18, daily_question_limit: 50 };
 const TODAY = new Date().toISOString();
@@ -68,7 +68,14 @@ function serve(start: Doc[], route: Route = () => undefined) {
     if (url.pathname === "/api/me") return Promise.resolve(json(ME));
     if (url.pathname === "/api/documents" && call.method === "GET") return Promise.resolve(json(state.docs));
     if (url.pathname === "/api/conversations") return Promise.resolve(json({ items: [], next_cursor: null, total_30_days: 0 }));
-    if (url.pathname === "/api/library/catalogue") return Promise.resolve(json(state.catalogue));
+    if (url.pathname === "/api/library/catalogue") {
+      // As the API: title match on q, ordered by title, paged by limit and offset, with the total that match.
+      const q = (url.searchParams.get("q") ?? "").toLowerCase();
+      const limit = Number(url.searchParams.get("limit") ?? 24);
+      const offset = Number(url.searchParams.get("offset") ?? 0);
+      const match = state.catalogue.filter((c) => c.title.toLowerCase().includes(q)).sort((a, b) => a.title.localeCompare(b.title));
+      return Promise.resolve(json({ rows: match.slice(offset, offset + limit), total: match.length }));
+    }
     const one = /^\/api\/documents\/(.+)$/.exec(url.pathname);
     if (one && call.method === "GET") {
       const found = state.docs.find((d) => d.id === one[1]);
@@ -186,6 +193,24 @@ describe("library page", () => {
     expect(within(failed).getByText("Could not read")).toBeTruthy();
     expect(within(failed).getByText("No text found. Export a text PDF and add it again.")).toBeTruthy();
     expect(within(failed).getByText("Added today")).toBeTruthy();
+  });
+
+  it("treats a label queued in a bulk import as being read: card, filter count, sidebar bar and polling", async () => {
+    const QUEUED = doc("q1", "DailyMed set 4a0166c7", { status: "queued", page_count: null, section_count: null, times_cited: 0, progress: null });
+    const server = serve([QUEUED, NOTES]);
+    render(<App />);
+    expect(isReading(QUEUED)).toBe(true);
+    await waitFor(() => expect(cards()).toHaveLength(2));
+    const card = cards().find((c) => c.textContent?.includes("DailyMed set 4a0166c7"))!;
+    expect(within(card).getByText("Reading")).toBeTruthy();
+    expect(card.classList.contains("failed")).toBe(false);
+    expect(screen.getByRole("button", { name: "Reading 1" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Needs attention 0" })).toBeTruthy();
+    const side = within(document.querySelector(".side .docs")!).getByText("DailyMed set 4a0166c7").closest("li")!;
+    expect(side.querySelector(".progress")).not.toBeNull();
+    // A queued label keeps the list polling until it is read.
+    const before = server.count("/api/documents");
+    await waitFor(() => expect(server.count("/api/documents")).toBeGreaterThan(before), { timeout: 3500 });
   });
 
   it("shows the first visit card when the library is empty", async () => {
@@ -453,6 +478,67 @@ describe("public FDA labels", () => {
     fireEvent.click(within(sample).getByRole("button", { name: "Add" }));
     expect(await within(sample).findByText("You can add up to 50 public labels.")).toBeTruthy();
     expect(within(sample).getByRole("button", { name: "Add" })).toBeTruthy();
+  });
+});
+
+describe("public FDA labels search (PR 11)", () => {
+  const label = (n: number) => ({ id: `c${String(n).padStart(2, "0")}`, title: `Label ${String(n).padStart(2, "0")}`, page_count: n });
+  const catalogueCalls = (calls: Call[]) => calls.filter((c) => c.url.startsWith("/api/library/catalogue")).map((c) => Object.fromEntries(new URL(c.url, "http://cradle.test").searchParams));
+
+  it("searches by title with q, and says when nothing matches", async () => {
+    const server = serve([NOTES]);
+    server.state.catalogue = [JANUVIA, { id: "s2", title: "Glucophage (metformin)", page_count: 38 }];
+    render(<App />);
+    await screen.findByText("Januvia (sitagliptin)");
+    expect(catalogueCalls(server.calls)[0]).toEqual({ limit: "24", offset: "0" });
+    const box = screen.getByPlaceholderText("Search FDA labels") as HTMLInputElement;
+    expect(box.maxLength).toBe(100);
+    fireEvent.change(box, { target: { value: " gluco " } });
+    await waitFor(() => expect(catalogueCalls(server.calls).some((p) => p.q === "gluco")).toBe(true));
+    await waitFor(() => expect(screen.queryByText("Januvia (sitagliptin)")).toBeNull());
+    expect(within(document.querySelector(".samples")!).getByText("Glucophage (metformin)")).toBeTruthy();
+
+    fireEvent.change(box, { target: { value: "zzz" } });
+    expect(await screen.findByText("No FDA labels match.")).toBeTruthy();
+    expect(document.querySelector(".samples")).toBeNull();
+    // The section and its field stay while searching, so the search can be changed back.
+    expect(screen.getByRole("heading", { name: "Public FDA labels" })).toBeTruthy();
+    fireEvent.change(screen.getByPlaceholderText("Search FDA labels"), { target: { value: "" } });
+    expect(await screen.findByText("Januvia (sitagliptin)")).toBeTruthy();
+    expect(screen.queryByText("No FDA labels match.")).toBeNull();
+  });
+
+  it("shows more with the next offset while more remain, then hides the button", async () => {
+    const server = serve([NOTES]);
+    server.state.catalogue = Array.from({ length: 30 }, (_, i) => label(i + 1));
+    render(<App />);
+    await screen.findByText("Label 01");
+    expect(document.querySelectorAll(".samples .sample")).toHaveLength(24);
+    fireEvent.click(screen.getByRole("button", { name: "Show more" }));
+    await waitFor(() => expect(document.querySelectorAll(".samples .sample")).toHaveLength(30));
+    expect(catalogueCalls(server.calls).at(-1)).toEqual({ limit: "24", offset: "24" });
+    expect(screen.getByText("Label 30")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
+  });
+
+  it("keeps the section hidden when the catalogue is empty and there is no search", async () => {
+    const server = serve([NOTES]);
+    server.state.catalogue = [];
+    render(<App />);
+    await waitFor(() => expect(cards()).toHaveLength(1));
+    await waitFor(() => expect(server.count("/api/library/catalogue")).toBeGreaterThan(0));
+    await act(async () => undefined);
+    expect(screen.queryByRole("heading", { name: "Public FDA labels" })).toBeNull();
+    expect(screen.queryByPlaceholderText("Search FDA labels")).toBeNull();
+    expect(screen.queryByText("No FDA labels match.")).toBeNull();
+  });
+
+  it("renders catalogue titles as text", async () => {
+    const server = serve([NOTES]);
+    server.state.catalogue = [{ id: "x1", title: "<img src=x onerror=alert(1)>", page_count: 1 }];
+    render(<App />);
+    expect(await screen.findByText("<img src=x onerror=alert(1)>")).toBeTruthy();
+    expect(document.querySelector("img[src='x']")).toBeNull();
   });
 });
 

@@ -30,7 +30,7 @@ from cradle.admin.common import PersonRef, person_ref, reads_allowed
 from cradle.auth.deps import admin_write_allowed, require_admin
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db, get_engine, session_factory
-from cradle.core.logging import log
+from cradle.core.logging import in_request_context, log
 from cradle.embeddings import live
 from cradle.embeddings.client import Embedder, EmbeddingError, get_embedder, passage_text
 from cradle.models import EMBED_DIMENSIONS, Chunk, Document, IndexBuild, User
@@ -398,5 +398,5 @@ def rebuild_index(
         details={"model": model, "from": state.live_model, "passages": int(passages)},
     )
     db.commit()
-    background.add_task(rebuilder.run, build.id)  # runs after the response is sent
+    background.add_task(in_request_context(rebuilder.run), build.id)  # runs after the response is sent
     return index_info(db, settings, model)

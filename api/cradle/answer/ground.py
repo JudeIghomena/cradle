@@ -271,7 +271,9 @@ def _stem(word: str) -> str:
 
 
 def _known(stem: str, known: set[str]) -> bool:
-    return stem in known or (len(stem) >= 3 and any(k.startswith(stem) or stem.startswith(k) for k in known))
+    return stem in known or (
+        len(stem) >= 3 and any(len(k) >= 3 and (k.startswith(stem) or stem.startswith(k)) for k in known)
+    )
 
 
 def title_backed(title: str, backing: str) -> bool:

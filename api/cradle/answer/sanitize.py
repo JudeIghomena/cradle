@@ -224,40 +224,44 @@ _KEPT_CITATION = re.compile(r"\[\d+\]")
 
 
 def _residue(run: str, after: str) -> bool:
-    """A separator run no normal sentence has: a space before a comma, two separators back to back with a
-    comma among them, or a separator right before the end of the sentence."""
+    """A separator run no normal sentence has: a space before a comma, two commas back to back, or a separator
+    right before the end of the sentence. "and, if needed," is a normal sentence and stays."""
     if "," not in run and not re.match(r"[ \t]*[.;:!?]?[ \t]*$", after):
         return False
     return bool(
-        re.search(r"[ \t],", run)
-        or re.search(r",[ \t]*,|\b(?:or|and)[ \t]*,", run, re.IGNORECASE)
-        or re.match(r"[ \t]*[.;:!?]?[ \t]*$", after)
+        re.search(r"[ \t],", run) or re.search(r",[ \t]*,", run) or re.match(r"[ \t]*[.;:!?]?[ \t]*$", after)
     )
 
 
 def _tidy_sentence(sentence: str) -> str | None:
-    """The sentence without citation residue, or None when it only talked about removed citations."""
-    for m in _SEPARATORS.finditer(sentence):
-        if not _residue(m.group(), sentence[m.end() :]):
-            continue
+    """The sentence without citation residue, or None when it only talked about removed citations.
+    A loop, not recursion: a model told to repeat a removed citation many times must not crash the answer."""
+    while True:
+        for m in _SEPARATORS.finditer(sentence):
+            if _residue(m.group(), sentence[m.end() :]):
+                break
+        else:
+            return sentence
         kept = list(_KEPT_CITATION.finditer(sentence))
         if not kept:
             return None
-        end = re.search(r"[.!?]?$", sentence.rstrip())
-        stop = end.group() if end else ""
         if m.start() >= kept[-1].end():
             # The residue follows the last real citation: the sentence ends there.
+            end = re.search(r"[.!?]?$", sentence.rstrip())
+            stop = end.group() if end else ""
             return sentence[: kept[-1].end()].rstrip(" ,;:") + (stop or ".")
         cut = sentence[: m.start()] + " " + sentence[m.end() :]
-        return _tidy_sentence(re.sub(r"[ \t]{2,}", " ", cut).strip())
-    return sentence
+        sentence = re.sub(r"[ \t]{2,}", " ", cut).strip()
 
 
 def drop_citation_residue(text: str) -> str:
     """text without what removed citations leave behind: a sentence that only listed them is dropped, and
     in a sentence that still cites a passage the dangling list is cut out."""
-    lines = []
-    for line in text.split("\n"):
+    title, sep, rest = text.partition("\n")
+    if not sep:
+        return text
+    lines = [title]  # The title line was checked by title_backed() and carries no citation: kept as is.
+    for line in rest.split("\n"):
         point = line.startswith("- ")
         body = line[2:] if point else line
         kept = [t for t in (_tidy_sentence(s) for s in _SENTENCE.split(body)) if t]

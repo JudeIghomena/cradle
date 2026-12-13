@@ -71,3 +71,6 @@
 
 /* The Evaluation runs heading text uses the full width of its panel instead of wrapping at its own width. */
 :where(.page-netops-quality) .runs-head { flex: 1 1 auto; min-width: 0; }
+
+/* Score headers sit over their right-aligned numbers: .table th (left) outranked .right, which the markup sets. */
+:where(.page-netops-quality) .table th.right { text-align: right; }

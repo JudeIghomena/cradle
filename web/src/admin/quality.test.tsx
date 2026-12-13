@@ -280,6 +280,18 @@ describe("answer quality", () => {
     expect(runButton().classList.contains("run-eval")).toBe(true);
   });
 
+  it("aligns the score headers right, over their numbers", async () => {
+    // Live check on staging: Faithful, Relevant, Citations and Refusals headers sat left of right-aligned scores.
+    const css = readFileSync(resolve(__dirname, "pages/quality.css"), "utf8");
+    expect(css).toMatch(/\.table th\.right\s*\{\s*text-align:\s*right/);
+    api();
+    render(<App />);
+    await screen.findByText("Dec 11, 09:00");
+    for (const name of ["Faithful", "Relevant", "Citations correct", "Refusals correct"]) {
+      expect(screen.getByRole("columnheader", { name }).classList.contains("right")).toBe(true);
+    }
+  });
+
   it("lets the Evaluation runs heading text span the width of its panel", async () => {
     const css = readFileSync(resolve(__dirname, "pages/quality.css"), "utf8");
     expect(css).toMatch(/\.runs-head\s*\{[^}]*flex:\s*1 1 auto/);

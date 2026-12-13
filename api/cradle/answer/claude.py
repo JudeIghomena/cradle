@@ -37,7 +37,13 @@ from cradle.answer.prompt import (
     section_label,
     user_turn,
 )
-from cradle.answer.sanitize import StreamSanitizer, cited_numbers, sanitize, strip_addresses
+from cradle.answer.sanitize import (
+    StreamSanitizer,
+    cited_numbers,
+    drop_citation_residue,
+    sanitize,
+    strip_addresses,
+)
 from cradle.core.config import get_settings
 from cradle.core.logging import log
 from cradle.retrieval.search import Passage, Retrieval
@@ -167,7 +173,6 @@ class AnswerStream:
         question: str = "",
     ):
         self._closing = closing
-        self._question = question
         self._open = open_stream
         self._request = request
         self._passages = passages
@@ -232,11 +237,15 @@ class AnswerStream:
             log.warning("answer.stopped", stop_reason=message.stop_reason, model=usage.model)
         # Only cited sentences and points survive; with none the text stays as written and is a refusal.
         backing = [f"{p.document_title}\n{p.heading or ''}\n{p.text}" for p in self._passages]
-        grounded = ground(raw, self._closing, backing, self._question)
+        grounded = ground(raw, self._closing, backing)
         if grounded is not None:
             # An address only an uncited passage has is removed, not shown and not a reason to refuse.
             cited = [texts[n - 1] for n in cited_numbers(grounded) if 1 <= n <= len(texts)]
             grounded = strip_addresses(grounded, cited)
+            # A list of removed citations ("rather than [7], [12] or [99]") would leave ", or ," behind.
+            # Tidied after ground() so the server closing still replaces an uncited closing line, and
+            # unsafe() below still sees everything the model wrote.
+            grounded = drop_citation_residue(grounded)
         text = grounded if grounded is not None else raw
         citations = _citations(grounded, self._passages) if grounded is not None else []
         flagged = unsafe(raw)

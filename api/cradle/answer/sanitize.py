@@ -217,6 +217,61 @@ def sanitize(text: str, passage_count: int, sources: Sequence[str] = ()) -> str:
     return sanitizer.feed(text) + sanitizer.flush()
 
 
+_SENTENCE = re.compile(r"(?<=[.!?])[ \t]+")
+# A run of list separators with nothing between them, left where invalid citations were removed.
+_SEPARATORS = re.compile(r"(?:[ \t]*(?:,|\b(?:or|and)\b))+[ \t]*", re.IGNORECASE)
+_KEPT_CITATION = re.compile(r"\[\d+\]")
+
+
+def _residue(run: str, after: str) -> bool:
+    """A separator run no normal sentence has: a space before a comma, two commas back to back, or a separator
+    right before the end of the sentence. "and, if needed," is a normal sentence and stays."""
+    if "," not in run and not re.match(r"[ \t]*[.;:!?]?[ \t]*$", after):
+        return False
+    return bool(
+        re.search(r"[ \t],", run) or re.search(r",[ \t]*,", run) or re.match(r"[ \t]*[.;:!?]?[ \t]*$", after)
+    )
+
+
+def _tidy_sentence(sentence: str) -> str | None:
+    """The sentence without citation residue, or None when it only talked about removed citations.
+    A loop, not recursion: a model told to repeat a removed citation many times must not crash the answer."""
+    while True:
+        for m in _SEPARATORS.finditer(sentence):
+            if _residue(m.group(), sentence[m.end() :]):
+                break
+        else:
+            return sentence
+        kept = list(_KEPT_CITATION.finditer(sentence))
+        if not kept:
+            return None
+        if m.start() >= kept[-1].end():
+            # The residue follows the last real citation: the sentence ends there.
+            end = re.search(r"[.!?]?$", sentence.rstrip())
+            stop = end.group() if end else ""
+            return sentence[: kept[-1].end()].rstrip(" ,;:") + (stop or ".")
+        cut = sentence[: m.start()] + " " + sentence[m.end() :]
+        sentence = re.sub(r"[ \t]{2,}", " ", cut).strip()
+
+
+def drop_citation_residue(text: str) -> str:
+    """text without what removed citations leave behind: a sentence that only listed them is dropped, and
+    in a sentence that still cites a passage the dangling list is cut out."""
+    title, sep, rest = text.partition("\n")
+    if not sep:
+        return text
+    lines = [title]  # The title line was checked by title_backed() and carries no citation: kept as is.
+    for line in rest.split("\n"):
+        point = line.startswith("- ")
+        body = line[2:] if point else line
+        kept = [t for t in (_tidy_sentence(s) for s in _SENTENCE.split(body)) if t]
+        tidy = " ".join(kept)
+        if body.strip() and not tidy:
+            continue
+        lines.append(("- " + tidy) if point else tidy)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
 def cited_numbers(text: str) -> list[int]:
     """Passage numbers in the order they are first cited."""
     return list(dict.fromkeys(int(n) for n in re.findall(r"\[(\d+)\]", text)))

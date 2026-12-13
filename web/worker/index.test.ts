@@ -360,3 +360,62 @@ describe("phase 1 gate", () => {
     expect(calls).toHaveLength(0);
   });
 });
+
+describe("PR 10: visitor city and CSV exports", () => {
+  const withCf = (url: string, cf: unknown, init?: RequestInit) => {
+    const request = new Request(url, init);
+    Object.defineProperty(request, "cf", typeof cf === "function" ? { get: cf as () => unknown } : { value: cf });
+    return request;
+  };
+
+  it("sends Cloudflare's city percent encoded and overwrites any client value, on both hosts", async () => {
+    for (const host of ["app.test", "netops.test"]) {
+      const calls = mockApi();
+      const request = withCf(`https://${host}/api/me`, { city: "São Paulo" }, { headers: { "X-Cradle-City": "Spoofed" } });
+      await worker.fetch(request, makeEnv().env);
+      expect(calls[0]!.headers.get("X-Cradle-City")).toBe("S%C3%A3o%20Paulo");
+      expect(decodeURIComponent(calls[0]!.headers.get("X-Cradle-City")!)).toBe("São Paulo");
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("encodes a city outside Latin-1, which a raw header could not carry", async () => {
+    const calls = mockApi();
+    await worker.fetch(withCf("https://netops.test/api/me", { city: "東京" }), makeEnv().env);
+    expect(calls[0]!.headers.get("X-Cradle-City")).toBe(encodeURIComponent("東京"));
+  });
+
+  it("sends no city header when cf is missing or broken, and still drops a client supplied one", async () => {
+    const cases = [
+      undefined,
+      {},
+      { city: "" },
+      { city: 42 },
+      { city: "\uD800" }, // a lone surrogate makes encodeURIComponent throw
+      () => {
+        throw new Error("no cf here");
+      },
+    ];
+    for (const cf of cases) {
+      const calls = mockApi();
+      const request =
+        cf === undefined
+          ? new Request("https://app.test/api/me", { headers: { "X-Cradle-City": "Spoofed" } })
+          : withCf("https://app.test/api/me", cf, { headers: { "X-Cradle-City": "Spoofed" } });
+      const response = await worker.fetch(request, makeEnv().env);
+      expect(response.status).toBe(200);
+      expect(calls[0]!.headers.get("X-Cradle-City")).toBeNull();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("lets the admin host reach the two CSV exports, and the user host neither", async () => {
+    expect(apiAllowed("admin", "/api/admin/questions/export.csv")).toBe(true);
+    expect(apiAllowed("admin", "/api/admin/activity/export.csv")).toBe(true);
+    expect(apiAllowed("user", "/api/admin/questions/export.csv")).toBe(false);
+    const calls = mockApi(new Response("time_utc\n", { status: 200, headers: { "Content-Type": "text/csv" } }));
+    const response = await call("https://netops.test/api/admin/activity/export.csv?filter=all");
+    expect(response.status).toBe(200);
+    expect(calls[0]!.url).toBe("https://api.internal.test/api/admin/activity/export.csv?filter=all");
+  });
+});

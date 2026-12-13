@@ -108,3 +108,15 @@ export function apiAllowed(scope: Scope, path: string): boolean {
   if (scope === "user") return !ADMIN_API.test(path);
   return ADMIN_HOST_API.some((rule) => rule.test(path));
 }
+
+// The city Cloudflare located the visitor in, percent encoded for the X-Cradle-City header (the API decodes
+// it and keeps at most 80 characters). null when there is no cf object or no city, or on any failure.
+export function cityHeader(request: Request): string | null {
+  try {
+    const city = (request as Request & { cf?: { city?: unknown } }).cf?.city;
+    if (typeof city !== "string" || city.trim() === "") return null;
+    return encodeURIComponent(city.trim().slice(0, 200));
+  } catch {
+    return null;
+  }
+}

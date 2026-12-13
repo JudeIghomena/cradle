@@ -3,13 +3,18 @@
 //   /             Overview (netops.html)
 //   /users        Users and admins (netops-users-admins.html)
 //   /users/{id}   Person page (netops-person.html)
-// Every other path, including the pages not built yet (/questions, /quality, /library, /activity), shows
-// the approved page not found state.
+//   /library      Library (netops-library.html)
+//   /questions    Questions (netops-questions.html)
+//   /activity     Activity log (netops-activity.html)
+// Every other path, including the page not built yet (/quality), shows the approved page not found state.
 import type { Me } from "../shared/session";
 import { NotFound } from "../shared/ui/States";
 import { NavContext, usePath } from "./nav";
+import { Activity } from "./pages/Activity";
+import { Library } from "./pages/Library";
 import { Overview } from "./pages/Overview";
 import { Person } from "./pages/Person";
+import { Questions } from "./pages/Questions";
 import { Users } from "./pages/Users";
 import Shell from "./Shell";
 
@@ -19,6 +24,9 @@ function Route({ me, path }: { me: Me; path: string }) {
   const pathname = path.split("?")[0]!;
   if (pathname === "/") return <Overview me={me} />;
   if (pathname === "/users" || pathname === "/users/") return <Users me={me} />;
+  if (pathname === "/library" || pathname === "/library/") return <Library me={me} />;
+  if (pathname === "/questions" || pathname === "/questions/") return <Questions me={me} />;
+  if (pathname === "/activity" || pathname === "/activity/") return <Activity me={me} />;
   const person = PERSON.exec(pathname);
   if (person) {
     let id: string;

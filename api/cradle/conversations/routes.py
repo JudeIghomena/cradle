@@ -32,6 +32,7 @@ from cradle.core.db import get_db
 from cradle.core.logging import log
 from cradle.documents.access import searchable
 from cradle.documents.routes import reads_allowed
+from cradle.embeddings import live
 from cradle.embeddings.client import Embedder, get_embedder
 from cradle.models import Document, User
 from cradle.retrieval.present import passage_out
@@ -173,9 +174,14 @@ def search(
         if embedder is None:
             log.error("search.not_configured")
             return _refuse(503, "not_configured", NOT_SET_UP, request)
+        try:
+            matching = live.query_embedder(db, embedder)  # the model the stored passages use
+        except Exception:
+            log.exception("search.embed_failed")
+            return _refuse(502, "search_failed", SEARCH_FAILED, request)
         db.commit()  # ends the sign in check's transaction: no connection is held while the provider works
         try:
-            vector = embedder.embed_query(query)
+            vector = matching.embed_query(query)
         except Exception:
             log.exception("search.embed_failed")
             return _refuse(502, "search_failed", SEARCH_FAILED, request)

@@ -1,4 +1,5 @@
-"""Conversation retention: delete conversations whose newest message is older than the retention window.
+"""Retention: delete conversations whose newest message is older than the retention window, and audit log
+entries older than AUDIT_RETENTION_DAYS.
 
 Runs daily inside the API as an asyncio task started at app startup. A Postgres advisory lock, held on one
 connection for the whole run, means only one replica deletes at a time; the others skip that day's run.
@@ -15,7 +16,7 @@ from sqlalchemy.orm import Session
 
 from cradle.core.config import get_settings
 from cradle.core.logging import log
-from cradle.models import Conversation, DeletedQuestions, Message
+from cradle.models import AuditLog, Conversation, DeletedQuestions, Message
 
 LOCK_KEY = 7_302_514_001  # fixed advisory lock key for this job
 BATCH = 1000
@@ -48,6 +49,30 @@ def delete_expired(db: Session, now: datetime, days: int | None = None) -> int:
     return total
 
 
+# The audit guard (migration 0008) refuses every UPDATE, DELETE and TRUNCATE on audit_log unless the
+# transaction set this flag. Only this job sets it, with SET LOCAL, so it ends with the transaction; it is
+# also switched off straight after the delete, so nothing later in the same transaction inherits it.
+AUDIT_FLAG_ON = text("SET LOCAL cradle.audit_retention = 'on'")
+AUDIT_FLAG_OFF = text("SET LOCAL cradle.audit_retention = 'off'")
+
+
+def delete_old_audit(db: Session, now: datetime, days: int | None = None) -> int:
+    """Delete, in bounded batches, audit entries older than the audit retention window."""
+    cutoff = now - timedelta(days=days if days is not None else get_settings().audit_retention_days)
+    total = 0
+    for _ in range(MAX_BATCHES):
+        batch = select(AuditLog.id).where(AuditLog.created_at < cutoff).limit(BATCH).scalar_subquery()
+        db.execute(AUDIT_FLAG_ON)  # a failed delete aborts the transaction, and the rollback drops the flag
+        result = cast(CursorResult[Any], db.execute(delete(AuditLog).where(AuditLog.id.in_(batch))))
+        db.execute(AUDIT_FLAG_OFF)
+        deleted = int(result.rowcount or 0)
+        db.commit()
+        total += deleted
+        if deleted < BATCH:
+            break
+    return total
+
+
 def run_once(engine: Engine, now: datetime | None = None) -> int | None:
     """One retention run under the advisory lock; None when another replica holds it."""
     with engine.connect() as conn:
@@ -58,8 +83,10 @@ def run_once(engine: Engine, now: datetime | None = None) -> int | None:
         conn.commit()
         try:
             with Session(bind=conn) as db:
-                deleted = delete_expired(db, now or datetime.now(UTC))
-            log.info("retention.deleted", conversations=deleted)
+                when = now or datetime.now(UTC)
+                deleted = delete_expired(db, when)
+                audit_deleted = delete_old_audit(db, when)
+            log.info("retention.deleted", conversations=deleted, audit_entries=audit_deleted)
             return deleted
         finally:
             conn.rollback()  # a failed batch leaves the connection usable for the unlock

@@ -1,5 +1,7 @@
 // Answer quality page (PR 13): KPIs, chart and runs table, the no run state, starting a run, the disabled
 // button's reason, polling while a run goes, and no feedback blocks. Against a faked /api.
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -265,6 +267,40 @@ describe("answer quality", () => {
     await screen.findByText("Dec 11, 09:00");
     expect(runButton().disabled).toBe(true);
     expect(runButton().title).toBe("Set EVAL_JUDGE_MODEL on Railway to run evaluations.");
+  });
+
+  it("styles a disabled Run evaluation as disabled, not clickable", async () => {
+    // Live check on staging: the disabled button kept full colour and a pointer cursor.
+    const css = readFileSync(resolve(__dirname, "pages/quality.css"), "utf8");
+    expect(css).toMatch(/\.run-eval:disabled\s*\{[^}]*opacity:\s*0\.35[^}]*cursor:\s*default/);
+    quality = { ...QUALITY, can_run: { ok: false, reason: "Set EVAL_JUDGE_MODEL on Railway to run evaluations." } };
+    api();
+    render(<App />);
+    await screen.findByText("Dec 11, 09:00");
+    expect(runButton().classList.contains("run-eval")).toBe(true);
+  });
+
+  it("aligns the score headers right, over their numbers", async () => {
+    // Live check on staging: Faithful, Relevant, Citations and Refusals headers sat left of right-aligned scores.
+    // Fixed for every netops table (Overview, Users, Library, Questions, Person, Answer quality).
+    const css = readFileSync(resolve(__dirname, "../shared/styles/netops.css"), "utf8");
+    expect(css).toMatch(/\.table th\.right\s*\{\s*text-align:\s*right/);
+    api();
+    render(<App />);
+    await screen.findByText("Dec 11, 09:00");
+    for (const name of ["Faithful", "Relevant", "Citations correct", "Refusals correct"]) {
+      expect(screen.getByRole("columnheader", { name }).classList.contains("right")).toBe(true);
+    }
+  });
+
+  it("lets the Evaluation runs heading text span the width of its panel", async () => {
+    const css = readFileSync(resolve(__dirname, "pages/quality.css"), "utf8");
+    expect(css).toMatch(/\.runs-head\s*\{[^}]*flex:\s*1 1 auto/);
+    quality = { ...QUALITY, can_run: { ok: false, reason: "Set EVAL_JUDGE_MODEL on Railway to run evaluations." } };
+    api();
+    render(<App />);
+    await screen.findByText("Dec 11, 09:00");
+    expect(screen.getByTestId("run-blocked").parentElement?.classList.contains("runs-head")).toBe(true);
   });
 
   it("shows why Run evaluation is disabled as visible text, readable on phones", async () => {

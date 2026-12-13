@@ -266,8 +266,8 @@ def upload_document(
 ) -> DocumentOut:
     _users_only(user)
     _upload_allowed(request, user)
-    # Read and check the file (PDF parsing included) before locking; only the count, the file write and the
-    # row insert run under the lock, so a slow upload holds up the same person's chat for as little as possible.
+    # Read and check the file (PDF parsing included) before locking. Only the count, the file write and
+    # the row insert run under the lock, so a slow upload barely holds up the same person's chat.
     data = _read_capped(file, settings.upload_max_bytes)
     upload = _check_upload(data, file.filename, settings)
     # The user row lock chat and library adds take, held until the document row commits: parallel uploads

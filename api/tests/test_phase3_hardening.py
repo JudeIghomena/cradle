@@ -118,7 +118,7 @@ def test_reopening_a_conversation_runs_the_same_queries_however_many_messages(ap
 
 
 def test_reopening_drops_steps_and_options_that_name_a_hidden_document(api, db, ana, ben):
-    """The batched check keeps the old filtering: another person's document never shows in steps or options."""
+    """The batched check keeps the old filtering: no other person's document shows in steps or options."""
     user, headers = ana
     mine = add_document(db, user, "warfarin")
     theirs = add_document(db, ben[0], "metformin")

@@ -11,6 +11,7 @@ import "./pages/search.css";
 import "./pages/library.css";
 import type { Me } from "../shared/session";
 import { ACCOUNT_CARD_ID, AccountMenu, initials } from "../shared/ui/AccountMenu";
+import { Avatar } from "../shared/ui/Avatar";
 import { Icon, PageSvg, Panda, ThemeSwitch, useBodyClass, useCollapsed } from "../shared/ui/primitives";
 import type { Doc } from "./chat/types";
 import { toneOf } from "./library";
@@ -170,7 +171,7 @@ export function Shell({ me, title, page = "other", docs = [], left = null, chip,
             title="Account"
             ref={anchor}
           >
-            <span className="avatar">{avatar}</span>
+            <Avatar url={me.avatar_url} initials={avatar} />
             <div className="hide-rail">
               <b>{me.name || me.email}</b>
               <small>{left !== null ? `${left} questions left today` : me.email}</small>
@@ -199,9 +200,7 @@ export function Shell({ me, title, page = "other", docs = [], left = null, chip,
                 </button>
               )}
               <button className="avatar-btn" type="button" aria-label="Account" onClick={() => sheet.current?.showModal()}>
-                <span className="avatar" style={{ width: 30, height: 30, fontSize: 11 }}>
-                  {avatar}
-                </span>
+                <Avatar url={me.avatar_url} initials={avatar} style={{ width: 30, height: 30, fontSize: 11 }} />
               </button>
             </div>
           </div>

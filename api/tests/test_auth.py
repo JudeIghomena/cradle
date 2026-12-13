@@ -110,6 +110,7 @@ def test_me_reports_when_the_session_ends(client, google):
         "daily_question_limit",
         "upload_max_bytes",
         "accepted_types",
+        "avatar_url",
     }
 
 

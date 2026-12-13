@@ -73,11 +73,30 @@ Cradle uses Google only, through OpenID Connect (authorization code flow with PK
 1. The user clicks Continue with Google on `cradlenest.app/login`, or an admin does so on `netops.cradlenest.app/login`. The host decides the scope: user on `app`, admin on `admin`. The browser cannot choose its own scope.
 2. The API's `/api/auth/google/start` creates a random `state`, `nonce` and PKCE verifier, stores them in a short lived signed cookie, and redirects to Google.
 3. Google sends the user back to `/api/auth/google/callback` with a code. The API checks `state`, exchanges the code (with the PKCE verifier), and verifies the ID token: signature against Google's published keys, issuer, audience (our client id), expiry, `nonce`, and `email_verified`.
-4. Admin accounts and user accounts are separate identities that never overlap. Admin emails are a fixed allowlist (`ADMIN_EMAILS`), one dedicated Google account per person, for example a Google Workspace address on cradlenest.app.
-   - On `netops.cradlenest.app`: only an allowlisted, verified email is accepted. It signs in to an admin account; any other Google account is refused with a generic message.
-   - On `cradlenest.app`: an allowlisted admin email, or any admin account, is refused. The page shows the same generic refused notice for every refusal reason, so it never reveals whether an email is an admin; the exact reason goes only to the audit log. Any other verified Google account finds or creates a user account (in invite only mode, only invited emails). Disabled accounts are refused.
+4. Admin accounts and user accounts are separate identities that never overlap. Admins are owners (`ADMIN_EMAILS`) and portal admins added by an owner (section 3.1.1), one dedicated Google account per person, for example a Google Workspace address on cradlenest.app.
+   - On `netops.cradlenest.app`: only a verified owner email or an email with an active portal grant is accepted. It signs in to an admin account; any other Google account is refused with a generic message.
+   - On `cradlenest.app`: an owner email, an email with an active portal grant, or any admin account, is refused. The page shows the same generic refused notice for every refusal reason, so it never reveals whether an email is an admin; the exact reason goes only to the audit log. Any other verified Google account finds or creates a user account (in invite only mode, only invited emails). Disabled accounts are refused.
 5. On success the API sets a host only cookie (no `Domain` attribute), so it is sent only to the host that issued it: `__Host-cradle_session` on both hosts (2 hours for users and admins); the `__Host-` prefix forbids a `Domain` attribute, so neither host's cookie reaches the other. Each is a JWT (HS256, algorithm pinned) holding user id, scope, the account's session epoch and expiry. Sign out increments the epoch, so every earlier token for that account is refused on the next request.
-6. On every admin request the API requires an admin scope token and re-checks the account against the allowlist and its active flag, so removing an email from `ADMIN_EMAILS` or disabling the account ends access on the next request.
+6. On every admin request the API requires an admin scope token and re-checks the account against the allowlist (owners in `ADMIN_EMAILS`, or an active portal admin grant) and its active flag, so removing an email from `ADMIN_EMAILS`, removing a portal admin, or disabling the account ends access on the next request.
+7. After the sign in commits, and after the response, a background job saves a copy of the Google profile photo (section 3.1.2). It never delays or fails the sign in.
+
+#### 3.1.1 Netops admins: owners and portal admins
+
+Owners are the emails in `ADMIN_EMAILS` (Railway). They cannot be added or removed inside the app. Owners add and remove portal admins in netops (Users page, Admins section); portal admins sign in on netops exactly like owners and see the admin list read only. `ADMINS_MAX` (default 10) caps owners plus active portal admins. A portal admin's email can never be a user account: it is refused at add time if a user account has it, and refused on `cradlenest.app` while the grant is active.
+
+Adding an admin needs a fresh Google sign in by the owner (step up):
+
+1. `POST /api/admin/admins/start {email}` (owners only) checks the email: valid, not an owner, not already an admin, no user account with it, under the cap. It answers `{url}`, a Google authorization URL with the documented `prompt=select_account`, `max_age=0` and the owner's email as `login_hint`, and sets the usual signed sign in cookie carrying state, nonce and PKCE verifier plus `purpose=add_admin`, the pending email, the owner's user id, their session epoch and the start time.
+2. The browser navigates to the URL; the owner chooses their account at Google (Google may also ask for the password); Google redirects to the usual callback. The session cookie is SameSite=Strict, so the browser does not send it on that cross site redirect: the callback trusts only the signed cookie and the database.
+3. The callback sees the purpose before any account lookup, spends one of the owner's `ADMIN_WRITES_PER_MINUTE` (keyed by the owner id in the signed cookie, before the Google code exchange; over the limit it redirects with try_again), and hands off to `auth/stepup.py`. It re-checks that the starting account is still an active owner with the same session epoch (not signed out since), that the ID token's `sub` is that owner's Google subject and its verified email is still an owner email, that the ID token was issued within the last 300 seconds and the round trip started under 300 seconds ago, and that `auth_time`, when Google includes it, is within 300 seconds (30 seconds of clock skew allowed ahead). The guarantee: adding an admin requires a completed new Google sign in round trip by the same owner account within five minutes, and a stolen Cradle session cookie alone cannot add an admin; an attacker controlling the owner's own browser while it is signed in to Google only has to choose the account (accepted risk in Security.md; owners should use a dedicated Google account with two step verification). Under a transaction scoped advisory lock it re-runs every email rule, writes the grant, audits `admin.add`, and redirects to `/users?admin_added=<email>`. Any failure audits `admin.add_refused` and redirects to `/users?admin_error=stale|mismatch|refused|try_again`. This flow never creates an account, never records a sign in, and never issues, changes or clears a session.
+
+Removing an admin (`POST /api/admin/admins/remove {email, reason}`, owners only, never an owner; the email goes in the body because the Worker refuses any path containing %, which an encoded @ would be) sets `removed_at` on the grant, bumps that admin's session epoch so every session ends at once, and audits `admin.remove`. Their next sign in on netops is refused because no active grant remains. The same email can be added again later; removed grants stay for the record.
+
+#### 3.1.2 Profile photos
+
+At each Google sign in (users and admins), if the ID token has a `picture` claim, a background job downloads it once and stores it in R2 under `avatars/<user id>`, setting `users.avatar_key` and `avatar_updated_at`. The download is guarded: https only, port 443, no userinfo, host exactly lh3, lh4, lh5 or lh6 `.googleusercontent.com`, 96 px requested (`=s96-c`), no redirects followed (any status other than 200 is a refusal), 5 seconds in total, at most 256 KB read (declared length and streamed count), and the type taken from the bytes (JPEG, PNG or WebP only). A failure is logged and the old photo kept; a sign in without a picture clears the photo. Because the job runs after the response, the first /api/me after a first sign in can still show initials. Without an R2 bucket (local runs) the job does nothing and initials show.
+
+Photos are served from our own domain with a private cache (`Cache-Control: private, max-age=86400`) and an ETag: `GET /api/avatars/{user_id}` on the app host for the person's own photo only, `GET /api/admin/avatars/{user_id}` on netops for any account. JSON carries `avatar_url`, relative and versioned (`?v=<save time>`), built for the host that asked, or null. The served type is sniffed from the stored bytes again; CSP `img-src 'self' data: blob:` is unchanged.
 
 Why separate admin identities: an everyday account that also holds admin power is the easiest way in for an attacker. Keeping admin on dedicated accounts means a phished personal Gmail can never reach the console, and admin accounts never chat, upload or appear in user data. Each admin still has their own account, so the audit log names a person. A shared team login is deliberately not supported.
 
@@ -174,7 +193,8 @@ sequenceDiagram
 
 | Table | Key columns | Notes |
 |---|---|---|
-| users | id (uuid), google_sub (unique), email (lowercased), name, kind (user, admin), is_active, daily_question_limit, created_at, last_login_at | User accounts are created on first sign in on `cradlenest.app`; admin accounts on first sign in on `netops.cradlenest.app` by an allowlisted email. One Google account is only ever one kind. |
+| users | id (uuid), google_sub (unique), email (lowercased), name, kind (user, admin), is_active, daily_question_limit, created_at, last_login_at, session_epoch, avatar_key, avatar_updated_at | User accounts are created on first sign in on `cradlenest.app`; admin accounts on first sign in on `netops.cradlenest.app` by an owner or a portal admin. One Google account is only ever one kind. avatar_key and avatar_updated_at (migration 0007) point at the saved Google photo, null for initials. |
+| admin_grants | id (bigint identity), email (lowercase, checked), added_by (users), created_at, removed_at, removed_by (users) | Portal admins added in netops by an owner (migration 0007). Unique on email among active grants only (partial index), so a removed admin can be added again; removed rows are kept for the audit trail. Owners are `ADMIN_EMAILS`, never rows here. |
 | invites | email, invited_by, created_at | Used only in invite only mode. |
 | documents | id, owner_id, visibility (private, shared), title, filename, r2_key, mime_type, size_bytes, page_count, status (uploaded, processing, ready, failed), error, pages_done, processing_started_at, section_count, created_at | Shared documents (public FDA labels) are uploaded by admins and form a catalogue; a user sees one only after adding it to their library. pages_done (0 once parsed, then the pages covered by finished embedding batches) and processing_started_at (when parsing finished and embedding began, so download and parsing never inflate the estimate) reset on every ingest run and give the reading progress. section_count is the number of distinct headed sections (section and heading pairs with a heading), stored when ingest finishes; migration 0006 backfilled it for ready documents. |
 | library_entries | user_id, document_id, created_at (primary key user_id, document_id; both ON DELETE CASCADE) | The shared labels each user account has added. Migration 0006 gave every existing user account every existing ready shared document, so nobody lost access on deploy. At most `LIBRARY_SHARED_LIMIT` per person. |
@@ -182,7 +202,7 @@ sequenceDiagram
 | conversations | id, user_id, title, created_at | Title is the first question, trimmed. |
 | messages | id, conversation_id, role, content, citations (jsonb), outcome (answered, refused, flagged, error, reply, clarify), metrics (jsonb: latency_ms, input_tokens, output_tokens, cost_usd, passages, kind, steps, options; on a user message only `free` when its reply did not count), request_id, created_at | Source for the admin activity view and overview numbers. |
 | deleted_questions | user_id, day (UTC date), count, free | Questions asked that day in conversations the person deleted (added to the daily cap count), and their free turns (added to the free turn count). |
-| audit_log | id, actor_id, action, target_type, target_id, created_at | Every admin action. |
+| audit_log | id, actor_id, action, target_type, target_id, reason, details (jsonb), created_at | Every admin action and refused sign in; append only (a trigger refuses updates and deletes). Index on (target_type, target_id, created_at) for the person page (migration 0007). Actions added in PR 9: user.limit (details from, to, default), user.suspend, user.unsuspend (target user), admin.add, admin.add_refused, admin.remove (target admin_grant, details email). |
 | eval_runs | id, kind (retrieval, answer), metrics (jsonb), created_at | Written by the eval command; shown in admin. |
 
 Every query that reads documents, chunks, conversations or messages filters by owner in SQL (for documents `owner_id = :user OR (visibility = 'shared' AND an entry (:user, document) exists in library_entries)`, `user_id = :user` for conversations). The rule lives in one place, `api/cradle/documents/access.py` (`visible_to`, and `searchable` for ready documents), so chat retrieval, search, history titles and conversation detail all follow it: removing a label from the library hides it everywhere for that person only. The catalogue is `catalogue_for`: shared, ready and not yet in the caller's library. Admin endpoints are the only exception and require an admin account.
@@ -269,10 +289,17 @@ All routes are under `/api` and require a valid session unless marked public. On
 | DELETE /conversations/{id} | user | Delete one own conversation; 204, or 404 when missing or another person's |
 | DELETE /conversations | user | Delete all own conversations; body must be `{"confirm": "delete all"}` (422 otherwise); 204 |
 | GET /search | user | `q` (2 to 200 characters), `kind` all, passages or conversations. Passages grouped by document and matching conversations. 429 `rate_limited` past 30 a minute, 503 `not_configured` without an embedder, 502 `search_failed` when the embedding call fails |
-| GET /admin/overview | admin | Today's numbers |
-| GET /admin/users | admin | List users |
-| GET, POST, DELETE /admin/invites | admin | Manage invites (invite only mode) |
-| PATCH /admin/users/{id} | admin | Disable, enable, set daily question limit (users only) |
+| GET /avatars/{user_id} | user, app host | The caller's own saved photo (private cache, ETag, 304 on If-None-Match); any other id, or no photo, is 404; `AVATARS_PER_MINUTE` |
+| GET /admin/overview | admin | `days` 7, 14 or 30 (else 422). Shapes below |
+| GET /admin/questions/recent | admin | `limit` 1 to 50 (default 5), `offset`. Newest questions; safety responses hide the person and the question |
+| GET /admin/users | admin | `filter` all, active, at_limit or suspended; `q` (name or email, up to 100 characters, wildcards literal); `limit` 1 to 100 (default 25); `offset`. User accounts only |
+| GET /admin/users/{id} | admin | Person page; 404 for an unknown id or an admin account |
+| PATCH /admin/users/{id}/limit | admin, write | `{limit: 0..10000 or null (back to DAILY_QUESTION_CAP), reason: 1..300}`; returns the user row; audited |
+| POST /admin/users/{id}/suspend, /unsuspend | admin, write | `{reason}`; suspend sets is_active false and bumps the session epoch; 409 when already in that state; returns the user row; audited |
+| GET /admin/admins | admin | Owners and portal admins, the caller's is_owner, count and max |
+| POST /admin/admins/start | owner, write | `{email}`; 422 not an email, 409 owner, already an admin, a user account's email, or at `ADMINS_MAX`; `{url}` for the step up (section 3.1.1) |
+| POST /admin/admins/remove | owner, write | Body `{email, reason}` (reason optional, 0 to 300 characters, default "Removed in netops by an owner."); 204; 409 for an owner, 404 when not an active portal admin, 422 without an email |
+| GET /admin/avatars/{user_id} | admin | Any account's saved photo, as GET /avatars |
 | GET, POST, DELETE /admin/library | admin | Shared documents |
 | POST /admin/library/{id}/reprocess | admin | Re run ingestion |
 | GET /admin/activity | admin | Recent questions with outcome and metrics |
@@ -299,6 +326,22 @@ Each event's data is one JSON object. Order: `stage` checking (with `conversatio
 - searched: `{documents, keyword, meaning}`. documents counts the ready documents the person may search for this question, respecting the documents they picked; keyword and meaning are the rows each retrieval leg returned before fusion.
 - passage: number, document_id, document_title, section, page_start, page_end, excerpt (600 characters), text (the passage, capped at 4,000 characters like the prompt), chip (the section number such as "2.1", "Boxed warning" for an unnumbered heading starting with WARNING, otherwise the passage number).
 - suggestion: `{label, document_id, document_title}`. Up to 2 distinct sections, best first, taken only from the passages this question's retrieval already returned (so only from documents the person can see); the label is the heading without its number in sentence case, capped at 80 characters. No extra model or embedding call. An empty list when none.
+
+### Admin shapes
+
+Reads count against `READS_PER_MINUTE`; writes (marked write) against `ADMIN_WRITES_PER_MINUTE` per admin (429 "Too many changes. Wait a minute and try again."). A user account reaching /api/admin is refused by the Worker (404 on the app host) and, behind it, by `require_admin` (403). Non owners get 403 on owner routes.
+
+A question is an assistant message with outcome answered, refused, flagged or error (replies and clarify cards are conversation and never counted). Outcome keys: answered, not_in_documents (refused), safety (flagged with metrics.moderation safety), declined (other flagged), failed (error). Days are Chicago calendar days. Wherever a person is named (users rows, the person page and the app average it is compared with), a person's question is narrower: answered, refused or error only, so safety and declined turns leave no trace on a named person.
+
+- PersonRef: `{id, name, email, initials, avatar_url}`.
+- QuestionRow: `{id, user: PersonRef or null, question (500 characters) or null, outcome, sources, latency_ms or null, cost_usd, created_at}`; user and question are null for safety.
+- GET /admin/overview: `{days, start, end (yesterday), environment ("local", "test", "staging" or "production"), greeting: {yesterday_questions, yesterday_busiest (more than any earlier day in the last 365), users_at_limit_today (cap day, midnight UTC), failed_yesterday}, cards: {questions, active_users, cited_share (0 to 1), median_answer_ms, spend_usd, spend_per_question_usd: each {value, previous, spark}, null when undefined; spark is one value per day of the period, oldest first (null share or median on a day without questions; [] for spend_per_question_usd)}, per_day: [{date, questions, previous_date, previous}] (days long), outcomes: {answered, not_in_documents, safety, declined, failed}, heatmap: 7 rows Monday to Sunday by 12 two hour blocks from 00:00, answer_times: {step_ms: 500, bins (12, the last from 5.5 s up), median_ms, p95_ms}, top_documents: [{id, title, citations, pages}] (up to 4 shared labels, by cited answers in the period; private uploads are never named)}`. The period is the N complete days ending yesterday; previous is the N days before. Spend sums cost_usd over every assistant message (replies included); per question divides by questions.
+- GET /admin/questions/recent: `{rows: [QuestionRow], total (all questions), limit, offset}`.
+- User row: `{id, name, email, initials, avatar_url, status ("active", "at_limit" or "suspended"), today_used, today_limit, questions_7d, joined, last_seen}`. today_used is the cap's own count (counted questions since midnight UTC plus deleted ones), today_limit the limit in force, at_limit means today_used is at least today_limit on an active account, questions_7d that person's questions (answered, refused or error) over the last 7 days, last_seen the later of the last sign in and the last such question (a flagged turn never moves it).
+- GET /admin/users: `{counts: {all, active, at_limit, suspended} (after q, before filter), total, limit, offset, signup_mode, rows: [user row]}`, last seen first.
+- GET /admin/users/{id}: `{user: user row, limit: {value, custom, default, set_by: PersonRef or null, set_at}, questions_14d: {value, compare, spark}, cited_share: {value, compare (all users, same basis), spark} (spark: 14 daily values, oldest first, null share on a day without questions), week: {questions, cited_share, documents (private uploads), spend_usd} (rolling last 7 days, flagged turns excluded), documents: {added, reading}, spend_14d: {total_usd, per_question_usd}, per_day: [{date, questions}] (14, ending today), outcomes (answered, not_in_documents, failed: safety and declined turns are left out of a named person's page entirely, rows, counts and spend), recent_questions: [QuestionRow] (10), document_list: [{id, title, status, pages, times_cited}] (50), admin_actions: [{id, action, actor: PersonRef or null, reason, details, created_at}] (20)}`. The 14 days include today; compare is the 14 days before.
+- GET /admin/admins: `{admins: [{email, name ("" until first sign in), initials, avatar_url, role ("owner" or "admin"), added_by: PersonRef or null (owners: Railway), added_at, last_seen, removable}], is_owner, count, max}`.
+- GET /me also carries avatar_url.
 
 ### History and search shapes
 
@@ -356,7 +399,10 @@ Names only. Values live in Railway and Cloudflare secrets and in a local `.env` 
 | API_ORIGIN | Worker | Railway URL for the proxy |
 | APP_HOST, ADMIN_HOST | Worker, API | The two public hostnames; used for routing, cookie issuing and Google redirect addresses |
 | GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET | API | Google OpenID Connect client |
-| ADMIN_EMAILS | API | Allowlist of dedicated admin Google accounts; changed in Railway, never in the console |
+| ADMIN_EMAILS | API | Owners: dedicated admin Google accounts; changed in Railway, never in the console. Owners add and remove portal admins in netops |
+| ADMINS_MAX | API | Most netops admins, owners plus portal admins (default 10) |
+| ADMIN_WRITES_PER_MINUTE | API | Netops writes per admin per minute (default 30) |
+| AVATARS_PER_MINUTE | API | Profile photo requests per person per minute (default 300) |
 | SIGNUP_MODE | API | `open` (any Google account) or `invite` (invited emails only) |
 | DAILY_QUESTION_CAP | API | Default questions per user per day |
 | FREE_TURNS_PER_DAY | API | Greetings, help, thanks and clarify cards per user per UTC day that do not count toward the cap (default 30) |
@@ -436,5 +482,6 @@ Running Claude through Bedrock or Vertex keeps model traffic inside the client's
 - No OCR: scanned PDFs are rejected.
 - Tables inside labels are extracted as text, so complex dosing tables can lose their layout.
 - In-memory rate limits assume one API replica.
+- Netops figures come from stored messages, and conversations are deleted after 30 days, so the previous period of the 30 day overview (and the person page's comparison, partly) undercounts.
 - Moderation failing open is an accepted risk for availability (see Security.md).
 - English only.

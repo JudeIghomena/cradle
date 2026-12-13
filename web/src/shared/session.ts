@@ -5,6 +5,8 @@ export type Me = {
   email: string;
   kind: "user" | "admin";
   session_expires_at: string;
+  /** The saved Google profile photo (our own relative /api/avatars/ route), or null: initials then. */
+  avatar_url?: string | null;
   /** User accounts only (null for admins): questions left today and the daily limit. */
   questions_left_today?: number | null;
   daily_question_limit?: number | null;

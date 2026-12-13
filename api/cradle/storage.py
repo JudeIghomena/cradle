@@ -77,6 +77,11 @@ def _r2() -> R2Store | None:
     return R2Store(client, s.r2_bucket)
 
 
+def optional_store() -> ObjectStore | None:
+    """For work that must not fail without a bucket (profile photos at sign in)."""
+    return _r2()
+
+
 def get_store() -> ObjectStore:
     store = _r2()
     if store is None:

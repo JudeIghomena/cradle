@@ -4,6 +4,7 @@ from fastapi import Depends, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from cradle.auth.admins import is_admin_email, is_owner
 from cradle.auth.sessions import SESSION_COOKIE, read_session
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
@@ -28,8 +29,9 @@ def current_user(
     # Signed out since this token was issued (on this or any other device).
     if claims.epoch != user.session_epoch:
         raise HTTPException(401, SIGN_IN_AGAIN)
-    # Removing an email from ADMIN_EMAILS in Railway ends that admin's access on the next request.
-    if scope == "admin" and user.email not in settings.admin_emails:
+    # Owners are ADMIN_EMAILS; other admins need an active portal grant. Removing an email from the
+    # list in Railway, or removing a portal admin in netops, ends that admin's access on the next request.
+    if scope == "admin" and not is_admin_email(db, user.email, settings):
         raise HTTPException(401, SIGN_IN_AGAIN)
     request.state.session_expires_at = claims.expires_at
     return user
@@ -40,6 +42,23 @@ def require_admin(request: Request, user: User = Depends(current_user)) -> User:
     if user.kind != "admin" or scope_for_host(public_host(request), get_settings()) != "admin":
         raise HTTPException(403, "Admins only.")
     return user
+
+
+ONLY_OWNERS = "Only owners can change who is an admin."
+
+
+def require_owner(admin: User = Depends(require_admin), settings: Settings = Depends(get_settings)) -> User:
+    """Adding and removing admins: owners (ADMIN_EMAILS) only. Portal admins see the list read only."""
+    if not is_owner(admin.email, settings):
+        raise HTTPException(403, ONLY_OWNERS)
+    return admin
+
+
+def admin_write_allowed(request: Request, admin: User = Depends(require_admin)) -> User:
+    """ADMIN_WRITES_PER_MINUTE per admin across every netops write, checked before any lookup."""
+    if not request.app.state.admin_writes_throttle.allow(str(admin.id)):
+        raise HTTPException(429, "Too many changes. Wait a minute and try again.")
+    return admin
 
 
 def sign_in_allowed(request: Request) -> bool:

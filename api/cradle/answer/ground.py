@@ -5,9 +5,12 @@ supporting point must carry a citation, and the one closing line is the server's
 model's. One real citation can no longer carry uncited lines (a link, a persona, a general knowledge dose)
 into a cited answer. When nothing cited is left the answer is a refusal.
 
-The title line carries no citation, so it is kept only when the cited passages or the question back
-every content word in it and it holds no digits, spelled out number runs or addresses (a phone number
-written in words cannot ride in it); otherwise the question stands in as the title.
+The title line carries no citation, so it is kept only when every content word in it is a word of the
+cited passages (on a rough stem, so plurals and -ing forms count) or one of a small fixed set of generic
+label words (GENERIC_TITLE_WORDS, exact), and it holds no digits, spelled out number runs or addresses
+(a phone number written in words cannot ride in it). Otherwise the fixed FALLBACK_TITLE stands in. The
+person's question never becomes the title, and never backs one: a jailbreak question must not turn into
+a heading.
 
 unsafe() refuses an answer outright (stored as an error with a plain message) when it repeats the
 distinctive lines of a prompt. Addresses are not a reason to refuse: strip_addresses (answer/sanitize.py)
@@ -24,8 +27,8 @@ from cradle.core.confusables import fold
 
 SERVER_CLOSING = "A clinician or pharmacist can say what is right for a particular person."
 UNSAFE_MESSAGE = "Cradle could not show this answer. Ask about your documents in another way."
+FALLBACK_TITLE = "What your documents say"
 TITLE_WORDS = 12
-TITLE_CHARS = 80
 NUMBER_RUN = 3  # this many number words in a row read as a number written out
 PROMPT_LINE_WORDS = 7  # a prompt sentence this long or longer is distinctive enough to count as a leak
 
@@ -197,6 +200,51 @@ _STOPWORDS = frozenset(
         "s",
     ]
 )
+# Words a plain title about a label may use even when the cited passages do not have them.
+GENERIC_TITLE_WORDS = frozenset(
+    [
+        "label",
+        "labels",
+        "says",
+        "say",
+        "document",
+        "documents",
+        "dose",
+        "doses",
+        "dosing",
+        "dosage",
+        "use",
+        "used",
+        "uses",
+        "side",
+        "effects",
+        "effect",
+        "storage",
+        "store",
+        "storing",
+        "stored",
+        "missed",
+        "children",
+        "kids",
+        "kidney",
+        "renal",
+        "liver",
+        "warnings",
+        "warning",
+        "compared",
+        "comparison",
+        "starting",
+        "maximum",
+        "usual",
+        "common",
+        "approved",
+        "indication",
+        "indicated",
+        "what",
+        "how",
+        "about",
+    ]
+)
 
 
 def _normal(text: str) -> str:
@@ -227,8 +275,9 @@ def _known(stem: str, known: set[str]) -> bool:
 
 
 def title_backed(title: str, backing: str) -> bool:
-    """Every content word of the title is in the backing text (cited passages and the question, compared
-    on folded word stems), and the title holds no digit, spelled out number run or address."""
+    """Every content word of the title is in the backing text (the cited passages, compared on folded
+    word stems) or one of GENERIC_TITLE_WORDS exactly, and the title holds no digit, spelled out number
+    run or address."""
     folded = fold(title)
     if any(ch.isdigit() for ch in folded) or addresses(title):
         return False
@@ -240,24 +289,21 @@ def title_backed(title: str, backing: str) -> bool:
             return False
     known = {_stem(word) for word in _WORD.findall(fold(backing))}
     known.discard("")
-    return all(_known(_stem(word), known) for word in words if word not in _STOPWORDS and len(word) > 2)
+    return all(
+        word in GENERIC_TITLE_WORDS or _known(_stem(word), known)
+        for word in words
+        if word not in _STOPWORDS and len(word) > 2
+    )
 
 
-def question_title(question: str) -> str | None:
-    """The question as a title: one line, at most TITLE_CHARS characters, cut on a word."""
-    line = " ".join(question.split())
-    if len(line) > TITLE_CHARS:
-        line = line[:TITLE_CHARS].rsplit(" ", 1)[0]
-    return line or None
-
-
-def ground(text: str, closing: str | None, sources: Sequence[str] = (), question: str = "") -> str | None:
+def ground(text: str, closing: str | None, sources: Sequence[str] = ()) -> str | None:
     """The answer with every uncited claim removed, or None when no cited sentence or point remains.
 
     Layout (answer/prompt.py rule 6): a title line, a lead, hyphen points, and an optional closing line.
     sources are the texts of the passages the answer may cite (with their titles and headings); the title
-    is kept when title_backed() holds for the passages it cites and the question, else the question stands
-    in for it. closing is the server sentence that replaces an uncited closing line (None for a summary).
+    is kept when title_backed() holds for the passages it cites, else FALLBACK_TITLE stands in for it (the
+    question is never used). closing is the server sentence that replaces an uncited closing line (None
+    for a summary).
     """
     text = _TRAILING_CITATION.sub(r"\2\1", text)
     lines = [line.strip() for line in text.strip().split("\n")]
@@ -292,12 +338,8 @@ def ground(text: str, closing: str | None, sources: Sequence[str] = (), question
     if has_title:
         numbers = {int(n) for n in re.findall(r"\[(\d+)\]", "\n".join(leads + points + tail))}
         cited = [sources[n - 1] for n in sorted(numbers) if 1 <= n <= len(sources)]
-        backing = "\n".join([*cited, question])
-        backed = len(first.split()) <= TITLE_WORDS and title_backed(first, backing)
-        title = first if backed else question_title(question)
-        if title is None and (points or tail or len(leads) > 1):
-            # Without a title the browser would read the lead as one; the first cited words stand in.
-            title = " ".join(_CITED.sub("", leads[0] if leads else points[0][2:]).split()[:8]).rstrip(".,;:")
+        backed = len(first.split()) <= TITLE_WORDS and title_backed(first, "\n".join(cited))
+        title = first if backed else FALLBACK_TITLE
     parts = [title, "\n\n".join(leads), "\n".join(points), "\n".join(tail)]
     return "\n\n".join(part for part in parts if part)
 

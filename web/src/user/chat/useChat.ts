@@ -116,5 +116,5 @@ export function useChat({ onConversation, onSettled }: Options = {}): Chat {
 }
 
 function blank(id: number, question: string, documentIds?: string[]): Turn {
-  return { id, question, documentIds, status: "running", stage: "sending", text: "", passages: [], cited: [] };
+  return { id, question, documentIds, status: "running", stage: "sending", text: "", passages: [], steps: [], cited: [] };
 }

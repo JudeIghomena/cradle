@@ -131,7 +131,7 @@ class Message(Base):
     __table_args__ = (
         CheckConstraint("role IN ('user', 'assistant')", name="messages_role"),
         CheckConstraint(
-            "outcome IS NULL OR outcome IN ('answered', 'refused', 'flagged', 'error')",
+            "outcome IS NULL OR outcome IN ('answered', 'refused', 'flagged', 'error', 'reply', 'clarify')",
             name="messages_outcome",
         ),
         Index("messages_conversation", "conversation_id", "created_at"),

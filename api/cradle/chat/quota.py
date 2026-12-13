@@ -1,9 +1,15 @@
-"""The daily question cap: one count, one limit, used by POST /api/chat and GET /api/me."""
+"""The daily question cap: one count, one limit, used by POST /api/chat and GET /api/me.
+
+A greeting, a help request, a thank you, or a question answered with "which label do you mean?" uses no
+search and no answer call, so it does not count. The chat stream marks such a question's own row as free
+once its reply is stored (metrics.free on the user message, written by the server, never by the browser);
+a question still running, failed or stopped has no mark and counts.
+"""
 
 import uuid
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, and_, func, not_, select
 from sqlalchemy.orm import Session
 
 from cradle.core.config import Settings
@@ -14,13 +20,23 @@ def midnight_utc() -> datetime:
     return datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+FREE_KEY = "free"
+
+
+def counted_question() -> ColumnElement[bool]:
+    """A user message that counts toward the cap. Shared with the delete path, so deleting a conversation
+    carries only its counted questions into the tally."""
+    counted: ColumnElement[bool] = and_(Message.role == "user", not_(Message.metrics.has_key(FREE_KEY)))
+    return counted
+
+
 def questions_today(db: Session, user_id: uuid.UUID) -> int:
     """Questions the user has asked since midnight UTC, including ones in conversations deleted since."""
     midnight = midnight_utc()
     stored: int = db.execute(
         select(func.count(Message.id))
         .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(Conversation.user_id == user_id, Message.role == "user", Message.created_at >= midnight)
+        .where(Conversation.user_id == user_id, counted_question(), Message.created_at >= midnight)
     ).scalar_one()
     deleted = db.execute(
         select(DeletedQuestions.count).where(

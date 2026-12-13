@@ -1,7 +1,9 @@
-// "How Cradle answered": exact port of aside.card.work in design/mockups/chat.html (its dialog#viewer is Viewer.tsx).
+// "How Cradle answered": exact port of aside.card.work in design/mockups/chat.html (its dialog#viewer is Viewer.tsx),
+// with the live step mirror of design/mockups/conversational.html when the answer sent steps.
 import { useRef } from "react";
 import { Icon, PageSvg } from "../../shared/ui/primitives";
 import { cost, parseAnswer, plural, sectionsSummary, seconds, sentencesCiting, tokens } from "./answer";
+import { panelRows, readPassages } from "./steps";
 import { bandOf } from "./Thread";
 import type { Doc, Passage, Turn } from "./types";
 import { Excerpt, pageOf, Viewer } from "./Viewer";
@@ -54,11 +56,18 @@ type Props = {
 
 export function WorkPanel({ turn, docs, selected, onSelect, onHide, collapsed }: Props) {
   const viewer = useRef<HTMLDialogElement>(null);
-  const sources = turn ? turn.cited.map((n) => turn.passages.find((p) => p.number === n)).filter((p): p is Passage => !!p) : [];
-  const index = sources.findIndex((p) => p.number === selected);
+  const mirror = !!turn && turn.steps.length > 0 && turn.status !== "declined" && turn.status !== "safety";
+  // While an answer is being written the panel follows the section being read; after, the cited passages.
+  const live = turn?.status === "running" ? readPassages(turn) : [];
+  const sources = live.length
+    ? live
+    : turn
+      ? turn.cited.map((n) => turn.passages.find((p) => p.number === n)).filter((p): p is Passage => !!p)
+      : [];
+  const index = live.length ? live.length - 1 : sources.findIndex((p) => p.number === selected);
   const passage = index >= 0 ? sources[index]! : null;
-  const answer = turn && passage ? sentencesCiting(parseAnswer(turn.text, turn.passages), passage.number) : [];
-  const prev = index > 0 ? sources[index - 1] : undefined;
+  const answer = turn && passage && !live.length ? sentencesCiting(parseAnswer(turn.text, turn.passages), passage.number) : [];
+  const prev = index > 0 && !live.length ? sources[index - 1] : undefined;
   const next = index >= 0 && index < sources.length - 1 ? sources[index + 1] : undefined;
   const tone = passage ? toneOf(passage.document_id, docs) : undefined;
   // "Page 3 of 38" when the document's page count is known (PDFs), else "Page 3".
@@ -80,7 +89,34 @@ export function WorkPanel({ turn, docs, selected, onSelect, onHide, collapsed }:
           <Icon name="x" />
         </button>
       </header>
-      {turn && (
+      {turn && mirror && (
+        <ul className="steps">
+          {panelRows(turn).map((r) => (
+            <li key={r.key} className={r.now ? "now" : "done"}>
+              <span className="tick">
+                <Icon name={r.icon} size={14} />
+                {r.spinner && <span className="spinner"></span>}
+              </span>
+              <div>
+                {r.title}
+                {r.small && <small>{r.small}</small>}
+              </div>
+            </li>
+          ))}
+          {turn.status === "refusal" && (
+            <li className="done">
+              <span className="tick">
+                <Icon name="search-x" size={14} />
+              </span>
+              <div>
+                {turn.notice?.title}
+                {metricsLine(turn) && <small>{metricsLine(turn)}</small>}
+              </div>
+            </li>
+          )}
+        </ul>
+      )}
+      {turn && !mirror && (
         <ul className="steps">
           {stepsFor(turn).map((s) => (
             <li key={s.icon + s.title}>

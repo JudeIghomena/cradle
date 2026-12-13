@@ -17,7 +17,7 @@ from sqlalchemy import CursorResult, and_, delete, exists, func, not_, or_, sele
 from sqlalchemy.dialects.postgresql import JSONB, distinct_on, insert
 from sqlalchemy.orm import Session, aliased
 
-from cradle.chat.quota import midnight_utc
+from cradle.chat.quota import counted_question, midnight_utc
 from cradle.documents.access import searchable
 from cradle.models import Chunk, Conversation, DeletedQuestions, Document, Message, User
 from cradle.retrieval.present import passage_out
@@ -235,6 +235,48 @@ def visible_citations(citations: Any, visible: dict[uuid.UUID, Any]) -> list[Any
     return [c for c in citations if isinstance(c, dict) and _uuid(c.get("chunk_id")) in visible]
 
 
+def visible_metrics(db: Session, user: User, metrics: Any) -> Any:
+    """Stored metrics for a reopened conversation, minus what names a document the caller can no longer see.
+
+    Steps carry the document they name; clarify options are read again through the visibility rule, so a
+    deleted or unshared document never comes back through history by title.
+    """
+    if not isinstance(metrics, dict) or not ("steps" in metrics or "options" in metrics):
+        return metrics
+    ids: set[uuid.UUID] = set()
+    for item in list(metrics.get("steps") or []) + list(metrics.get("options") or []):
+        if isinstance(item, dict) and (doc := _uuid(item.get("document_id"))) is not None:
+            ids.add(doc)
+    visible = (
+        {
+            row.id: row
+            for row in db.execute(
+                select(Document.id, Document.title, Document.page_count)
+                .where(Document.id.in_(ids), searchable(user))
+                .limit(len(ids))
+            )
+        }
+        if ids
+        else {}
+    )
+    out = dict(metrics)
+    if isinstance(metrics.get("steps"), list):
+        out["steps"] = [
+            {"kind": item.get("kind"), "text": item.get("text")}
+            for item in metrics["steps"]
+            if isinstance(item, dict)
+            and (item.get("document_id") is None or _uuid(item.get("document_id")) in visible)
+        ]
+    if isinstance(metrics.get("options"), list):
+        options = []
+        for item in metrics["options"]:
+            row = visible.get(_uuid(item.get("document_id"))) if isinstance(item, dict) else None
+            if row is not None:
+                options.append({"document_id": str(row.id), "title": row.title, "page_count": row.page_count})
+        out["options"] = options
+    return out
+
+
 def conversation_detail(db: Session, user: User, conversation: Conversation) -> dict[str, Any]:
     """The conversation's messages in order, and the passages its answers cited that the caller may still see.
 
@@ -305,7 +347,7 @@ def conversation_detail(db: Session, user: User, conversation: Conversation) -> 
                 "content": m.content,
                 "outcome": m.outcome,
                 "created_at": m.created_at.isoformat(),
-                "metrics": m.metrics,
+                "metrics": visible_metrics(db, user, m.metrics),
                 "citations": visible_citations(m.citations, rows),
             }
             for m in messages
@@ -325,7 +367,7 @@ def _keep_todays_questions(db: Session, user: User, where: Any) -> None:
     count: int = db.execute(
         select(func.count(Message.id))
         .join(Conversation, Conversation.id == Message.conversation_id)
-        .where(where, Conversation.user_id == user.id, Message.role == "user", Message.created_at >= midnight)
+        .where(where, Conversation.user_id == user.id, counted_question(), Message.created_at >= midnight)
     ).scalar_one()
     if count == 0:
         return

@@ -1,6 +1,6 @@
 // POST /api/chat and its server sent events. fetch with a streaming reader (EventSource cannot POST).
 import { citedNumbers } from "./answer";
-import type { ChatEvent, Metrics, Passage, Searched, Suggestion, Turn, TurnError } from "./types";
+import { type ChatEvent, type ClarifyOption, type Metrics, type Passage, type Reply, type ReplySuggestion, STEP_KINDS, type Searched, type Step, type Suggestion, type Turn, type TurnError } from "./types";
 
 export const FAILED_TITLE = "That answer did not finish";
 const FAILED_MESSAGE = "Cradle could not finish this answer. Try again.";
@@ -49,6 +49,39 @@ export async function* readEvents(body: ReadableStream<Uint8Array>): AsyncGenera
 
 const str = (v: unknown): string => (typeof v === "string" ? v : "");
 const arr = <T>(v: unknown): T[] => (Array.isArray(v) ? (v as T[]) : []);
+const obj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+
+/** A step from the server, or null when its kind is not one of the fixed six (the kind picks a face and an icon). */
+export function stepOf(raw: unknown): Step | null {
+  if (!obj(raw)) return null;
+  const kind = STEP_KINDS.find((k) => k === raw.kind);
+  const text = str(raw.text).trim();
+  return kind && text ? { kind, text } : null;
+}
+
+export function stepsOf(raw: unknown): Step[] {
+  return arr<unknown>(raw).map(stepOf).filter((s): s is Step => s !== null);
+}
+
+export function replySuggestionsOf(raw: unknown): ReplySuggestion[] {
+  return arr<unknown>(raw)
+    .filter(obj)
+    .map((s) => ({ label: str(s.label), question: str(s.question).trim() }))
+    .filter((s) => s.question)
+    .slice(0, 4);
+}
+
+export function clarifyOptionsOf(raw: unknown): ClarifyOption[] {
+  return arr<unknown>(raw)
+    .filter(obj)
+    .filter((o) => typeof o.document_id === "string" && o.document_id)
+    .map((o) => ({ document_id: o.document_id as string, title: str(o.title), page_count: typeof o.page_count === "number" ? o.page_count : null }))
+    .slice(0, 6);
+}
+
+export function replyKindOf(raw: unknown): Reply["kind"] {
+  return raw === "help" || raw === "ack" ? raw : "greeting";
+}
 
 /** The turn after one event. A done event never overwrites a card or error already shown. */
 export function applyEvent(turn: Turn, { event, data }: ChatEvent): Turn {
@@ -59,6 +92,20 @@ export function applyEvent(turn: Turn, { event, data }: ChatEvent): Turn {
     }
     case "passages":
       return { ...turn, passages: arr<Passage>(data.passages), searched: (data.searched as Searched) ?? turn.searched };
+    case "step": {
+      const step = stepOf(data);
+      return step && turn.status === "running" ? { ...turn, steps: [...turn.steps, step] } : turn;
+    }
+    case "reply":
+      return turn.status === "running"
+        ? { ...turn, status: "reply", reply: { kind: replyKindOf(data.kind), text: str(data.text), suggestions: replySuggestionsOf(data.suggestions) } }
+        : turn;
+    case "clarify":
+      return turn.status === "running"
+        ? { ...turn, status: "clarify", clarify: { text: str(data.text), options: clarifyOptionsOf(data.options) } }
+        : turn;
+    case "followups":
+      return { ...turn, followups: arr<unknown>(data.suggestions).filter(suggestion).slice(0, 2) };
     case "token":
       return turn.status === "running" ? { ...turn, text: turn.text + str(data.text) } : turn;
     case "refusal":
@@ -95,6 +142,10 @@ export function applyEvent(turn: Turn, { event, data }: ChatEvent): Turn {
     default:
       return turn;
   }
+}
+
+function suggestion(s: unknown): s is Suggestion {
+  return obj(s) && typeof s.label === "string" && !!s.label && typeof s.document_id === "string" && typeof s.document_title === "string";
 }
 
 export function failed(message = FAILED_MESSAGE): TurnError {

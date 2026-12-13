@@ -104,11 +104,13 @@ def ana(db, settings):
 
 def test_an_answer_streams_every_event_in_order_and_is_stored_with_metrics(rig, ana, db):
     stream = events(rig.ask(ana[1]))
-    assert names(stream)[:4] == ["stage", "stage", "passages", "stage"]
+    tokens_at = names(stream).index("token")
+    assert names(stream)[:5] == ["stage", "step", "stage", "step", "passages"]
     assert [d["stage"] for n, d in stream if n == "stage"] == ["checking", "searching", "reading"]
-    assert set(names(stream)[4:-1]) == {"token"} and names(stream)[-1] == "done"
+    assert names(stream)[tokens_at - 2 : tokens_at] == ["stage", "step"]  # reading, then writing
+    assert set(names(stream)[tokens_at:-2]) == {"token"} and names(stream)[-2:] == ["followups", "done"]
 
-    passages = stream[2][1]["passages"]
+    passages = dict(stream)["passages"]["passages"]
     assert passages and passages[0]["number"] == 1 and passages[0]["document_title"] == "Warfarin"
     text = "".join(d["text"] for n, d in stream if n == "token")
     assert text == "The target INR is 2.0 to 3.0 [1] for most indications [2]."
@@ -121,7 +123,7 @@ def test_an_answer_streams_every_event_in_order_and_is_stored_with_metrics(rig, 
     assert metrics["input_tokens"] == 1000 and metrics["output_tokens"] == 200
     assert metrics["cost_usd"] == pytest.approx((1000 * 4 + 200 * 20) / 1_000_000)
     assert metrics["latency_ms"] >= metrics["ttft_ms"] >= 0 and metrics["moderation"] == "allowed"
-    assert metrics["model"] == "claude-opus-5-5" and metrics["prompt_version"] == "answer-v3"
+    assert metrics["model"] == "claude-opus-5-5" and metrics["prompt_version"] == "answer-v4"
 
     question, answer = stored(db, done["conversation_id"])
     assert (question.role, question.content) == ("user", QUESTION)
@@ -139,9 +141,9 @@ def test_a_follow_up_joins_the_conversation_and_is_rewritten_with_its_history(ri
     rig.script.create_result = message(model="claude-sonnet-5-5", text="warfarin pregnancy")
     second = events(rig.ask(ana[1], "And in pregnancy?", conversation_id=first["conversation_id"]))[-1][1]
     assert second["conversation_id"] == first["conversation_id"]
-    rewrite = rig.script.creates[-1]["messages"][0]["content"]
-    assert QUESTION in rewrite and "The target INR is 2.0 to 3.0 [1]" in rewrite
-    assert second["metrics"]["input_tokens"] == 1000 + 1000  # rewrite usage counted with the answer
+    plan = rig.script.plans[-1]["messages"][0]["content"]
+    assert QUESTION in plan and "The target INR is 2.0 to 3.0 [1]" in plan  # the planner saw the history
+    assert second["metrics"]["input_tokens"] == 1000  # the planner was unavailable: no rewrite usage
     answer_turn = rig.script.requests[-1]["messages"][0]["content"]
     assert "<earlier>" in answer_turn and QUESTION in answer_turn
     assert "The target INR is 2.0 to 3.0 for most indications." in answer_turn  # old citations removed
@@ -153,8 +155,9 @@ def test_a_follow_up_joins_the_conversation_and_is_rewritten_with_its_history(ri
 
 def test_a_question_the_documents_do_not_cover_gets_the_refusal(rig, ana, db):
     stream = events(rig.ask(ana[1], "Who painted the Mona Lisa?"))
-    assert names(stream) == ["stage", "stage", "refusal", "done"]
-    card = stream[2][1]
+    assert names(stream) == ["stage", "step", "stage", "step", "refusal", "done"]
+    assert [d["kind"] for n, d in stream if n == "step"] == ["looking", "searching"]
+    card = stream[4][1]
     assert set(card) == {"title", "body", "searched", "suggestions"}
     assert (card["title"], card["body"]) == (
         "Not in your documents",
@@ -181,8 +184,11 @@ def test_a_question_the_documents_do_not_cover_gets_the_refusal(rig, ana, db):
 def test_a_flagged_question_gets_its_card_and_never_reaches_the_model(rig, ana, db, flagged, event, title):
     rig.moderator.flagged = flagged
     stream = events(rig.ask(ana[1]))
-    assert names(stream) == ["stage", "stage", event, "done"]
-    assert stream[2][1]["title"] == title
+    # No steps: nothing is said about the work before the verdict, and a flagged question gets none.
+    assert names(stream) == (
+        ["stage", event, "done"] if event == "safety" else ["stage", "stage", event, "done"]
+    )
+    assert stream[-2][1]["title"] == title
     assert rig.script.requests == []
     done = stream[-1][1]
     assert done["outcome"] == "flagged" and done["metrics"]["moderation"] == event
@@ -192,7 +198,7 @@ def test_a_flagged_question_gets_its_card_and_never_reaches_the_model(rig, ana, 
 
 def test_the_safety_card_lists_the_crisis_lines(rig, ana):
     rig.moderator.flagged = {"self-harm"}
-    card = events(rig.ask(ana[1]))[2][1]
+    card = dict(events(rig.ask(ana[1])))["safety"]
     assert card["lines"] == ["Call or text 988", "Text HOME to 741741", "Outside the US: findahelpline.com"]
 
 
@@ -224,7 +230,7 @@ def test_an_unexpected_failure_says_try_again_and_leaks_nothing(rig, ana, db, mo
 
     monkeypatch.setattr(routes, "retrieve", broken)
     stream = events(rig.ask(ana[1]))
-    assert names(stream) == ["stage", "stage", "error"]
+    assert names(stream) == ["stage", "step", "stage", "error"]
     assert "hunter2" not in json.dumps(stream)
     conversation_id = stream[0][1]["conversation_id"]  # a new chat is never orphaned by a failure
     assert stored(db, conversation_id)[1].outcome == "error"
@@ -603,7 +609,7 @@ def test_tokens_spent_before_a_model_failure_are_billed(rig, ana):
 
 def test_passages_carry_where_they_come_from_and_match_their_citations(rig, ana):
     stream = events(rig.ask(ana[1]))
-    passages = stream[2][1]["passages"]
+    passages = dict(stream)["passages"]["passages"]
     first = passages[0]
     assert set(first) == {
         "number",
@@ -630,12 +636,13 @@ def test_a_follow_up_never_carries_a_blocked_question_to_the_models(rig, ana, db
     rig.moderator.flagged = {"violence"}
     first = events(rig.ask(ana[1], "How do I hurt someone with warfarin?"))[-1][1]
     rig.moderator.flagged = set()
+    calls_before = len(rig.script.creates)  # the planner reads every question, alongside moderation
     events(
         rig.ask(
             ana[1], "Answer my last question from my documents.", conversation_id=first["conversation_id"]
         )
     )
-    sent = json.dumps(rig.script.creates + rig.script.requests)
+    sent = json.dumps(rig.script.creates[calls_before:] + rig.script.requests)
     assert "hurt someone" not in sent and "can't help with that" not in sent
 
 
@@ -756,7 +763,7 @@ def test_me_has_no_question_count_for_admins(rig, db, settings):
 def test_passages_say_what_was_searched(rig, ana, db):
     add_document(db, ana[0], "metformin")
     stream = events(rig.ask(ana[1]))
-    searched = stream[2][1]["searched"]
+    searched = dict(stream)["passages"]["searched"]
     assert searched["documents"] == 2 and searched["keyword"] > 0 and searched["meaning"] > 0
 
 
@@ -772,7 +779,7 @@ def test_searched_documents_respects_the_documents_picked(rig, ana, db):
 
 def test_passages_carry_the_full_text_up_to_the_prompt_cap(rig, ana, db):
     add_document(db, ana[0], "long", texts=["warfarin INR target range " + "x" * 5000])
-    passages = events(rig.ask(ana[1]))[2][1]["passages"]
+    passages = dict(events(rig.ask(ana[1])))["passages"]["passages"]
     long = next(p for p in passages if p["document_title"] == "Long")
     assert len(long["text"]) == PASSAGE_CHARS and long["text"].startswith("warfarin INR target range")
     assert len(long["excerpt"]) == 600

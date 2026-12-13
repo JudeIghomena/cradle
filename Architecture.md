@@ -119,33 +119,53 @@ sequenceDiagram
   API-->>B: event stage = checking (with the conversation id)
   par safety check
     API->>M: moderate question
-  and retrieval
-    API->>C: condense follow up (only if history)
-    API->>V: embed query (query mode)
-    API->>DB: vector top 20 and keyword top 20
-    API->>API: reciprocal rank fusion, keep top 6
+  and turn planner
+    API->>DB: titles of documents in scope (first 20) and their count
+    API->>C: plan the turn (Sonnet, structured output)
   end
   alt self harm intent
     API-->>B: event safety response, done
   else other flagged question
+    API->>DB: hybrid search (for section suggestions only)
     API-->>B: event declined (with up to 2 section suggestions), done
-  else nothing relevant found
-    API-->>B: event refusal (searched counts, up to 2 section suggestions), done (no answer model call)
-  else
-    API-->>B: event passages (full text, chips, searched counts, for the work panel)
-    API->>C: system prompt + last 2 turns + passages + question (streamed)
-    C-->>API: tokens
-    API-->>B: event token (sanitized)
-    API->>API: validate citations, compute metrics
-    API->>DB: store message, citations, metrics
-    API-->>B: event done (citations, metrics)
+  else greeting, help or thanks
+    API-->>B: event reply (text, starters), done (no search, no answer call, not counted)
+  else one label needed and several in scope, none named
+    API-->>B: event clarify (options), done (no search, not counted)
+  else summary of one document
+    API-->>B: step looking, passages (up to 12 opening passages of main sections), step reading per section
+    API-->>B: step summarizing, stage reading, step writing
+    API->>C: summary prompt + sections (Opus, streamed), then tokens, followups, done as an answer
+  else question
+    API-->>B: step looking, stage searching
+    API->>V: embed the planner's query (query mode)
+    API->>DB: vector top 20 and keyword top 20, reciprocal rank fusion, keep top 6
+    API-->>B: step searching (document and match counts)
+    alt nothing relevant found
+      API-->>B: event refusal (searched counts, up to 2 section suggestions), done (no answer model call)
+    else
+      API-->>B: event passages, step reading (up to 3), step weighing (two or more sections)
+      API-->>B: stage reading, step writing
+      API->>C: system prompt + last 2 turns + first name + passages + question (streamed)
+      C-->>API: tokens
+      API-->>B: event token (sanitized)
+      API->>API: validate citations, compute metrics
+      API->>DB: store message, citations, metrics (with steps)
+      API-->>B: event followups (two uncited sections), done (citations, metrics)
+    end
   end
 ```
 
+- The turn planner (Claude Sonnet 5.5, low effort, structured output, server side fallbacks) reads every question with the last turns, the person's first name and the titles of up to 20 documents in scope, all as untrusted data. It returns the kind (greeting, help, ack, summary or question), a short reply for the first three, the standalone search query, the index of a document the message names, whether the question needs one label picked, and short phrases for the steps. Any failure, refusal or unparsable output gives the plain question plan, which is the flow from before the planner.
+- Moderation and the planner run in parallel, and nothing the planner wrote, no step and no title is sent before the verdict. A flagged question gets no steps.
+- A question that names one document, when the person picked none, is searched in that document only. A clarify turn joins the history sent to the planner (answered, refused and clarify turns do; replies do not), so a typed answer such as "the warfarin one" is read with the question it answers. `api/evals/conversation.py` checks the planner's kinds against the real model (run by hand with a key).
+- Daily cap rule: greetings, help, thanks and clarify cards use no search and no answer call, so they do not count. When such a reply is stored, the server marks that question's own row (`metrics.free`) in the same transaction; the cap and the delete tally count user messages without the mark, so a question still running, failed or stopped counts. Summaries count as one question. The cap is checked before the planner runs, so at the cap even a greeting is refused. The chat throttle and the in flight limit apply to every turn.
+- Steps are sent only for work that really happens: no searching step for a greeting, weighing only when the passages read come from two or more sections, one reading step per passage read (at most 3; one per section for a summary). The model writes only the phrases; titles, counts, sections and pages are the server's. Step texts are stored in `metrics.steps` with the document each names, so a reopened conversation can show them and drop any whose document is no longer visible.
+
 ### 3.4 History, search and retention
 
-- History lists the person's own conversations, newest last message first, 20 to a page (at most 50), with a keyset cursor on (last message time, id) so a page never skips or repeats a conversation. The badge is "cited" when any answer was answered with citations, else "refused" when any was refused, else none; the cited and refused filters are the same expression. `q` matches the title or any message text with ILIKE, with `\`, `%` and `_` escaped so they only match themselves.
-- Reading a saved conversation returns its messages in order and the passages its answers cited, read again from the stored chunk ids through the same visibility rule as search. A deleted or no longer shared document drops out, and the browser then removes its citation chip. The document titles on a history row are read the same way, never from the stored citation.
+- History lists the person's own conversations, newest last message first, 20 to a page (at most 50), with a keyset cursor on (last message time, id) so a page never skips or repeats a conversation. The badge is "cited" when any answer was answered with citations, else "refused" when any was refused, else none (replies and clarify cards never give a badge); the cited and refused filters are the same expression. `q` matches the title or any message text with ILIKE, with `\`, `%` and `_` escaped so they only match themselves.
+- Reading a saved conversation returns its messages in order (reply and clarify outcomes included, with `metrics.options` re-read through the visibility rule and `metrics.steps` without steps that name a document no longer visible) and the passages its answers cited, read again from the stored chunk ids through the same visibility rule as search. A deleted or no longer shared document drops out, and the browser then removes its citation chip. The document titles on a history row are read the same way, never from the stored citation.
 - Search runs the existing hybrid retrieval once (one embedding call, no answer model, top 10) and keeps only passages that matched a word or cleared the relevance floor, grouped by document; conversations use the history match, top 5. It has its own limit, 30 a minute per person, and never counts against the daily questions.
 - Deleting is owner scoped. Delete all needs the body `{"confirm": "delete all"}`. Questions asked today in a deleted conversation are carried into `deleted_questions`, so deleting history never hands back daily questions.
 - Retention: an asyncio task started with the API (never in tests) runs about a minute after startup and then every 24 hours. It takes a session level Postgres advisory lock (`pg_try_advisory_lock`, fixed key) on one connection, so only one replica deletes; the others skip that run. It deletes, in batches of 1,000, every conversation whose newest message (or start, when it has none) is older than `CONVERSATION_RETENTION_DAYS` (30), commits each batch, unlocks, and logs the count. Messages go with their conversation (ON DELETE CASCADE).
@@ -159,7 +179,7 @@ sequenceDiagram
 | documents | id, owner_id, visibility (private, shared), title, filename, r2_key, mime_type, size_bytes, page_count, status (uploaded, processing, ready, failed), error, created_at | Shared documents are uploaded by admins and visible to every user. |
 | chunks | id, document_id, ordinal, section, heading, page_start, page_end, text, token_count, embedding vector(1024), tsv tsvector (generated) | HNSW index (cosine) on embedding, GIN index on tsv. |
 | conversations | id, user_id, title, created_at | Title is the first question, trimmed. |
-| messages | id, conversation_id, role, content, citations (jsonb), outcome (answered, refused, flagged, error), metrics (jsonb: latency_ms, input_tokens, output_tokens, cost_usd, passages), request_id, created_at | Source for the admin activity view and overview numbers. |
+| messages | id, conversation_id, role, content, citations (jsonb), outcome (answered, refused, flagged, error, reply, clarify), metrics (jsonb: latency_ms, input_tokens, output_tokens, cost_usd, passages, kind, steps, options; on a user message only `free` when its reply did not count), request_id, created_at | Source for the admin activity view and overview numbers. |
 | deleted_questions | user_id, day (UTC date), count | Questions asked that day in conversations the person deleted; added to the daily cap count. |
 | audit_log | id, actor_id, action, target_type, target_id, created_at | Every admin action. |
 | eval_runs | id, kind (retrieval, answer), metrics (jsonb), created_at | Written by the eval command; shown in admin. |
@@ -193,11 +213,13 @@ Drug labels have a strong, numbered structure (1 Indications and usage, 2 Dosage
 - Visibility filter is part of the SQL, so a user can never retrieve another user's private document.
 
 ### 5.5 Prompt and context management
-- System prompt is fixed and versioned in code (`answer-v3`): answer only from the supplied passages, cite every claim with the passage number, say plainly when the passages do not answer, never give personal medical advice, and the strict writing rules (no em dashes, no markdown symbols).
-- Answer layout (`answer-v3`), plain text: a short title line (under 10 words, no citation), a blank line, one or two cited lead sentences, a blank line, up to five cited points each starting with "- ", and an optional closing line. A question the passages do not answer still gets one plain sentence with no title. The sanitizer keeps the title line, blank lines and "- " points as written (tested with awkward token splits); the browser treats the first line as the title only when the answer has more than one block.
+- System prompt is fixed and versioned in code (`answer-v4`, from `answer-v3` with a warmer tone, natural references to earlier turns, and the first name at most once, never in the title): answer only from the supplied passages, cite every claim with the passage number, say plainly when the passages do not answer, never give personal medical advice, and the strict writing rules (no em dashes, no markdown symbols).
+- Answer layout (`answer-v4`, unchanged from `answer-v3`), plain text: a short title line (under 10 words, no citation), a blank line, one or two cited lead sentences, a blank line, up to five cited points each starting with "- ", and an optional closing line. A question the passages do not answer still gets one plain sentence with no title. The sanitizer keeps the title line, blank lines and "- " points as written (tested with awkward token splits); the browser treats the first line as the title only when the answer has more than one block.
 - Passages are placed in the user turn, each wrapped in a tag with its number, document, section and page, and marked as untrusted reference text. Text inside a passage is never treated as an instruction.
 - Context budget: system prompt about 1k tokens, up to 6 passages of about 800 tokens, the question, and the last 2 turns of the conversation (each trimmed to 1,500 characters, escaped, marked untrusted, old citation numbers removed). Total stays under about 8k input tokens to keep cost and latency low.
-- Follow ups: when a conversation has history, Claude Sonnet 5.5 rewrites the latest question into a standalone search query before retrieval. Without this, "what about children?" retrieves nothing useful. The same model names the topic for the refusal card.
+- Follow ups: the turn planner (Claude Sonnet 5.5, section 3.3) writes the standalone search query on every question. Without this, "what about children?" retrieves nothing useful. The same model names the topic for the refusal card.
+- The person's first name goes in the user turn as escaped data (`<name>`), never in a system prompt, and is left out when empty. It is the only personal data sent to Claude.
+- Summaries (`summary-v1`): the opening passage of each top level section of one document (grouped on the first section number, unnumbered sections on their heading, label parts such as highlights skipped), in page order, at most 12, read with the visibility rule and a LIMIT. Opus writes a title line, one cited lead sentence, the line "Key findings" and up to six cited "- " points.
 - Answers: Claude Opus 5.5 at low effort, streamed, with server side refusal fallbacks. Cost per message is computed from token usage at the serving model's price.
 
 ### 5.6 Citations and output checks
@@ -215,7 +237,7 @@ Drug labels have a strong, numbered structure (1 Indications and usage, 2 Dosage
 
 | Role | Considered | Chosen | Why |
 |---|---|---|---|
-| Answer model | Claude, GPT, Gemini, open weight via a host | Claude (Opus 5.5 for answers, Sonnet 5.5 for rewrites and refusal topics, chosen by Jude) | Strong at staying inside supplied context, citing, and refusing. Opus 5.5 is $4 in and $20 out per million tokens, Sonnet 5.5 $2 and $10. |
+| Answer model | Claude, GPT, Gemini, open weight via a host | Claude (Opus 5.5 for answers and summaries, Sonnet 5.5 for the turn planner and refusal topics, chosen by Jude) | Strong at staying inside supplied context, citing, and refusing. Opus 5.5 is $4 in and $20 out per million tokens, Sonnet 5.5 $2 and $10. |
 | Follow up rewriting | Same model, smaller model, simple heuristics | Smaller, faster Claude model | Cheap and fast; heuristics fail on short follow ups. |
 | Embeddings | Voyage, OpenAI text-embedding-3-small, local bge model | Voyage | Strong retrieval quality, separate query and document modes. OpenAI kept as an adapter to compare with real numbers. Local model rejected to keep the container small. |
 | Vector store | pgvector, Cloudflare Vectorize, Pinecone, Chroma | pgvector | Same database as the data and the keyword index; one SQL query can filter by owner. No extra vendor. |
@@ -239,7 +261,7 @@ All routes are under `/api` and require a valid session unless marked public.
 | GET /documents/{id} | user | Status and metadata (owner or shared only) |
 | DELETE /documents/{id} | user | Delete own document |
 | GET /documents/{id}/passages/{chunk_id} | user | Source passage for the viewer |
-| POST /chat | user | Ask; returns server sent events: stage (the first carries the conversation id), passages, token, safety, declined, refusal, error, done. Refused before streaming with 429 `rate_limited`, `busy` (two answers already running) or `daily_limit`. Event shapes below |
+| POST /chat | user | Ask; returns server sent events: stage (the first carries the conversation id), step, passages, token, reply, clarify, followups, safety, declined, refusal, error, done. Refused before streaming with 429 `rate_limited`, `busy` (two answers already running) or `daily_limit`. Event shapes below |
 | GET /conversations | user | Own history: `q` (up to 200 characters), `filter` all, cited or refused, `before` (cursor), `limit` (1 to 50, default 20). Returns items, next_cursor, total_30_days. Admin accounts get 404, as with chat |
 | GET /conversations/{id} | user | Own conversation: messages in order and the cited passages still visible. 404 when missing or another person's |
 | DELETE /conversations/{id} | user | Delete one own conversation; 204, or 404 when missing or another person's |
@@ -257,14 +279,18 @@ All routes are under `/api` and require a valid session unless marked public.
 
 ### POST /chat events
 
-Each event's data is one JSON object. Order: `stage` checking (with `conversation_id`), `stage` searching, then one of the outcomes below, then `done` (or `error`).
+Each event's data is one JSON object. Order: `stage` checking (with `conversation_id`), then one of the outcomes below, then `done` (or `error`). `stage` searching comes before a search (a question, or a declined question's suggestions); `stage` reading comes just before the answer's tokens. `step` events come between, only for work that happens.
 
 | Event | Data |
 |---|---|
+| step | id (1, 2, 3 in this turn), kind (looking, searching, reading, weighing, summarizing, writing), text. Each new step means the one before is done; done or error ends the last. Texts: looking "Looking for {phrase}" (fallback "Understanding your question"; a summary says "Planning a summary of {title}, {N} pages"); searching "Searching your {title} label, N matches" with one document in scope, else "Searching {k} documents, N matches"; reading "Reading {section}, page {p}" plus ", {focus}" for a question; weighing "Weighing {phrase}" (fallback "Weighing what the sections say"); summarizing "Pulling the key points together"; writing "Writing the answer" ("Writing the summary" for a summary) |
+| reply | kind (greeting, help, ack), text (at most 400 characters), suggestions: up to 4 `{label, question}` starters built from the titles in scope for greeting and help, [] for ack. Stored as outcome reply; not counted |
+| clarify | text ("Which label do you mean?"), options: up to 6 `{document_id, title, page_count}`. Stored as outcome clarify with metrics.options; not counted |
+| followups | suggestions: up to 2 `{label, document_id, document_title}` from passages the answer did not cite. Sent only for an answered reply, just before done |
 | safety | title, body, lines (crisis lines). No suggestions |
 | declined | title, body, suggestions |
 | refusal | title, body, searched, suggestions. Sent either before any answer call (nothing relevant found) or after the streamed text when the answer cites no passage; the model's sentence then becomes the body and the message is stored as refused |
-| passages | passages, searched; then `stage` reading and `token` {text} events |
+| passages | passages, searched; then steps, `stage` reading and `token` {text} events. For a summary the passages are the sections read and searched is `{documents: 1, keyword: 0, meaning: 0}` |
 | done | conversation_id, message_id, outcome, citations, metrics |
 | error | code, message |
 

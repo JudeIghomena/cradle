@@ -3,7 +3,7 @@
 // conversion of a saved conversation into the chat thread's turns. Plain strings only; components
 // render them as React text nodes.
 import { citedNumbers } from "./chat/answer";
-import { failed } from "./chat/stream";
+import { clarifyOptionsOf, failed, replyKindOf, stepsOf } from "./chat/stream";
 import type { Metrics, Passage, Turn } from "./chat/types";
 
 export type Badge = "cited" | "refused" | null;
@@ -161,11 +161,17 @@ function metricsOf(raw: Record<string, unknown>): Metrics {
 
 /** One stored question and its stored reply (if any) as the thread's turn. */
 export function turnFrom(question: string, reply: StoredMessage | null, shared: Record<string, unknown>[] = []): Omit<Turn, "id"> {
-  const base: Omit<Turn, "id"> = { question, status: "stopped", stage: "reading", text: "", passages: [], cited: [] };
+  const base: Omit<Turn, "id"> = { question, status: "stopped", stage: "reading", text: "", passages: [], steps: [], cited: [] };
   if (!reply) return base; // asked, then stopped before any reply was saved
   const metrics = metricsOf(reply.metrics);
   const [title = "", ...rest] = lines(reply.content);
+  base.steps = stepsOf(reply.metrics.steps);
   switch (reply.outcome) {
+    case "reply":
+      // Starter questions are not stored: a reopened greeting shows its text only.
+      return { ...base, status: "reply", metrics, reply: { kind: replyKindOf(reply.metrics.kind), text: reply.content.trim(), suggestions: [] } };
+    case "clarify":
+      return { ...base, status: "clarify", metrics, clarify: { text: reply.content.trim(), options: clarifyOptionsOf(reply.metrics.options) } };
     case "answered": {
       const passages = rebuild(reply, shared);
       const cited = citedNumbers(reply.content, passages);

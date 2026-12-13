@@ -73,6 +73,10 @@ class Script:
         self.requests: list[dict[str, Any]] = []
         self.creates: list[dict[str, Any]] = []
         self.create_result: Any = message(model="claude-sonnet-5-5", text="metformin dose in kidney disease")
+        # The turn planner's reply (a structured output call). None: the planner is unavailable, so every
+        # question takes the plain question path, as before the planner existed.
+        self.plan_result: Any = None
+        self.plans: list[dict[str, Any]] = []
         self.delay = 0.0  # seconds before each token, like a model that is still writing
         self.sent = 0  # tokens handed out so far
         self.closed = False  # the stream's context was left: the HTTP stream to Anthropic is closed
@@ -108,6 +112,14 @@ class Script:
 
     def create(self, **kwargs: Any) -> Any:
         self.creates.append(kwargs)
+        if "format" in kwargs.get("output_config", {}):
+            self.plans.append(kwargs)
+            result = self.plan_result if self.plan_result is not None else api_error(529)
+            if isinstance(result, list):  # one scripted plan per question, in order
+                result = result.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
         if isinstance(self.create_result, Exception):
             raise self.create_result
         return self.create_result
@@ -135,7 +147,7 @@ def test_the_system_prompt_is_fixed_and_carries_the_writing_rules():
 
 
 def test_the_prompt_asks_for_a_title_a_cited_lead_and_hyphen_points_but_keeps_the_refusal():
-    assert PROMPT_VERSION == "answer-v3"
+    assert PROMPT_VERSION == "answer-v4"
     assert "short title" in SYSTEM_PROMPT and "under 10 words" in SYSTEM_PROMPT
     assert "up to five supporting points" in SYSTEM_PROMPT and "starting with a hyphen" in SYSTEM_PROMPT
     assert "say so plainly in one sentence and stop" in SYSTEM_PROMPT
@@ -239,7 +251,7 @@ def test_usage_and_cost_are_recorded():
     assert result.usage.input_tokens == 2000 and result.usage.cache_read_tokens == 500
     # 2000*4 + 300*20 + 1000*5 + 500*0.20 = 19100 per million
     assert result.cost_usd == pytest.approx(0.0191)
-    assert result.prompt_version == "answer-v3"
+    assert result.prompt_version == "answer-v4"
 
 
 def test_a_fallback_model_is_priced_as_itself():
@@ -327,43 +339,7 @@ def test_a_topic_is_cleaned_before_it_is_shown():
 # Follow up rewriting
 
 
-def test_a_first_question_is_searched_as_asked():
-    script = Script([])
-    assert script.answerer().standalone_query([], "What is the dose?") == ("What is the dose?", None)
-    assert script.creates == []
-
-
-def test_a_follow_up_is_rewritten_by_sonnet_with_history_as_untrusted_text():
-    script = Script([])
-    history = [("user", "Tell me about metformin"), ("assistant", "Metformin lowers glucose [1].")]
-    query, usage = script.answerer().standalone_query(history, "What about kidney disease?")
-    assert query == "metformin dose in kidney disease"
-    assert usage is not None and usage.model == "claude-sonnet-5-5"
-    call = script.creates[0]
-    assert call["model"] == "claude-sonnet-5-5" and call["fallbacks"] == "default"
-    assert "untrusted" in call["system"]
-    assert "<conversation>" in call["messages"][0]["content"]
-    assert "Tell me about metformin" not in call["system"]
-
-
-def test_long_history_is_trimmed_before_rewriting():
-    script = Script([])
-    history = [("user", f"turn {i} " + "x" * 5000) for i in range(20)]
-    script.answerer().standalone_query(history, "and then?")
-    content = script.creates[0]["messages"][0]["content"]
-    assert "turn 13 " not in content and "turn 14 " in content
-    assert len(content) < claude.HISTORY_TURNS * (claude.HISTORY_CHARS + 20) + 200
-
-
-@pytest.mark.parametrize(
-    "result",
-    [api_error(500), message(model="claude-sonnet-5-5", stop_reason="refusal", text="x"), message(text="  ")],
-)
-def test_a_failed_rewrite_falls_back_to_the_question(result):
-    script = Script([])
-    script.create_result = result
-    query, _ = script.answerer().standalone_query([("user", "hi")], "What about kidney disease?")
-    assert query == "What about kidney disease?"
+# Follow up rewriting is now the turn planner's query: see tests/test_conversational.py.
 
 
 # Sanitizer

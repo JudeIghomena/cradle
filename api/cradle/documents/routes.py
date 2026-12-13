@@ -27,7 +27,7 @@ from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
 from cradle.core.logging import log
 from cradle.documents.access import addable, catalogue_for, in_library, visible_to
-from cradle.documents.files import FileRefused, check_file, clean_filename, title_from
+from cradle.documents.files import CheckedFile, FileRefused, check_file, clean_filename, title_from
 from cradle.ingest.pipeline import Ingestor, get_ingestor
 from cradle.models import Chunk, Conversation, Document, LibraryEntry, Message, User
 from cradle.storage import ObjectStore, get_store, new_key
@@ -189,21 +189,24 @@ def _read_capped(upload: UploadFile, limit: int) -> bytes:
     return data
 
 
+def _check_upload(data: bytes, raw_name: str | None, settings: Settings) -> tuple[str, CheckedFile]:
+    """Name and byte checks, including PDF parsing; done before any lock is taken."""
+    filename = clean_filename(raw_name)
+    try:
+        return filename, check_file(data, filename, max_pages=settings.upload_max_pages)
+    except FileRefused as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
 def _store_document(
     data: bytes,
-    raw_name: str | None,
+    upload: tuple[str, CheckedFile],
     owner: User,
     visibility: str,
     db: Session,
     store: ObjectStore,
-    settings: Settings,
 ) -> Document:
-    filename = clean_filename(raw_name)
-    try:
-        checked = check_file(data, filename, max_pages=settings.upload_max_pages)
-    except FileRefused as exc:
-        raise HTTPException(422, str(exc)) from exc
-
+    filename, checked = upload
     key = new_key()
     try:
         store.put(key, data, checked.mime_type)
@@ -263,8 +266,10 @@ def upload_document(
 ) -> DocumentOut:
     _users_only(user)
     _upload_allowed(request, user)
-    # Read the body before locking, so a slow upload never holds up the same person's chat or deletes.
+    # Read and check the file (PDF parsing included) before locking; only the count, the file write and the
+    # row insert run under the lock, so a slow upload holds up the same person's chat for as little as possible.
     data = _read_capped(file, settings.upload_max_bytes)
+    upload = _check_upload(data, file.filename, settings)
     # The user row lock chat and library adds take, held until the document row commits: parallel uploads
     # count and insert one at a time, so documents_per_user holds.
     db.execute(select(User.id).where(User.id == user.id).with_for_update())
@@ -273,7 +278,7 @@ def upload_document(
     ).scalar_one()
     if kept >= settings.documents_per_user:
         raise HTTPException(409, DOCUMENT_LIMIT.format(limit=settings.documents_per_user))
-    doc = _store_document(data, file.filename, user, "private", db, store, settings)
+    doc = _store_document(data, upload, user, "private", db, store)
     background.add_task(ingestor.run, doc.id)  # runs after the response is sent
     return _out(doc, user)
 
@@ -435,7 +440,7 @@ def upload_shared_document(
 ) -> DocumentOut:
     _upload_allowed(request, admin)
     data = _read_capped(file, settings.upload_max_bytes)
-    doc = _store_document(data, file.filename, admin, "shared", db, store, settings)
+    doc = _store_document(data, _check_upload(data, file.filename, settings), admin, "shared", db, store)
     background.add_task(ingestor.run, doc.id)  # runs after the response is sent
     return _out(doc, admin)
 

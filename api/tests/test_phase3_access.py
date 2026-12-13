@@ -337,7 +337,7 @@ def test_c3_admin_gets_404_on_every_user_route(db, ada, ana, secrets):
     db.expire_all()
     assert db.get(Document, own.id) is not None and db.get(Conversation, conv.id) is not None
     assert db.execute(select(LibraryEntry).where(LibraryEntry.user_id == ada[0].id)).first() is None
-    assert a.store.keys() == set() if hasattr(a.store, "keys") else True
+    assert a.store.objects == {}
 
 
 def test_c3_admin_gets_404_before_validation_on_malformed_user_requests(db, ada):
@@ -373,7 +373,7 @@ def test_c3_user_cannot_reach_admin_routes(db, ana, ada, settings):
     db.expire_all()
     assert db.get(Document, shared.id) is not None
     assert db.execute(select(Document).where(Document.owner_id == ana[0].id)).first() is None
-    assert len(getattr(store, "objects", getattr(store, "_objects", {}))) == 0
+    assert store.objects == {}
 
 
 # Check 4: caps are not renewed by deletion

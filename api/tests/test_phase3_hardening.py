@@ -117,6 +117,49 @@ def test_reopening_a_conversation_runs_the_same_queries_however_many_messages(ap
     assert counts[0] == counts[1]
 
 
+def test_reopening_drops_steps_and_options_that_name_a_hidden_document(api, db, ana, ben):
+    """The batched check keeps the old filtering: another person's document never shows in steps or options."""
+    user, headers = ana
+    mine = add_document(db, user, "warfarin")
+    theirs = add_document(db, ben[0], "metformin")
+    chunk = chunks_of(db, mine)[0]
+    conversation = chat(db, user, "Warfarin INR", citations=[citation(1, chunk, mine)])
+    db.add(
+        Message(
+            conversation_id=conversation.id,
+            role="user",
+            content="which?",
+            created_at=NOW + timedelta(minutes=1),
+        )
+    )
+    db.add(
+        Message(
+            conversation_id=conversation.id,
+            role="assistant",
+            content="Which label do you mean?",
+            outcome="clarify",
+            citations=[],
+            metrics={
+                "steps": [
+                    {"kind": "looking", "text": "Looking at metformin", "document_id": str(theirs.id)},
+                    {"kind": "looking", "text": "Looking at warfarin", "document_id": str(mine.id)},
+                ],
+                "options": [
+                    {"document_id": str(theirs.id), "title": "metformin", "page_count": 1},
+                    {"document_id": str(mine.id), "title": "warfarin", "page_count": 1},
+                ],
+            },
+            created_at=NOW + timedelta(minutes=1, seconds=1),
+        )
+    )
+    db.flush()
+    body = api.get(f"/api/conversations/{conversation.id}", headers=headers).json()
+    reply = body["messages"][-1]
+    assert [o["document_id"] for o in reply["metrics"]["options"]] == [str(mine.id)]
+    assert all("metformin" not in s["text"] for s in reply["metrics"]["steps"])
+    assert str(theirs.id) not in str(body)
+
+
 # Fix 3: the shared per person read allowance
 
 

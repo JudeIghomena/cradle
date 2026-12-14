@@ -82,23 +82,29 @@ const ADMIN_HOST_API = [/^\/api\/auth\//, /^\/api\/me$/, ADMIN_API];
 // Host (the API is reached on its own origin), and Cloudflare's own hop headers.
 export const NOT_FORWARDED = /^(x-cradle-|x-request-id$|x-forwarded-|host$|cf-|cdn-loop$)/i;
 
-// CSP is self only, except Cloudflare's real user measurements (RUM) beacon: Cloudflare adds its script tag at
-// the edge, it loads from static.cloudflareinsights.com and reports page timing to cloudflareinsights.com (no
-// cookies, no page content). Fonts, images and every other script are served from this Worker.
-export const RUM_SCRIPT = "https://static.cloudflareinsights.com";
-export const RUM_REPORT = "https://cloudflareinsights.com";
-export const CSP = [
+// CSP is self only: fonts, images and scripts are all served from this Worker.
+const BASE_CSP = [
   "default-src 'self'",
-  `script-src 'self' ${RUM_SCRIPT}`,
+  "script-src 'self'",
   "style-src 'self'",
   "img-src 'self' data: blob:",
   "font-src 'self'",
-  `connect-src 'self' ${RUM_REPORT}`,
+  "connect-src 'self'",
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'self'",
   "frame-ancestors 'none'",
-].join("; ");
+];
+export const CSP = BASE_CSP.join("; ");
+
+// The user app alone also allows Cloudflare's real user measurements (RUM) beacon, which Cloudflare adds at the
+// edge: its script path and the host it reports page timing to. netops keeps the self only CSP and sends
+// no-transform so Cloudflare adds no beacon there (admin pages can carry an email in the address).
+export const RUM_SCRIPT = "https://static.cloudflareinsights.com/beacon.min.js/";
+export const RUM_REPORT = "https://cloudflareinsights.com";
+export const APP_CSP = BASE_CSP.map((d) =>
+  d === "script-src 'self'" ? `${d} ${RUM_SCRIPT}` : d === "connect-src 'self'" ? `${d} ${RUM_REPORT}` : d,
+).join("; ");
 
 export const SECURITY_HEADERS: Record<string, string> = {
   "Content-Security-Policy": CSP,

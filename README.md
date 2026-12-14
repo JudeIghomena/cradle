@@ -259,7 +259,7 @@ The throttles live in the API's memory, which is correct for one container but w
 
 And one I found while taking these screenshots: on a phone, a very long question title in the top bar can wrap past the bar instead of being cut short.
 
-The full list of accepted risks, with the reasoning behind each, is in [Security.md](Security.md).
+The main accepted risks, with the reasoning behind each, are in [Security.md](Security.md).
 
 ## Screenshots
 
@@ -310,6 +310,6 @@ Answer quality runs a 32 question gold set through the real pipeline and has a m
 | Document | What it covers |
 |---|---|
 | [Architecture.md](Architecture.md) | System design, every flow, the RAG pipeline, model choices, data model, API, configuration, the production path |
-| [Security.md](Security.md) | Threat model, controls, OWASP API Top 10 status, accepted risks, incident response |
+| [Security.md](Security.md) | What I protect and how, how I tested it, accepted risks, incident response and what I would harden next |
 | [Implementation.md](Implementation.md) | The phased build plan and its history |
 | [Crew.md](Crew.md) | How AI tools were used: roles, gates and the review log |

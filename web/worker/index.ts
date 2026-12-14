@@ -15,6 +15,7 @@ import {
   type Scope,
   scopeFor,
   SECURITY_HEADERS,
+  APP_CSP,
   uploadRefusal,
 } from "./edge";
 
@@ -31,6 +32,12 @@ function json(status: number, error: string, requestId: string): Response {
 function withSecurityHeaders(response: Response, scope: Scope | null, requestId: string): Response {
   const out = new Response(response.body, response); // keeps status, Set-Cookie and the streamed body
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) out.headers.set(name, value);
+  if (scope === "user") out.headers.set("Content-Security-Policy", APP_CSP);
+  else {
+    // no-transform: Cloudflare then adds no RUM beacon to admin pages (their CSP would block it anyway).
+    const cache = out.headers.get("Cache-Control");
+    if (!cache?.includes("no-transform")) out.headers.set("Cache-Control", cache ? `${cache}, no-transform` : "no-transform");
+  }
   out.headers.delete("X-Powered-By");
   out.headers.delete("Server");
   for (const name of [...out.headers.keys()]) if (INTERNAL_HEADERS.test(name)) out.headers.delete(name);

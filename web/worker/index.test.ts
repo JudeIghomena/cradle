@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { apiAllowed, CSP, EXTERNAL_CHECK_TIMEOUT_MS, proxyTimeoutMs, scopeFor } from "./edge";
+import { APP_CSP, apiAllowed, CSP, EXTERNAL_CHECK_TIMEOUT_MS, proxyTimeoutMs, scopeFor } from "./edge";
 import worker from "./index";
 
 const SECRET = "s".repeat(48);
@@ -298,7 +298,7 @@ describe("security headers", () => {
     mockApi();
     for (const url of ["https://app.test/", "https://app.test/api/me", "https://app.test/api/admin/x"]) {
       const response = await call(url, { headers: { Accept: "text/html" } });
-      expect(response.headers.get("Content-Security-Policy")).toBe(CSP);
+      expect(response.headers.get("Content-Security-Policy")).toBe(APP_CSP);
       expect(response.headers.get("Strict-Transport-Security")).toContain("max-age=63072000");
       expect(response.headers.get("X-Frame-Options")).toBe("DENY");
       expect(response.headers.get("X-Content-Type-Options")).toBe("nosniff");
@@ -325,10 +325,43 @@ describe("security headers", () => {
     expect(response.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
   });
 
-  it("allow no inline or third party scripts", () => {
-    expect(CSP).toContain("script-src 'self'");
-    expect(CSP).not.toContain("unsafe-inline");
-    expect(CSP).toContain("frame-ancestors 'none'");
+  it("pin the whole CSP: self only on netops, plus only Cloudflare's RUM beacon on the app", () => {
+    const self = [
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self'",
+      "img-src 'self' data: blob:",
+      "font-src 'self'",
+      "connect-src 'self'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "form-action 'self'",
+      "frame-ancestors 'none'",
+    ];
+    expect(CSP).toBe(self.join("; "));
+    expect(APP_CSP).toBe(
+      self
+        .map((d) =>
+          d === "script-src 'self'"
+            ? "script-src 'self' https://static.cloudflareinsights.com/beacon.min.js/"
+            : d === "connect-src 'self'"
+              ? "connect-src 'self' https://cloudflareinsights.com"
+              : d,
+        )
+        .join("; "),
+    );
+  });
+
+  it("send netops the self only CSP and no-transform, so Cloudflare adds no RUM beacon to admin pages", async () => {
+    mockApi();
+    for (const url of ["https://netops.test/", "https://netops.test/api/me"]) {
+      const response = await call(url, { headers: { Accept: "text/html" } });
+      expect(response.headers.get("Content-Security-Policy")).toBe(CSP);
+      expect(response.headers.get("Cache-Control")).toContain("no-transform");
+    }
+    const app = await call("https://app.test/", { headers: { Accept: "text/html" } });
+    expect(app.headers.get("Content-Security-Policy")).toBe(APP_CSP);
+    expect(app.headers.get("Cache-Control") ?? "").not.toContain("no-transform");
   });
 });
 

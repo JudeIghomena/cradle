@@ -109,8 +109,8 @@ Input and data handling
 
 Edge and transport
 - HTTPS everywhere, HSTS. The Worker answers plain HTTP with a 301 to HTTPS before routing, so nothing is served or proxied over cleartext (wrangler dev on localhost excepted).
-- CSP restricted to self; no inline scripts. Google sign in is a top level redirect, so no Google scripts run on our pages.
-- Fonts and photos are self hosted, so the CSP needs no third party origins. The theme is set by an external `theme.js`, not an inline script.
+- CSP restricted to self; no inline scripts. Google sign in is a top level redirect, so no Google scripts run on our pages. One exception: Cloudflare's real user measurements (RUM) beacon, which Cloudflare adds at the edge when RUM is on for the zone. The CSP allows only its script host (https://static.cloudflareinsights.com in script-src) and its report host (https://cloudflareinsights.com in connect-src). It sets no cookies and sends page timing (load times, Core Web Vitals) with the page address, which for a conversation is /c/ and its random id; question and answer text is fetched by the app after load and is never part of what it reports. Accepted risk: a compromise of that Cloudflare host could run script on our pages, the same trust we already place in Cloudflare as the edge that serves every page. Turning RUM off in the zone removes the script; the CSP entries then do nothing.
+- Fonts and photos are self hosted, so the CSP needs no other third party origins. The theme is set by an external `theme.js`, not an inline script.
 - `dangerouslySetInnerHTML` is used only for the Lucide icon paths and the panda SVG, which are constants in `web/src/shared/ui/assets.ts`. No user, API or model text is ever passed to it.
 - The `?signin=` code on the sign in pages selects one of two fixed notices; any other value is ignored, and the code is removed from the address bar after reading.
 - `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, no `X-Powered-By`, `Server`, `X-Railway-*` or `X-Hikari-*` headers.

@@ -325,9 +325,14 @@ describe("security headers", () => {
     expect(response.headers.get("X-Robots-Tag")).toBe("noindex, nofollow");
   });
 
-  it("allow no inline or third party scripts", () => {
-    expect(CSP).toContain("script-src 'self'");
+  it("allow no inline scripts and no third party origin but Cloudflare's RUM beacon", () => {
+    const directive = (name: string) => CSP.split("; ").find((d) => d.startsWith(`${name} `));
+    expect(directive("script-src")).toBe("script-src 'self' https://static.cloudflareinsights.com");
+    expect(directive("connect-src")).toBe("connect-src 'self' https://cloudflareinsights.com");
     expect(CSP).not.toContain("unsafe-inline");
+    expect(CSP).not.toContain("unsafe-eval");
+    expect(CSP).not.toMatch(/\*/);
+    for (const name of ["default-src", "style-src", "font-src", "form-action"]) expect(directive(name)).toBe(`${name} 'self'`);
     expect(CSP).toContain("frame-ancestors 'none'");
   });
 });

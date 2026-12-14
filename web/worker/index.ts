@@ -4,9 +4,22 @@
 // It proxies /api to the Railway API on the same origin (so no CORS), adds the shared secret, the
 // public host, the client IP and a request id, applies a burst rate limit, and sets security headers.
 
-import { apiAllowed, NOT_FORWARDED, type Scope, scopeFor, SECURITY_HEADERS } from "./edge";
+import {
+  apiAllowed,
+  bodyRefusal,
+  cityHeader,
+  INTERNAL_HEADERS,
+  NOT_FORWARDED,
+  proxyTimeoutMs,
+  publicLocation,
+  type Scope,
+  scopeFor,
+  SECURITY_HEADERS,
+  uploadRefusal,
+} from "./edge";
 
 const SIGN_IN_FLOW = /^\/api\/auth\/google\/(start|callback)$/;
+const LOCAL_HOSTS = /^(127\.0\.0\.1|(.+\.)?localhost)$/;
 
 function json(status: number, error: string, requestId: string): Response {
   return new Response(JSON.stringify({ error, request_id: requestId }), {
@@ -20,6 +33,7 @@ function withSecurityHeaders(response: Response, scope: Scope | null, requestId:
   for (const [name, value] of Object.entries(SECURITY_HEADERS)) out.headers.set(name, value);
   out.headers.delete("X-Powered-By");
   out.headers.delete("Server");
+  for (const name of [...out.headers.keys()]) if (INTERNAL_HEADERS.test(name)) out.headers.delete(name);
   out.headers.set("X-Request-Id", requestId);
   if (scope !== "user") out.headers.set("X-Robots-Tag", "noindex, nofollow");
   return out;
@@ -32,19 +46,37 @@ async function proxy(request: Request, url: URL, env: Env, requestId: string): P
   headers.set("X-Cradle-Host", url.host);
   headers.set("X-Cradle-Client-IP", request.headers.get("CF-Connecting-IP") ?? "unknown");
   headers.set("X-Request-Id", requestId);
+  // The visitor's city for the audit log. Any client value was dropped above (NOT_FORWARDED); this is set
+  // only from Cloudflare's own request.cf, percent encoded so any city name is a safe header value.
+  const city = cityHeader(request);
+  if (city !== null) headers.set("X-Cradle-City", city);
 
   const target = new URL(url.pathname + url.search, env.API_ORIGIN);
+  const timeout = proxyTimeoutMs(request.method, url.pathname);
+  let response: Response;
   try {
-    return await fetch(target, {
+    response = await fetch(target, {
       method: request.method,
       headers,
       body: request.method === "GET" || request.method === "HEAD" ? null : request.body, // streamed
       redirect: "manual", // sign in redirects must reach the browser, not be followed here
+      ...(timeout !== null ? { signal: AbortSignal.timeout(timeout) } : {}),
     });
   } catch (error) {
+    if (timeout !== null && error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError")) {
+      console.error(JSON.stringify({ event: "proxy.timeout", requestId, timeoutMs: timeout }));
+      return json(504, "This took too long. Try again in a minute.", requestId);
+    }
     console.error(JSON.stringify({ event: "proxy.failed", requestId, message: String(error) }));
     return json(502, "Cradle is unreachable right now. Try again in a minute.", requestId);
   }
+  const location = response.headers.get("Location");
+  const shown = location === null ? null : publicLocation(location, env.API_ORIGIN, url.origin);
+  if (location === null || shown === location) return response;
+  const out = new Response(response.body, response);
+  if (shown === null) out.headers.delete("Location");
+  else out.headers.set("Location", shown);
+  return out;
 }
 
 async function asset(request: Request, url: URL, env: Env, scope: Scope): Promise<Response> {
@@ -52,8 +84,10 @@ async function asset(request: Request, url: URL, env: Env, scope: Scope): Promis
   const found = await env.ASSETS.fetch(new Request(new URL(dir + url.pathname, url), request));
   if (found.status !== 404) return found;
   // Client side routes (/library, /history ...) get the app shell; missing files stay 404.
-  const isNavigation = request.method === "GET" && (request.headers.get("Accept") ?? "").includes("text/html");
-  if (!isNavigation || /\.[a-z0-9]+$/i.test(url.pathname)) return found;
+  // "/" is always the app for a read, whatever the client accepts (uptime checks and curl send no text/html).
+  const isRead = request.method === "GET" || request.method === "HEAD";
+  const wantsPage = url.pathname === "/" || (request.headers.get("Accept") ?? "").includes("text/html");
+  if (!isRead || !wantsPage || /\.[a-z0-9]+$/i.test(url.pathname)) return found;
   const shell = await env.ASSETS.fetch(new Request(new URL(`${dir}/index.html`, url), request));
   const out = new Response(shell.body, shell);
   out.headers.set("Cache-Control", "no-cache");
@@ -66,11 +100,20 @@ export default {
     const requestId = crypto.randomUUID();
     const scope = scopeFor(url.host, env);
     if (scope === null) return withSecurityHeaders(json(404, "Not found", requestId), null, requestId);
+    // Plain HTTP never reaches the app or the API. Only configured hosts get here, so the exception
+    // applies only when the configured host is itself local (wrangler dev). 308 keeps the method and body.
+    if (url.protocol === "http:" && !LOCAL_HOSTS.test(url.hostname)) {
+      url.protocol = "https:";
+      return Response.redirect(url.toString(), 308);
+    }
 
     let response: Response;
     if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
+      const refused = uploadRefusal(request, url.pathname) ?? bodyRefusal(request, url.pathname);
       if (!apiAllowed(scope, url.pathname)) {
         response = json(404, "Not found", requestId);
+      } else if (refused !== null) {
+        response = json(refused.status, refused.message, requestId);
       } else {
         const ip = request.headers.get("CF-Connecting-IP") ?? "unknown";
         const { success } = await env.API_LIMITER.limit({ key: `${scope}:${ip}` });

@@ -24,3 +24,6 @@ dist/
 .wrangler/
 coverage/
 !.env.example
+
+# Local Claude Code preview config (points at design/, which is never committed)
+.claude/launch.json

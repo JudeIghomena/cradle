@@ -23,14 +23,21 @@ def sqlalchemy_url(url: str) -> str:
 
 @lru_cache
 def get_engine() -> Engine:
-    return create_engine(sqlalchemy_url(get_settings().database_url), pool_pre_ping=True, pool_size=5)
+    return create_engine(
+        sqlalchemy_url(get_settings().database_url),
+        pool_pre_ping=True,
+        pool_size=10,
+        max_overflow=10,
+        pool_timeout=10,  # fail a request after 10 s instead of queueing it for 30
+        hide_parameters=True,  # errors and logs never carry bound values (question or document text)
+    )
 
 
 @lru_cache
-def _session_factory() -> sessionmaker[Session]:
+def session_factory() -> sessionmaker[Session]:
     return sessionmaker(bind=get_engine(), expire_on_commit=False)
 
 
 def get_db() -> Iterator[Session]:
-    with _session_factory()() as session:
+    with session_factory()() as session:
         yield session

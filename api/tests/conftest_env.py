@@ -15,6 +15,9 @@ os.environ.update(
         "GOOGLE_CLIENT_SECRET": "test-client-secret",
         "ADMIN_EMAILS": "ops-ada@cradlenest.app",
         "SIGNUP_MODE": "open",
+        # The fake bag of words embedder scores lower than Voyage; the keyword floor is tuned on the eval set
+        # with real vectors (evals/retrieval.py) and tested on its own in test_retrieval.py.
+        "RETRIEVAL_KEYWORD_MIN_SIMILARITY": "0.05",
     }
 )
 

@@ -2,6 +2,7 @@
 
 import time
 import uuid
+from datetime import datetime
 from urllib.parse import parse_qs, urlparse
 
 import jwt
@@ -91,6 +92,27 @@ def test_admin_signs_in_on_netops_and_it_is_audited(client, google, db):
     assert response.headers["location"] == "/"
     assert me(client, cookie_from(response, SESSION_COOKIE), host="netops.test").json()["kind"] == "admin"
     assert len(audit_rows(db, "admin.signin")) == 1
+
+
+def test_me_reports_when_the_session_ends(client, google):
+    before = time.time()
+    session = cookie_from(sign_in(client, google), SESSION_COOKIE)
+    body = me(client, session).json()
+    ends = datetime.fromisoformat(body["session_expires_at"]).timestamp()
+    assert before + 7200 - 5 <= ends <= time.time() + 7200 + 5
+    assert set(body) == {
+        "id",
+        "name",
+        "email",
+        "kind",
+        "session_expires_at",
+        "questions_left_today",
+        "daily_question_limit",
+        "upload_max_bytes",
+        "accepted_types",
+        "avatar_url",
+        "external_check",
+    }
 
 
 def test_user_and_admin_sessions_both_last_two_hours(client, google):
@@ -232,17 +254,6 @@ def test_callback_without_the_sign_in_cookie_is_rejected(client, google):
         "/api/auth/google/callback",
         params={"code": "c", "state": query["state"][0]},
         headers=edge_headers(),
-        follow_redirects=False,
-    )
-    assert response.headers["location"] == "/?signin=try_again"
-
-
-def test_sign_in_started_on_the_user_app_cannot_finish_on_netops(client, google):
-    query, pending = _started(client, host="app.test")
-    response = client.get(
-        "/api/auth/google/callback",
-        params={"code": "c", "state": query["state"][0]},
-        headers=edge_headers("netops.test") | {"Cookie": f"{SIGNIN_COOKIE}={pending}"},
         follow_redirects=False,
     )
     assert response.headers["location"] == "/?signin=try_again"

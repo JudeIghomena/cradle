@@ -16,6 +16,8 @@ export default defineConfig(({ mode }) => {
       root: __dirname,
       include: ["src/**/*.test.{ts,tsx}", "worker/**/*.test.ts"],
       environment: "jsdom",
+      setupFiles: ["src/test-setup.ts"],
+      exclude: ["**/node_modules/**", "**/._*"], // macOS sidecar files on the exFAT drive
     },
   };
 });

@@ -88,6 +88,8 @@ body.nav-collapsed .nav .who { justify-content: center; background: transparent;
 .usage .progress { width: 80px; height: 5px; }
 .q-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 1px; width: 100%; }
 .right { text-align: right; }
+/* Headers marked right sit over their right-aligned numbers: .table th (left, cradle.css) outranked .right. */
+.table th.right { text-align: right; }
 .thumb { width: 26px; height: 34px; flex: none; border-radius: 4px; overflow: hidden; box-shadow: 0 0 0 1px var(--line); display: inline-block; vertical-align: middle; }
 .thumb .page-svg { width: 100%; height: 100%; display: block; }
 

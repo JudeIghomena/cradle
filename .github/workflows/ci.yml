@@ -45,8 +45,8 @@ jobs:
       - name: Lint and format
         run: uv run ruff check . && uv run ruff format --check .
       - name: Types (strict)
-        run: uv run mypy cradle
-      - name: Tests (rebuilds the database from empty with the real migrations)
+        run: uv run mypy cradle evals
+      - name: Tests and retrieval eval (rebuilds the database from empty; CI=true makes a missing eval fail)
         run: uv run pytest -q
       - name: Models match migrations
         run: |
@@ -81,6 +81,7 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - run: npm run check:build
       - name: Dependency audit (high and critical fail)
         run: npm audit --audit-level=high
       - name: Worker bundles for both environments
@@ -91,6 +92,9 @@ jobs:
 
   checks:
     name: Secrets and banned characters
+    permissions:
+      contents: read
+      pull-requests: read # gitleaks lists the pull request's commits
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

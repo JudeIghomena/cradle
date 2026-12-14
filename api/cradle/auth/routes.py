@@ -7,10 +7,11 @@ forged Host header cannot send a code or a session anywhere else.
 
 import hmac
 import secrets
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import func, select, update
@@ -18,6 +19,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from cradle import audit
+from cradle.auth import stepup
+from cradle.auth.admins import has_active_grant
+from cradle.auth.avatars import AvatarJob, avatar_url, get_avatar_job, get_avatar_store, serve_avatar
 from cradle.auth.deps import current_user, sign_in_allowed
 from cradle.auth.google import GoogleClient, GoogleError, GoogleIdentity, get_google, new_pkce_pair
 from cradle.auth.policy import Decision, decide_sign_in
@@ -32,11 +36,15 @@ from cradle.auth.sessions import (
     set_session_cookie,
     set_signin_cookie,
 )
+from cradle.chat.external import MeExternalCheck, me_external_check
+from cradle.chat.quota import daily_limit, questions_left
 from cradle.core.config import Settings, get_settings
 from cradle.core.db import get_db
 from cradle.core.edge import Scope, host_for_scope, public_host, public_scheme, scope_for_host
-from cradle.core.logging import log
+from cradle.core.logging import in_request_context, log
+from cradle.documents.files import ACCEPTED_SUFFIXES
 from cradle.models import Invite, User
+from cradle.storage import ObjectStore
 
 router = APIRouter()
 
@@ -57,6 +65,12 @@ def _redirect_uri(scope: Scope, settings: Settings) -> str:
 def _back_to_sign_in(code: str) -> RedirectResponse:
     # Fixed path plus a fixed code: nothing from the request is reflected. The page shows the state.
     response = RedirectResponse(f"/?signin={code}", status_code=302)
+    clear_signin_cookie(response)
+    return response
+
+
+def _step_up_failed() -> RedirectResponse:
+    response = RedirectResponse("/users?admin_error=try_again", status_code=302)
     clear_signin_cookie(response)
     return response
 
@@ -99,12 +113,14 @@ def _find_account(db: Session, identity: GoogleIdentity) -> tuple[User | None, b
 @router.get("/api/auth/google/callback")
 def google_callback(
     request: Request,
-    code: str | None = None,
-    state: str | None = None,
-    error: str | None = None,
+    background: BackgroundTasks,
+    code: str | None = Query(None, max_length=2048),
+    state: str | None = Query(None, max_length=1024),
+    error: str | None = Query(None, max_length=200),
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
     google: GoogleClient = Depends(get_google),
+    avatars: AvatarJob = Depends(get_avatar_job),
 ) -> RedirectResponse:
     scope = _scope(request, settings)
     pending: dict[str, Any] | None = read_signin_cookie(request.cookies.get(SIGNIN_COOKIE), settings)
@@ -117,7 +133,20 @@ def google_callback(
         or not hmac.compare_digest(state.encode(), str(pending.get("state", "")).encode())
     ):
         log.warning("signin.failed", scope=scope, reason="state", google_error=bool(error))
+        if pending is not None and pending.get("purpose") == stepup.PURPOSE and scope == "admin":
+            return _step_up_failed()  # cancelled at Google, or a stale tab: back to the Users page
         return _back_to_sign_in("try_again")
+
+    # The step up return shares the owner's admin write allowance (keyed by the owner id the signed
+    # cookie carries), counted before the Google code exchange or any lookup.
+    throttles = request.app.state.admin_writes_throttle
+    if (
+        pending.get("purpose") == stepup.PURPOSE
+        and scope == "admin"
+        and not throttles.allow(str(pending.get("owner_id", "")))
+    ):
+        log.warning("admin.add_throttled")
+        return _step_up_failed()
 
     try:
         id_token = google.exchange_code(
@@ -126,7 +155,16 @@ def google_callback(
         identity = google.verify_id_token(id_token, nonce=str(pending["nonce"]))
     except GoogleError as exc:
         log.warning("signin.failed", scope=scope, reason=str(exc))
+        if pending.get("purpose") == stepup.PURPOSE and scope == "admin":
+            return _step_up_failed()
         return _back_to_sign_in("try_again")
+
+    if pending.get("purpose") is not None:
+        # An owner's step up for adding an admin. Decided before any account lookup, so this flow never
+        # creates an account, records a sign in or issues a session.
+        if pending.get("purpose") != stepup.PURPOSE or scope != "admin":
+            return _back_to_sign_in("try_again")
+        return stepup.finish(db, identity, pending, settings)
 
     existing, email_taken = _find_account(db, identity)
     if email_taken:
@@ -136,7 +174,10 @@ def google_callback(
             db.execute(select(Invite.email).where(func.lower(Invite.email) == identity.email)).first()
             is not None
         )
-        decision = decide_sign_in(identity, scope, settings=settings, existing=existing, invited=invited)
+        granted = has_active_grant(db, identity.email)
+        decision = decide_sign_in(
+            identity, scope, settings=settings, existing=existing, invited=invited, granted=granted
+        )
 
     if not decision.allowed:
         audit.record(
@@ -170,6 +211,8 @@ def google_callback(
         audit.record(db, "admin.signin", actor_id=user.id, details={"scope": scope})
     db.commit()
     log.info("signin.ok", scope=scope, user_id=str(user.id), new_account=existing is None)
+    # After the commit and after the response: a slow or refused photo never delays or fails a sign in.
+    background.add_task(in_request_context(avatars.run), user.id, identity.picture)
 
     token, max_age = issue_session(user.id, scope, user.session_epoch, settings)
     response = RedirectResponse("/", status_code=302)
@@ -206,8 +249,56 @@ class Me(BaseModel):
     name: str
     email: str
     kind: str
+    session_expires_at: datetime  # shown in the account card ("Signed in with Google until 15:42")
+    # User accounts only (admins cannot ask questions, so both are null for them). The same count and
+    # limit the chat route enforces, so the number shown matches when the cap refuses a question.
+    questions_left_today: int | None = None
+    daily_question_limit: int | None = None
+    # User accounts only: the real upload limits, so the upload sheet never hard codes them.
+    upload_max_bytes: int | None = None
+    accepted_types: list[str] | None = None
+    # Relative URL of the saved Google photo, or null to show initials.
+    avatar_url: str | None = None
+    # User accounts only: whether External check is on for this person, and today's use of its cap.
+    external_check: MeExternalCheck | None = None
 
 
 @router.get("/api/me")
-def me(user: User = Depends(current_user)) -> Me:
-    return Me(id=str(user.id), name=user.name, email=user.email, kind=user.kind)
+def me(
+    request: Request,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> Me:
+    left = limit = None
+    if user.kind == "user":
+        limit = daily_limit(user, settings)
+        left = questions_left(db, user, settings)
+    return Me(
+        id=str(user.id),
+        name=user.name,
+        email=user.email,
+        kind=user.kind,
+        session_expires_at=request.state.session_expires_at,
+        questions_left_today=left,
+        daily_question_limit=limit,
+        upload_max_bytes=settings.upload_max_bytes if user.kind == "user" else None,
+        accepted_types=list(ACCEPTED_SUFFIXES) if user.kind == "user" else None,
+        avatar_url=avatar_url(user, "/api/admin/avatars" if user.kind == "admin" else "/api/avatars"),
+        external_check=me_external_check(db, user, settings) if user.kind == "user" else None,
+    )
+
+
+@router.get("/api/avatars/{user_id}")
+def own_avatar(
+    request: Request,
+    user_id: uuid.UUID,
+    user: User = Depends(current_user),
+    db: Session = Depends(get_db),
+    store: ObjectStore | None = Depends(get_avatar_store),
+) -> Response:
+    """A user's own photo on the app host. Anyone else's id is 404, as a missing photo is. Admins see
+    photos through /api/admin/avatars (this path is not routed on the admin host)."""
+    if user.kind != "user" or user.id != user_id:
+        raise HTTPException(404, "Not found")
+    return serve_avatar(request, db, user, user_id, store)

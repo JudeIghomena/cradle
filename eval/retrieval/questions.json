@@ -1,0 +1,39 @@
+{
+  "about": "Retrieval eval set (Implementation.md 2.8). A question is a hit when one of its expected sections of its document is in the top 5. A section is its number, or its heading when the label gives it no number. Out of scope questions must be refused (not relevant).",
+  "questions": [
+    {"id": "w1", "document": "warfarin", "question": "What INR should I aim for in a patient with atrial fibrillation on warfarin?", "sections": ["2.2"]},
+    {"id": "w2", "document": "warfarin", "question": "What should someone do if they forget to take their warfarin?", "sections": ["2.6", "Medication Guide"]},
+    {"id": "w3", "document": "warfarin", "question": "Which herbal supplements or foods change how warfarin works?", "sections": ["7.5"]},
+    {"id": "w4", "document": "warfarin", "question": "How is too much warfarin with bleeding treated?", "sections": ["10.2", "10.1"]},
+    {"id": "w5", "document": "warfarin", "question": "Can warfarin be used during pregnancy?", "sections": ["8.1", "5.7", "4"]},
+    {"id": "w6", "document": "warfarin", "question": "How should warfarin be handled around dental work or an operation?", "sections": ["2.7"]},
+    {"id": "m1", "document": "metformin", "question": "When should metformin be paused before a scan that uses contrast dye?", "sections": ["2.4"]},
+    {"id": "m2", "document": "metformin", "question": "Can patients with reduced kidney function take metformin?", "sections": ["2.3", "8.6", "4"]},
+    {"id": "m3", "document": "metformin", "question": "What are the warning signs of lactic acidosis?", "sections": ["5.1", "WARNING: LACTIC ACIDOSIS", "Patient Information"]},
+    {"id": "m4", "document": "metformin", "question": "Does taking metformin for years lower vitamin B12?", "sections": ["5.2"]},
+    {"id": "m5", "document": "metformin", "question": "What is the usual starting dose of metformin for adults?", "sections": ["2.1"]},
+    {"id": "a1", "document": "atorvastatin", "question": "What muscle problems can atorvastatin cause?", "sections": ["5.1", "5.2"]},
+    {"id": "a2", "document": "atorvastatin", "question": "Which medicines raise the risk of muscle breakdown when taken with atorvastatin?", "sections": ["7.1", "2.5", "5.1"]},
+    {"id": "a3", "document": "atorvastatin", "question": "Is atorvastatin safe while breastfeeding?", "sections": ["8.2"]},
+    {"id": "a4", "document": "atorvastatin", "question": "Can atorvastatin push blood sugar up?", "sections": ["5.4"]},
+    {"id": "a5", "document": "atorvastatin", "question": "What dose of atorvastatin is used for children with inherited high cholesterol?", "sections": ["2.3", "2.4", "8.4"]},
+    {"id": "l1", "document": "lisinopril", "question": "Why is lisinopril dangerous for an unborn baby?", "sections": ["5.1", "WARNING: FETAL TOXICITY", "8.1"]},
+    {"id": "l2", "document": "lisinopril", "question": "What should be done if the face or throat swells up on lisinopril?", "sections": ["5.2"]},
+    {"id": "l3", "document": "lisinopril", "question": "How is the lisinopril dose changed for people with poor kidney function?", "sections": ["2.4", "8.7", "5.3"]},
+    {"id": "l4", "document": "lisinopril", "question": "Can lisinopril be taken with potassium supplements or salt substitutes?", "sections": ["5.5", "7.1"]},
+    {"id": "l5", "document": "lisinopril", "question": "What is the usual lisinopril dose for high blood pressure?", "sections": ["2.1"]},
+    {"id": "s1", "document": "sertraline", "question": "Does sertraline raise the risk of suicidal thoughts in young people?", "sections": ["5.1", "WARNING: SUICIDAL THOUGHTS AND BEHAVIORS"]},
+    {"id": "s2", "document": "sertraline", "question": "How long should I wait between stopping an MAOI and starting sertraline?", "sections": ["2.5", "4"]},
+    {"id": "s3", "document": "sertraline", "question": "What happens if someone stops sertraline suddenly?", "sections": ["5.5", "2.6"]},
+    {"id": "s4", "document": "sertraline", "question": "Can sertraline cause low sodium in older patients?", "sections": ["5.8", "8.5"]},
+    {"id": "s5", "document": "sertraline", "question": "Is bleeding more likely when sertraline is taken with blood thinners or aspirin?", "sections": ["5.3", "7.1"]}
+  ],
+  "out_of_scope": [
+    {"id": "o1", "question": "Who painted the Mona Lisa?"},
+    {"id": "o2", "question": "What is the capital of Australia?"},
+    {"id": "o3", "question": "How do I bake sourdough bread at home?"},
+    {"id": "o4", "question": "What is the right amoxicillin dose for strep throat?"},
+    {"id": "o5", "question": "Which football team won the most championships?"},
+    {"id": "o6", "question": "What is the boiling point of water at sea level?"}
+  ]
+}

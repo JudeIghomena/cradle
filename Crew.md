@@ -81,7 +81,7 @@ Reviewer B receives:
 
 ## 6. Working with AI: do's and don'ts
 
-Draft from practice; Jude edits this into his own words before submission.
+The rules the build followed, kept here as the working list. The README's section on how I used AI tools explains them in my own words.
 
 Do
 - Decide the design and scope first, in writing, then let the builder implement against it.
